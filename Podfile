@@ -6,7 +6,7 @@ inhibit_all_warnings!
 target 'FnShare' do
   # 播放器：VLC 内核，全格式解封装 + VideoToolbox 硬解 + 内封/外挂字幕 + 多音轨
   # SMB 库（AMSMB2）改由 Swift Package Manager 引入，见 project.yml
-  pod 'MobileVLCKit', '4.0.0a2'
+  pod 'MobileVLCKit', '3.6.0'
 
   use_frameworks! :linkage => :static
 end
