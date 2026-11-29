@@ -70,8 +70,8 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     func mediaPlayerTimeChanged(_ aNotification: Notification) {
         let pos = Double(player.position)
-        let cur = player.time?.stringValue ?? "00:00"
-        let len = player.length?.stringValue ?? "00:00"
+        let cur = player.time.stringValue
+        let len = player.media?.length.stringValue ?? "00:00"
         DispatchQueue.main.async {
             if !self.isUserSeeking { self.position = pos }
             self.currentText = cur
