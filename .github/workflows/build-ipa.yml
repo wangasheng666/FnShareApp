@@ -64,6 +64,22 @@ jobs:
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
+          APP_NAME=$(basename "$APP_PATH")
+          mkdir -p "Payload/$APP_NAME/Frameworks"
+          # SwiftPM 产生的动态 framework（如 AMSMB2）在 CODE_SIGNING_ALLOWED=NO 时不会自动 embed，这里手工补齐
+          for d in build/Build/Products/Release-iphoneos/PackageFrameworks build/Build/Products/Release-iphoneos; do
+            if [ -d "$d" ]; then
+              for fw in "$d"/*.framework; do
+                [ -d "$fw" ] || continue
+                b=$(basename "$fw")
+                if [ ! -e "Payload/$APP_NAME/Frameworks/$b" ]; then
+                  cp -R "$fw" "Payload/$APP_NAME/Frameworks/"
+                  echo "补齐 framework: $b"
+                fi
+              done
+            fi
+          done
+          ls -la "Payload/$APP_NAME/Frameworks" || true
           zip -qr FnShare-unsigned.ipa Payload
           ls -lh FnShare-unsigned.ipa
 
