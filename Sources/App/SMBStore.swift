@@ -2,11 +2,15 @@ import Foundation
 import AMSMB2
 
 enum SMBError: LocalizedError {
-    case badHost, notConnected, notFound(String), denied(String)
+    case badHost
+    case notConnected
+    case notFound(String)
+    case denied(String)
+
     var errorDescription: String? {
         switch self {
         case .badHost: return "SMB 地址无效"
-        case .notConnected: return "没有连上 SMB 服务器"
+        case .notConnected: return "没有连上 SMB 服务器（检查地址、共享名、账号密码）"
         case .notFound(let p): return "找不到：\(p)"
         case .denied(let m): return "权限不足：\(m)"
         }
@@ -17,93 +21,134 @@ enum SMBError: LocalizedError {
 actor SMBStore {
     static let shared = SMBStore()
 
-    private var sessions: [UUID: SMBSession] = [:]
+    /// 每个服务器一条长连接
+    private var clients: [UUID: SMB2Manager] = [:]
+
+    private func normalize(_ p: String) -> String {
+        let t = p.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return "/" }
+        return t.hasPrefix("/") ? t : "/" + t
+    }
 
     func disconnect(_ server: ServerConfig) {
-        sessions[server.id] = nil
+        guard let c = clients.removeValue(forKey: server.id) else { return }
+        Task { try? await c.disconnectShare(gracefully: false) }
     }
 
     func disconnectAll() {
-        sessions.removeAll()
+        let all = clients
+        clients.removeAll()
+        Task {
+            for (_, c) in all { try? await c.disconnectShare(gracefully: false) }
+        }
     }
 
-    private func session(_ server: ServerConfig, password: String) async throws -> SMBSession {
-        if let s = sessions[server.id] { return s }
+    /// 取（或建立）某个服务器的连接
+    private func client(_ server: ServerConfig, password: String) async throws -> SMB2Manager {
+        if let c = clients[server.id] { return c }
+
         var comps = URLComponents()
         comps.scheme = "smb"
         comps.host = server.host
         if server.port != 445 { comps.port = server.port }
-        guard let url = comps.url else { throw SMBError.badHost }
+        guard let url = comps.url, url.host != nil else { throw SMBError.badHost }
 
-        let client = AMSMB2(url: url, user: server.user, password: password)
+        let user = server.user.isEmpty ? "guest" : server.user
+        let credential = URLCredential(user: user, password: password, persistence: .forSession)
+        guard let manager = SMB2Manager(url: url, credential: credential) else { throw SMBError.badHost }
+        manager.timeout = 30
+
         do {
-            let s = try await client.connectShare(name: server.share)
-            sessions[server.id] = s
-            return s
+            try await manager.connectShare(name: server.share, encrypted: false)
         } catch {
-            if !server.user.isEmpty { throw SMBError.denied(error.localizedDescription) }
+            try? await manager.disconnectShare(gracefully: false)
+            if !server.user.isEmpty {
+                throw SMBError.denied(error.localizedDescription)
+            }
             throw SMBError.notConnected
         }
+
+        clients[server.id] = manager
+        return manager
     }
 
     // MARK: 列目录
     func list(server: ServerConfig, password: String, path: String) async throws -> [FileItem] {
-        let s = try await session(server, password: password)
-        let normalized = path.isEmpty ? "/" : (path.hasPrefix("/") ? path : "/" + path)
-        let raw = try await s.contentsOfDirectory(atPath: normalized)
-        return raw.map { item in
-            let itemPath: String = {
-                let p = item.path
-                return p.hasPrefix("/") ? p : "/" + p
-            }()
-            let mtime = Date(timeIntervalSince1970: TimeInterval(max(item.stat.mtime, 0)))
-            return FileItem(
-                name: FnUtils.fileName(itemPath),
-                path: itemPath,
-                isDirectory: item.isDirectory,
-                size: Int64(item.stat.size),
-                modified: mtime
-            )
+        let c = try await client(server, password: password)
+        let p = normalize(path)
+        let raw: [[URLResourceKey: any Sendable]]
+        do {
+            raw = try await c.contentsOfDirectory(atPath: p)
+        } catch {
+            throw SMBError.notFound(p)
         }
+
+        var items: [FileItem] = []
+        items.reserveCapacity(raw.count)
+        for entry in raw {
+            guard let name = entry[.nameKey] as? String, !name.isEmpty, name != ".", name != ".." else { continue }
+            let kind = entry[.fileResourceTypeKey] as? URLFileResourceType
+            let isDir = (kind == .directory)
+            var size: Int64 = 0
+            if let s = entry[.fileSizeKey] as? Int64 { size = s }
+            else if let s = entry[.fileSizeKey] as? Int { size = Int64(s) }
+            else if let s = entry[.fileSizeKey] as? NSNumber { size = s.int64Value }
+            let mtime = entry[.contentModificationDateKey] as? Date
+            let itemPath = normalize((entry[.pathKey] as? String) ?? FnUtils.join(p, name))
+            items.append(FileItem(
+                name: name,
+                path: itemPath,
+                isDirectory: isDir,
+                size: isDir ? 0 : max(0, size),
+                modified: mtime
+            ))
+        }
+        return items
     }
 
     // MARK: 读文件（封面 / 字幕 / 小图）
     func readData(server: ServerConfig, password: String, path: String, maxSize: Int64 = 40 * 1024 * 1024) async throws -> Data {
-        let s = try await session(server, password: password)
-        if let attrs = try? await s.attributesOfItem(atPath: path), Int64(attrs.size) > maxSize {
-            throw SMBError.denied("文件过大（\(ByteCountFormatter.string(fromByteCount: Int64(attrs.size), countStyle: .file))）")
+        let c = try await client(server, password: password)
+        if let attrs = try? await c.attributesOfItem(atPath: path) {
+            var size: Int64 = 0
+            if let s = attrs[.fileSizeKey] as? Int64 { size = s }
+            else if let s = attrs[.fileSizeKey] as? Int { size = Int64(s) }
+            else if let s = attrs[.fileSizeKey] as? NSNumber { size = s.int64Value }
+            if size > maxSize {
+                throw SMBError.denied("文件过大（\(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))）")
+            }
         }
-        return try await s.contents(atPath: path)
+        return try await c.contents(atPath: path)
     }
 
     // MARK: 文件操作
     func remove(server: ServerConfig, password: String, path: String) async throws {
-        let s = try await session(server, password: password)
-        try await s.removeItem(atPath: path)
+        let c = try await client(server, password: password)
+        try await c.removeItem(atPath: path)
     }
 
     func rename(server: ServerConfig, password: String, from: String, to: String) async throws {
-        let s = try await session(server, password: password)
-        try await s.moveItem(atPath: from, toPath: to)
+        let c = try await client(server, password: password)
+        try await c.moveItem(atPath: from, toPath: to)
     }
 
     func move(server: ServerConfig, password: String, from: String, to: String) async throws {
-        let s = try await session(server, password: password)
-        try await s.moveItem(atPath: from, toPath: to)
+        let c = try await client(server, password: password)
+        try await c.moveItem(atPath: from, toPath: to)
     }
 
     func copy(server: ServerConfig, password: String, from: String, to: String) async throws {
-        let s = try await session(server, password: password)
-        try await s.copyItem(atPath: from, toPath: to)
+        let c = try await client(server, password: password)
+        try await c.copyItem(atPath: from, toPath: to, recursive: true, progress: nil)
     }
 
     func createFolder(server: ServerConfig, password: String, path: String) async throws {
-        let s = try await session(server, password: password)
-        try await s.createDirectory(atPath: path)
+        let c = try await client(server, password: password)
+        try await c.createDirectory(atPath: path)
     }
 
     func write(server: ServerConfig, password: String, data: Data, to path: String) async throws {
-        let s = try await session(server, password: password)
-        try await s.write(data: data, toPath: path)
+        let c = try await client(server, password: password)
+        try await c.write(data: data, toPath: path, progress: nil)
     }
 }

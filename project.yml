@@ -7,6 +7,11 @@ options:
   createIntermediateGroups: true
   groupSortPosition: top
 
+packages:
+  AMSMB2:
+    url: https://github.com/amosavian/AMSMB2
+    from: 4.0.0
+
 settings:
   base:
     MARKETING_VERSION: "1.0.0"
@@ -24,6 +29,9 @@ targets:
         excludes:
           - "Info.plist"
           - "*.md"
+    dependencies:
+      - package: AMSMB2
+        product: AMSMB2
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.fnshare.app

@@ -26,6 +26,14 @@ jobs:
         run: |
           xcodegen generate
           pod install --repo-update
+          ls -la
+
+      - name: 解析 Swift Package 依赖
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -workspace FnShare.xcworkspace \
+            -scheme FnShare \
+            -clonedSourcePackagesDirPath SPM
 
       - name: 编译（不签名）
         run: |
@@ -35,18 +43,24 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
+            -clonedSourcePackagesDirPath SPM \
             -destination 'generic/platform=iOS' \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGN_ENTITLEMENTS="" \
-            build | tee build.log | xcpretty || true
-          tail -80 build.log
+            build 2>&1 | tee build.log
+
+      - name: 显示日志尾部
+        if: always()
+        run: |
+          tail -120 build.log || true
 
       - name: 打包 ipa
         run: |
           APP_PATH=$(find build/Build/Products -name "FnShare.app" -type d | head -1)
           echo "APP: $APP_PATH"
+          if [ -z "$APP_PATH" ]; then echo "没有找到 FnShare.app"; exit 1; fi
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/

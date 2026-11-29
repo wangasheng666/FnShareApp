@@ -4,10 +4,9 @@ platform :ios, '17.0'
 inhibit_all_warnings!
 
 target 'FnShare' do
-  # 文件浏览：SMB2 / SMB3（底层 libsmb2），纯 Swift API，async/await
-  pod 'AMSMB2', '~> 3.1'
   # 播放器：VLC 内核，全格式解封装 + VideoToolbox 硬解 + 内封/外挂字幕 + 多音轨
-  pod 'MobileVLCKit', '~> 3.5'
+  # SMB 库（AMSMB2）改由 Swift Package Manager 引入，见 project.yml
+  pod 'MobileVLCKit', '4.0.0a2'
 
   use_frameworks! :linkage => :static
 end
