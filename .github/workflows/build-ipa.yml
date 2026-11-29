@@ -67,7 +67,7 @@ jobs:
           APP_NAME=$(basename "$APP_PATH")
           mkdir -p "Payload/$APP_NAME/Frameworks"
           # SwiftPM 产生的动态 framework（如 AMSMB2）在 CODE_SIGNING_ALLOWED=NO 时不会自动 embed，这里手工补齐
-          for d in build/Build/Products/Release-iphoneos/PackageFrameworks build/Build/Products/Release-iphoneos; do
+          for d in build/Build/Products/Release-iphoneos/PackageFrameworks; do
             if [ -d "$d" ]; then
               for fw in "$d"/*.framework; do
                 [ -d "$fw" ] || continue
