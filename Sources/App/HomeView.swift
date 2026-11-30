@@ -13,29 +13,62 @@ struct HomeView: View {
     @State private var editTarget: ServerConfig?
     @State private var path: [FolderRoute] = []
     @State private var shareDates: [UUID: Date] = [:]
+    @State private var topTick = 0
+    @State private var sidebarOpen = false
 
     var body: some View {
         NavigationStack(path: $path) {
-            ZStack(alignment: .top) {
+            ZStack(alignment: .trailing) {
                 FnColor.bg.ignoresSafeArea()
 
                 VStack(spacing: 0) {
                     header
-                    if showFuncBar { funcBar }
-                    ScrollView {
-                        LazyVGrid(columns: cols, spacing: 14) {
-                            ForEach(visibleServers) { server in
-                                shareCard(server)
+
+                    // 下拉栏是浮在卡片上层；打开时卡片整体往下挪一点
+                    ZStack(alignment: .top) {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                Color.clear.frame(height: 0).id("top")
+                                LazyVGrid(columns: cols, spacing: 14) {
+                                    ForEach(visibleServers) { server in
+                                        shareCard(server)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.top, showFuncBar ? 12 : 0)
+                                .padding(.bottom, 16)
+
+                                if visibleServers.isEmpty {
+                                    emptyView
+                                }
+                            }
+                            .onChange(of: topTick) { _, _ in
+                                withAnimation { proxy.scrollTo("top", anchor: .top) }
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.top, 0)
-                        .padding(.bottom, 16)
 
-                        if visibleServers.isEmpty {
-                            emptyView
+                        if showFuncBar {
+                            FnMenuPanel(items: funcItems)
+                                .padding(.horizontal, 6)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                                .zIndex(2)
                         }
                     }
+                }
+
+                // 侧边栏：默认藏在右边，从右边缘往左滑才出来（网页 .sidebar 同一套）
+                if sidebarOpen {
+                    FnSideButtons(canBack: false, canForward: false,
+                                  onTop: { topTick += 1; closeSidebar() },
+                                  onBack: { closeSidebar() },
+                                  onForward: { closeSidebar() },
+                                  onHome: { closeSidebar() })
+                        .padding(.trailing, 0)
+                        .offset(y: 40)
+                        .transition(.move(edge: .trailing))
+                        .zIndex(3)
+                } else {
+                    EmptyView()
                 }
 
                 if let t = model.toastText {
@@ -47,6 +80,17 @@ struct HomeView: View {
                     .allowsHitTesting(false)
                 }
             }
+            .animation(.easeOut(duration: 0.22), value: showFuncBar)
+            .animation(.easeOut(duration: 0.26), value: sidebarOpen)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 42)
+                    .onEnded { v in
+                        let dx = v.translation.width
+                        guard abs(dx) > 70, abs(v.translation.height) < 55 else { return }
+                        if v.startLocation.x > UIScreen.main.bounds.width - 40, dx < 0 { openSidebar() }
+                        else if sidebarOpen, dx > 0 { closeSidebar() }
+                    }
+            )
             .navigationBarHidden(true)
             .navigationDestination(for: FolderRoute.self) { route in
                 BrowseView(serverID: route.serverID, path: route.path)
@@ -68,6 +112,9 @@ struct HomeView: View {
         }
         .tint(FnColor.blue)
     }
+
+    private func openSidebar() { sidebarOpen = true }
+    private func closeSidebar() { sidebarOpen = false }
 
     /// 首页卡片要显示「文件夹 2026-11-25」，向 NAS 取每个共享根目录的修改时间
     private func loadShareDates() async {
@@ -120,11 +167,11 @@ struct HomeView: View {
             // 第二行：当前路径（可横向滑动、可点）+ 右侧「…」
             HStack(spacing: 8) {
                 Text("当前路径：")
-                    .font(.system(size: 14))
+                    .font(.system(size: 15))
                     .foregroundStyle(FnColor.blueLight)
                     .fixedSize()
 
-                FnBreadcrumb(segs: [FnCrumbSeg(title: "/ 【所有共享磁盘/目录】", path: nil)], maxWidth: 190) { _ in }
+                FnBreadcrumb(segs: [FnCrumbSeg(title: "【所有共享磁盘/目录】", path: nil)], maxWidth: 205) { _ in }
 
                 Spacer(minLength: 0)
 
@@ -133,12 +180,21 @@ struct HomeView: View {
                 }
             }
             .padding(.leading, 10)
-            .padding(.trailing, 7)
+            .padding(.trailing, 9)
             .frame(height: 40)
-            .padding(.top, 12)
-            .padding(.bottom, 26)
+            .padding(.top, 10)
+            .padding(.bottom, 11)
         }
-        .background(FnColor.bg)
+        // 白色导航条 + 下边投影；左右各留 6pt，所以比屏幕窄一点，「…」右侧自然留出间隙
+        .background(Color.white)
+        .clipShape(
+            UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 14,
+                                   bottomTrailingRadius: 14, topTrailingRadius: 0,
+                                   style: .continuous)
+        )
+        .shadow(color: .black.opacity(0.10), radius: 4, x: 0, y: 2)
+        .padding(.horizontal, 6)
+        .padding(.bottom, showFuncBar ? 22 : 10)
     }
 
     // MARK: 功能栏（首页，与子页面同一套 18 个按钮）

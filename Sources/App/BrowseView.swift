@@ -42,6 +42,9 @@ struct BrowseView: View {
     @State private var page = 1
     @State private var ascending = true
     @State private var menuOpen = false
+    @State private var sidebarOpen = false
+    @State private var highlightPath: String?
+    @State private var pendingFocus: String?
 
     @State private var query = ""
     @State private var searching = false
@@ -107,7 +110,7 @@ struct BrowseView: View {
     private var currentPath: String { stack.last ?? path }
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
+        ZStack(alignment: .trailing) {
             FnColor.bg.ignoresSafeArea()
 
             if server == nil {
@@ -118,20 +121,34 @@ struct BrowseView: View {
             } else {
                 VStack(spacing: 0) {
                     header
-                    if menuOpen { FnMenuPanel(items: menuItems) }
-                    content
+                    ZStack(alignment: .top) {
+                        content
+                        // 下拉栏浮在卡片上层（不是把内容压下去），同时卡片会整体微微下移
+                        if menuOpen {
+                            FnMenuPanel(items: menuItems)
+                                .padding(.horizontal, 6)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                                .zIndex(2)
+                        }
+                    }
                     if !model.clipboard.isEmpty { pasteBar }
                 }
             }
 
-            FnSideButtons(canBack: !stack.isEmpty,
-                          canForward: !forward.isEmpty,
-                          onTop: { topTick += 1 },
-                          onBack: { goBack() },
-                          onForward: { goForward() },
-                          onHome: { dismiss() })
-                .padding(.trailing, 10)
-                .padding(.bottom, 24)
+            if sidebarOpen {
+                FnSideButtons(canBack: !stack.isEmpty,
+                              canForward: !forward.isEmpty,
+                              onTop: { topTick += 1; closeSidebar() },
+                              onBack: { goBack(); closeSidebar() },
+                              onForward: { goForward(); closeSidebar() },
+                              onHome: { dismiss() })
+                    .offset(y: 40)
+                    .transition(.move(edge: .trailing))
+                    .zIndex(3)
+            } else {
+                // 右边缘往左滑 = 打开侧边栏，交给下面的 sidebarGesture 处理（这里不做遮挡）
+                EmptyView()
+            }
 
             if let t = model.toastText {
                 VStack { Spacer(); FnToast(text: t).padding(.bottom, 80) }
@@ -142,6 +159,17 @@ struct BrowseView: View {
                     .padding(12).background(.ultraThinMaterial, in: Capsule()).padding(.bottom, 80) }
             }
         }
+        .animation(.easeOut(duration: 0.22), value: menuOpen)
+        .animation(.easeOut(duration: 0.26), value: sidebarOpen)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 42)
+                .onEnded { v in
+                    let dx = v.translation.width
+                    guard abs(dx) > 70, abs(v.translation.height) < 55 else { return }
+                    if v.startLocation.x > UIScreen.main.bounds.width - 40, dx < 0 { openSidebar() }
+                    else if sidebarOpen, dx > 0 { closeSidebar() }
+                }
+        )
         .navigationBarBackButtonHidden(true)
         .task(id: currentPath) { await load() }
         .sheet(item: $playTarget) { t in
@@ -229,11 +257,11 @@ struct BrowseView: View {
             // 第二行：当前路径（可横滑、每段可点）+ 右侧「…」
             HStack(spacing: 8) {
                 Text("当前路径：")
-                    .font(.system(size: 14))
+                    .font(.system(size: 15))
                     .foregroundStyle(FnColor.blueLight)
                     .fixedSize()
 
-                FnBreadcrumb(segs: crumbSegs, maxWidth: 190) { p in goto(p) }
+                FnBreadcrumb(segs: crumbSegs, maxWidth: 205) { p in goto(p) }
 
                 Spacer(minLength: 0)
 
@@ -242,24 +270,30 @@ struct BrowseView: View {
                 }
             }
             .padding(.leading, 10)
-            .padding(.trailing, 7)
+            .padding(.trailing, 9)
             .frame(height: 40)
-            .padding(.top, 12)
-            .padding(.bottom, 26)
+            .padding(.top, 10)
+            .padding(.bottom, 11)
         }
-        .background(FnColor.bg)
+        // 白色导航条 + 下边投影（比屏幕窄 12pt，「…」右侧留出间隙）
+        .background(Color.white)
+        .clipShape(
+            UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 14,
+                                   bottomTrailingRadius: 14, topTrailingRadius: 0,
+                                   style: .continuous)
+        )
+        .shadow(color: .black.opacity(0.10), radius: 4, x: 0, y: 2)
+        .padding(.horizontal, 6)
+        .padding(.bottom, menuOpen ? 22 : 10)
     }
 
     /// 网页版面包屑：/  →  共享名  →  各级目录（最后一级不可点）
     private var crumbSegs: [FnCrumbSeg] {
         let cp = currentPath
         if cp == "/" {
-            return [FnCrumbSeg(title: "/ 【根目录】", path: nil)]
+            return [FnCrumbSeg(title: "【根目录】", path: nil)]
         }
-        var out: [FnCrumbSeg] = [FnCrumbSeg(title: "/", path: "/")]
-        if let s = server {
-            out.append(FnCrumbSeg(title: s.name, path: "/"))
-        }
+        var out: [FnCrumbSeg] = [FnCrumbSeg(title: server?.name ?? "根目录", path: "/")]
         let comps = cp.split(separator: "/").map(String.init)
         var acc = ""
         for (i, c) in comps.enumerated() {
@@ -386,6 +420,7 @@ struct BrowseView: View {
                     LazyVGrid(columns: cols, spacing: 14) {
                         ForEach(pageItems) { item in
                             cell(item)
+                                .id(item.path)
                                 .background(
                                     GeometryReader { g in
                                         Color.clear
@@ -398,7 +433,7 @@ struct BrowseView: View {
                         }
                     }
                     .padding(.horizontal, 10)
-                    .padding(.top, 0)
+                    .padding(.top, menuOpen ? 12 : 0)
                     .coordinateSpace(name: "grid")
                     .simultaneousGesture(dragSelectGesture)
 
@@ -411,6 +446,23 @@ struct BrowseView: View {
                 }
                 .onChange(of: topTick) { _, _ in
                     withAnimation { proxy.scrollTo("top", anchor: .top) }
+                }
+                // 前进 / 后退：先把那个文件夹滚到视窗中间，再亮一下（网页的卡片高亮效果）
+                .onChange(of: pageItems.map(\.path)) { _, _ in
+                    guard let p = pendingFocus else { return }
+                    guard pageItems.contains(where: { $0.path == p }) else { return }
+                    pendingFocus = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        withAnimation(.easeInOut(duration: 0.35)) {
+                            proxy.scrollTo(p, anchor: .center)
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                            withAnimation(.easeOut(duration: 0.18)) { highlightPath = p }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                                withAnimation(.easeOut(duration: 0.45)) { highlightPath = nil }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -426,6 +478,7 @@ struct BrowseView: View {
                    selected: selected.contains(item.path),
                    selectMode: selectMode,
                    actionsOpen: actionsOpenPath == item.path,
+                   highlight: highlightPath == item.path,
                    onTitleTap: {
                        if selectMode {
                            toggle(item.path)
@@ -482,6 +535,11 @@ struct BrowseView: View {
                 let dx = v.translation.width
                 let dy = v.translation.height
                 guard abs(dx) > 70, abs(dy) < 55 else { return }
+                // 从右边缘往左滑 → 弹出侧边栏（网页 .sidebar 同一套）
+                if v.startLocation.x > UIScreen.main.bounds.width - 40, dx < 0 {
+                    openSidebar(); return
+                }
+                if sidebarOpen, dx > 0 { closeSidebar(); return }
                 if dx > 0 { goBack() } else { goForward() }
             }
     }
@@ -692,6 +750,9 @@ struct BrowseView: View {
 
     // MARK: - 数据
 
+    private func openSidebar() { sidebarOpen = true }
+    private func closeSidebar() { sidebarOpen = false }
+
     private func load() async {
         guard let server else { return }
         loading = true
@@ -718,15 +779,16 @@ struct BrowseView: View {
 
     private func goBack() {
         guard !stack.isEmpty else { dismiss(); return }
+        // 记住"刚刚离开的那个文件夹"，回到上一层后把它滚到视窗中间并高亮
+        pendingFocus = currentPath
         forward.append(currentPath)
-        let p = stack.removeLast()
+        stack.removeLast()
         page = 1
-        _ = p
-        // currentPath 由 stack.last 决定，任务自动重载
     }
 
     private func goForward() {
         guard let next = forward.popLast() else { return }
+        pendingFocus = next
         stack.append(next)
         page = 1
     }

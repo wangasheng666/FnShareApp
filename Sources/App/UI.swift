@@ -102,20 +102,14 @@ struct FnSearchBar: View {
     var body: some View {
         HStack(spacing: 0) {
             TextField(placeholder, text: $text)
-                .font(.system(size: 14))
+                .font(.system(size: 15))
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .submitLabel(.search)
                 .onSubmit(onSubmit)
                 .padding(.leading, 15)
                 .padding(.trailing, 6)
-                .frame(width: 183, height: 31)
-                .background(Color.white)
-                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .stroke(FnColor.border, lineWidth: 1)
-                )
+                .frame(height: 31)
 
             Button(action: onSubmit) {
                 Text("搜索")
@@ -129,9 +123,15 @@ struct FnSearchBar: View {
                     )
             }
             .buttonStyle(.plain)
-            .offset(x: -1)
-            .zIndex(1)
         }
+        // 整条只留一圈外框（用输入框的灰色），输入框自己不再画边框
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(FnColor.border, lineWidth: 1)
+        )
+        .frame(width: 243)
     }
 }
 
@@ -169,19 +169,26 @@ struct FnBreadcrumb: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(segs) { s in
+            HStack(spacing: 5) {
+                ForEach(Array(segs.enumerated()), id: \.element.id) { pair in
+                    let s = pair.element
+                    if pair.offset > 0 {
+                        Text("/")
+                            .font(.system(size: 15))
+                            .foregroundStyle(Color(hex: 0x999999))
+                            .fixedSize()
+                    }
                     if let p = s.path {
                         Button { onTap(p) } label: {
                             Text(s.title)
-                                .font(.system(size: 14))
+                                .font(.system(size: 15))
                                 .foregroundStyle(FnColor.blueLight)
                                 .fixedSize()
                         }
                         .buttonStyle(.plain)
                     } else {
                         Text(s.title)
-                            .font(.system(size: 14))
+                            .font(.system(size: 15))
                             .foregroundStyle(FnColor.ink)
                             .fixedSize()
                     }
@@ -216,6 +223,8 @@ struct FnFileCard: View {
     var selected: Bool = false
     var selectMode: Bool = false
     var actionsOpen: Bool = false
+    /// 前进 / 后退回到某个文件夹时的高亮（网页 .picked：蓝色光圈 + 大阴影 + 缩一点）
+    var highlight: Bool = false
     var onTitleTap: () -> Void = {}
     var onDelete: () -> Void = {}
     var onRename: () -> Void = {}
@@ -285,13 +294,16 @@ struct FnFileCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(borderColor, lineWidth: selected ? 2 : 1)
+                .stroke(selected || highlight ? FnColor.blue : borderColor,
+                        lineWidth: selected || highlight ? 2 : 1)
         )
-        .shadow(color: .black.opacity(selected ? 0.26 : 0.08),
-                radius: selected ? 10 : 3,
-                x: 0, y: selected ? 8 : 3)
-        .scaleEffect(selected ? 0.935 : 1)
-        .animation(.easeOut(duration: 0.15), value: selected)
+        // 平时没有投影（网页手机上也是干净的），只在选中 / 前进后退高亮时才有
+        .shadow(color: .black.opacity(highlight ? 0.34 : (selected ? 0.24 : 0)),
+                radius: highlight ? 13 : (selected ? 9 : 0),
+                x: 0, y: highlight ? 9 : (selected ? 7 : 0))
+        .scaleEffect(highlight ? 0.955 : (selected ? 0.935 : 1))
+        .animation(.easeOut(duration: 0.22), value: selected)
+        .animation(.easeOut(duration: 0.22), value: highlight)
         .task(id: item.path) { await loadCover() }
     }
 
@@ -316,6 +328,7 @@ struct FnFileCard: View {
                 Image(uiImage: cover)
                     .resizable()
                     .scaledToFill()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
             } else if item.isDirectory {
                 Image(systemName: "folder.fill")
@@ -390,19 +403,69 @@ struct FnMenuItem {
 
 struct FnMenuPanel: View {
     let items: [FnMenuItem]
-    private let cols = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+
+    /// 网页实测（layoutBar）：按钮高 28、字号 11px、白色底 + 1px #3498db 蓝边 + 4px 圆角；
+    /// 底板是灰色半透明（rgba(100,100,100,.70)），上边直角、下边 10px 圆角，四周留 8px。
+    private let perRow = 4
+    private let gap: CGFloat = 6
+
+    private var rows: [[FnMenuItem]] {
+        stride(from: 0, to: items.count, by: perRow).map {
+            Array(items[$0 ..< min($0 + perRow, items.count)])
+        }
+    }
 
     var body: some View {
-        LazyVGrid(columns: cols, spacing: 8) {
-            ForEach(Array(items.enumerated()), id: \.offset) { pair in
-                FnButton(title: pair.element.title, style: pair.element.style,
-                         disabled: pair.element.disabled, action: pair.element.action)
+        VStack(spacing: gap) {
+            ForEach(Array(rows.enumerated()), id: \.offset) { pair in
+                HStack(spacing: gap) {
+                    ForEach(Array(pair.element.enumerated()), id: \.offset) { item in
+                        panelButton(item.element)
+                    }
+                    if pair.element.count < perRow {
+                        ForEach(0 ..< (perRow - pair.element.count), id: \.self) { _ in
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: 28)
+                        }
+                    }
+                }
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 8)
-        .background(FnColor.barBg)
-        .overlay(Rectangle().fill(Color(hex: 0xE4E8EF)).frame(height: 1), alignment: .bottom)
+        .padding(8)
+        .frame(maxWidth: .infinity)
+        .background(
+            UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 10,
+                                   bottomTrailingRadius: 10, topTrailingRadius: 0,
+                                   style: .continuous)
+                .fill(Color(white: 0.42).opacity(0.72))
+        )
+        .overlay(
+            UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 10,
+                                   bottomTrailingRadius: 10, topTrailingRadius: 0,
+                                   style: .continuous)
+                .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
+        )
+        .shadow(color: .black.opacity(0.20), radius: 11, y: 8)
+    }
+
+    private func panelButton(_ item: FnMenuItem) -> some View {
+        Button(action: item.action) {
+            Text(item.title)
+                .font(.system(size: 11))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .foregroundStyle(item.style == .blue ? Color.white : FnColor.blueLight)
+                .frame(maxWidth: .infinity)
+                .frame(height: 28)
+                .background(item.style == .blue ? FnColor.blueLight : Color.white,
+                            in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .stroke(item.style == .blue ? Color.clear : FnColor.blueLight, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(item.disabled)
+        .opacity(item.disabled ? 0.45 : 1)
     }
 }
 
@@ -411,33 +474,32 @@ struct FnMenuPanel: View {
 struct FnSideButtons: View {
     var canBack: Bool
     var canForward: Bool
-    var onTop: () -> Void
-    var onBack: () -> Void
-    var onForward: () -> Void
-    var onHome: () -> Void
+    var onTop: () -> Void = {}
+    var onBack: () -> Void = {}
+    var onForward: () -> Void = {}
+    var onHome: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 10) {
-            side("arrow.up.to.line", enabled: true, action: onTop)
-            side("chevron.left", enabled: canBack, action: onBack)
-            side("chevron.right", enabled: canForward, action: onForward)
-            side("house", enabled: true, action: onHome)
+            side("chevron.left", color: 0x3498DB, enabled: canBack, action: onBack)
+            side("chevron.right", color: 0x9B59B6, enabled: canForward, action: onForward)
+            side("arrow.up.to.line", color: 0xF39C12, enabled: true, action: onTop)
+            side("house.fill", color: 0x27AE60, enabled: true, action: onHome)
         }
-        .padding(8)
-        .background(Color.white.opacity(0.9), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(hex: 0xE4E8EF), lineWidth: 1))
-        .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
     }
 
-    private func side(_ name: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+    /// 网页：40×40 圆形实心按钮（蓝/紫/橙/绿），白色图标 16，阴影 0 2 8 黑 15%
+    private func side(_ name: String, color: UInt32, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: name)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(enabled ? FnColor.blueLight : Color(hex: 0xB9C0CC))
-                .frame(width: 34, height: 34)
-                .background(FnColor.bg, in: RoundedRectangle(cornerRadius: 8))
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 40, height: 40)
+                .background(Color(hex: color), in: Circle())
+                .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.5)
     }
 }
