@@ -126,11 +126,12 @@ struct BrowseView: View {
                         // 下拉栏浮在卡片上层（不是把内容压下去），同时卡片会整体微微下移
                         if menuOpen {
                             FnMenuPanel(items: menuItems)
-                                .padding(.horizontal, 6)
-                                .transition(.opacity.combined(with: .move(edge: .top)))
+                                .transition(.move(edge: .top))
                                 .zIndex(2)
                         }
                     }
+                    // 面板只从导航条下沿滑出，不允许飘到导航条上方
+                    .clipped()
                     if !model.clipboard.isEmpty { pasteBar }
                 }
             }
@@ -275,9 +276,13 @@ struct BrowseView: View {
             .padding(.top, 10)
             .padding(.bottom, 11)
         }
-        // 白色导航条：左右填满、下边直角、顶到状态栏
-        .background(Color.white.ignoresSafeArea(edges: .top))
-        .shadow(color: .black.opacity(0.10), radius: 4, x: 0, y: 2)
+        // 白色导航条：左右填满、下边直角、顶到状态栏；投影只加在白色底板上
+        .background(
+            Rectangle()
+                .fill(Color.white)
+                .ignoresSafeArea(edges: .top)
+                .shadow(color: .black.opacity(0.10), radius: 4, x: 0, y: 2)
+        )
         .padding(.bottom, menuOpen ? 0 : 10)
     }
 

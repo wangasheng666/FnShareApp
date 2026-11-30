@@ -49,11 +49,12 @@ struct HomeView: View {
 
                         if showFuncBar {
                             FnMenuPanel(items: funcItems)
-                                .padding(.horizontal, 6)
-                                .transition(.opacity.combined(with: .move(edge: .top)))
+                                .transition(.move(edge: .top))
                                 .zIndex(2)
                         }
                     }
+                    // 裁掉面板向上的滑动位移，让它只从导航条下沿「滑出来」，不会飘到导航条上
+                    .clipped()
                 }
 
                 // 侧边栏：默认藏在右边，从右边缘往左滑才出来（网页 .sidebar 同一套）
@@ -191,9 +192,14 @@ struct HomeView: View {
             .padding(.top, 10)
             .padding(.bottom, 11)
         }
-        // 白色导航条：左右填满、下边直角、一直顶到屏幕最上面（含状态栏）；下边只有投影
-        .background(Color.white.ignoresSafeArea(edges: .top))
-        .shadow(color: .black.opacity(0.10), radius: 4, x: 0, y: 2)
+        // 白色导航条：左右填满、下边直角、顶到状态栏；投影只加在白色底板上，
+        // 不落到里面的搜索框 / 图标 / 下拉按钮上
+        .background(
+            Rectangle()
+                .fill(Color.white)
+                .ignoresSafeArea(edges: .top)
+                .shadow(color: .black.opacity(0.10), radius: 4, x: 0, y: 2)
+        )
         .padding(.bottom, showFuncBar ? 0 : 10)
     }
 

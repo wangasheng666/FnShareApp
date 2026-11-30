@@ -145,8 +145,7 @@ struct FnMoreChip: View {
             Text("...")
                 .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(FnColor.grayText)
-                .frame(width: 52, height: 24)
-                .padding(.bottom, 7)
+                .frame(width: 52, height: 31)
                 .background(FnColor.softBg, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -233,8 +232,14 @@ struct FnFileCard: View {
     @State private var loaded = false
 
     /// 网页版实测（截图按 3 倍像素反算）：卡片高 195、封面高 145、边框 1px。
-    private var coverHeight: CGFloat { 145 }
-    private var cardHeight: CGFloat { 195 }
+    /// 网页真值：普通卡片 195 高、封面 145；视频卡（.video-special）124 高、封面 80。
+    /// 被 [] 包裹的文件名按普通卡片处理（和文件夹一样大）。
+    private var isBracketName: Bool { item.name.contains("[") || item.name.contains("]") }
+    private var compactVideo: Bool { item.isVideo && !isBracketName }
+    private var coverHeight: CGFloat { compactVideo ? 80 : 145 }
+    private var cardHeight: CGFloat { compactVideo ? 124 : 195 }
+    private var titleSize: CGFloat { compactVideo ? 13 : 14 }
+    private var metaSize: CGFloat { compactVideo ? 11 : 10 }
 
     private var borderColor: Color {
         if selected { return FnColor.blue }
@@ -253,12 +258,12 @@ struct FnFileCard: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.name)
-                        .font(.system(size: item.isVideo ? 13 : 14, weight: .medium))
+                        .font(.system(size: titleSize, weight: .medium))
                         .foregroundStyle(FnColor.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Text(metaText)
-                        .font(.system(size: 10))
+                        .font(.system(size: metaSize))
                         .foregroundStyle(FnColor.meta)
                         .lineLimit(1)
                 }
@@ -301,7 +306,6 @@ struct FnFileCard: View {
         .shadow(color: .black.opacity(highlight ? 0.34 : (selected ? 0.24 : 0)),
                 radius: highlight ? 13 : (selected ? 9 : 0),
                 x: 0, y: highlight ? 9 : (selected ? 7 : 0))
-        .scaleEffect(highlight ? 0.955 : (selected ? 0.935 : 1))
         .animation(.easeOut(duration: 0.22), value: selected)
         .animation(.easeOut(duration: 0.22), value: highlight)
         .task(id: item.path) { await loadCover() }
