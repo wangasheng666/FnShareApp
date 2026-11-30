@@ -314,7 +314,17 @@ struct AddServerView: View {
     }
 
     private func prefill() {
-        guard let e = editing else { return }
+        guard let e = editing else {
+            // 新增时：同一台主机已经存过账号密码，就自动带上，免得又空密码登录被拒
+            if let saved = model.servers.first(where: { $0.host == host }) {
+                let p = model.password(for: saved)
+                if !p.isEmpty {
+                    if user.isEmpty { user = saved.user }
+                    password = p
+                }
+            }
+            return
+        }
         name = e.name
         host = e.host
         port = String(e.port)
