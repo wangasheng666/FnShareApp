@@ -41,10 +41,12 @@ struct HomeView: View {
                             }
                         }
                         .background(FnColor.bg)
+                        .scrollIndicators(.hidden)
                         // 内容画到屏幕最底部，去掉底部白色区域
                         .ignoresSafeArea(edges: .bottom)
                         .safeAreaPadding(.bottom, 20)
                         .contentMargins(.top, navH + (showFuncBar ? 34 : 10), for: .scrollContent)
+                        .animation(.easeInOut(duration: 0.26), value: showFuncBar)
                         .onChange(of: topTick) { _, _ in
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         }
@@ -91,7 +93,7 @@ struct HomeView: View {
                     .allowsHitTesting(false)
                 }
             }
-            .animation(.easeOut(duration: 0.22), value: showFuncBar)
+            .animation(.easeInOut(duration: 0.26), value: showFuncBar)
             .animation(.easeOut(duration: 0.26), value: sidebarOpen)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 42)
@@ -162,7 +164,7 @@ struct HomeView: View {
             // 第一行：网页版搜索条整体贴右、左边留空 —— 这里放一个图标先占位
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.easeOut(duration: 0.16)) { showFuncBar.toggle() }
+                    withAnimation(.easeInOut(duration: 0.26)) { showFuncBar.toggle() }
                 } label: {
                     Image(systemName: "internaldrive.fill")
                         .font(.system(size: 15))
@@ -193,7 +195,7 @@ struct HomeView: View {
                 Spacer(minLength: 0)
 
                 FnMoreChip {
-                    withAnimation(.easeOut(duration: 0.16)) { showFuncBar.toggle() }
+                    withAnimation(.easeInOut(duration: 0.26)) { showFuncBar.toggle() }
                 }
             }
             .padding(.leading, 10)

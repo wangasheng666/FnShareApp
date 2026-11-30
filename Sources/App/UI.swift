@@ -198,6 +198,8 @@ struct FnBreadcrumb: View {
                 }
                 .padding(.trailing, 2)
             }
+            // 永远贴住末尾：当前目录那一段一定露在最右边
+            .defaultScrollAnchor(.trailing)
             // 路径始终跟着当前目录：进入 / 返回后自动把当前这一段滚到可见处
             .onAppear { scrollToEnd(proxy, animated: false) }
             .onChange(of: segs.map(\.title)) { _, _ in scrollToEnd(proxy, animated: true) }
