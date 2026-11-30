@@ -122,94 +122,71 @@ struct HomeView: View {
         .background(FnColor.bg)
     }
 
-    // MARK: 功能栏（首页）
+    // MARK: 功能栏（首页，与子页面同一套 18 个按钮）
+
+    private var allSelected: Bool {
+        !visibleServers.isEmpty && selected.count == visibleServers.count
+    }
+
+    private var funcItems: [FnMenuItem] {
+        var items: [FnMenuItem] = []
+        items.append(FnMenuItem(title: "正序", style: ascending ? .blue : .white, disabled: false) { ascending = true; showFuncBar = true })
+        items.append(FnMenuItem(title: "倒序", style: ascending ? .white : .blue, disabled: false) { ascending = false; showFuncBar = true })
+        items.append(FnMenuItem(title: "提取封面", style: .white, disabled: true) {})
+        items.append(FnMenuItem(title: "显示数量", style: .white, disabled: true) {})
+        items.append(FnMenuItem(title: "更新", style: .orange, disabled: false) { model.toast("共享列表已是最新") })
+        items.append(FnMenuItem(title: "添加共享", style: .green, disabled: false) { showAdd = true })
+        items.append(FnMenuItem(title: allSelected ? "取消全选" : "全选", style: allSelected ? .blue : .white,
+                                disabled: visibleServers.isEmpty) {
+            if allSelected {
+                selected.removeAll()
+                selectMode = false
+            } else {
+                selectMode = true
+                selected = Set(visibleServers.map { $0.id })
+            }
+        })
+        items.append(FnMenuItem(title: "全部删除", style: .white, disabled: selected.isEmpty) { showDeleteConfirm = true })
+        for t in ["去除", "添加[]", "复制", "粘贴", "移动", "移动确认", "备份图片", "上传文件", "手动提取封面", "新建文件夹"] {
+            items.append(FnMenuItem(title: t, style: .white, disabled: true) {})
+        }
+        return items
+    }
 
     private var funcBar: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 6) {
-                FnButton(title: "正序", style: ascending ? .blue : .white) { ascending = true }
-                FnButton(title: "倒序", style: ascending ? .white : .blue) { ascending = false }
-                FnButton(title: "更新", style: .orange) { model.toast("共享列表已是最新") }
-                FnButton(title: "添加共享", style: .green) { showAdd = true }
-            }
-            HStack(spacing: 6) {
-                FnButton(title: selectMode ? "取消选择" : "选择", style: selectMode ? .blue : .white) {
-                    selectMode.toggle()
-                    if !selectMode { selected.removeAll() }
-                    showFuncBar = true
-                }
-                FnButton(title: "全选", style: .white, disabled: !selectMode) {
-                    selected = Set(visibleServers.map { $0.id })
-                }
-                FnButton(title: "全部删除", style: .white, disabled: selected.isEmpty) { showDeleteConfirm = true }
-                FnButton(title: "取消", style: .gray) { showFuncBar = false }
-            }
-            if selected.isEmpty == false {
-                Text("已选中 \(selected.count) 项，长按卡片可编辑")
-                    .font(.system(size: 12))
-                    .foregroundStyle(FnColor.meta)
-            }
-        }
-        .padding(8)
-        .background(Color(hex: 0xF1F3F7))
+        FnMenuPanel(items: funcItems)
     }
 
     // MARK: 共享卡片
 
     @ViewBuilder
     private func shareCard(_ server: ServerConfig) -> some View {
-        VStack(spacing: 0) {
-            ZStack {
-                Color(hex: 0xEEF1F6)
-                Image(systemName: "externaldrive.fill")
-                    .font(.system(size: 44))
-                    .foregroundStyle(FnColor.blueLight)
+        let item = FileItem(name: server.name, path: "/", isDirectory: true, size: 0, modified: nil)
+        FnFileCard(item: item,
+                   server: server,
+                   password: model.password(for: server),
+                   selected: selected.contains(server.id),
+                   selectMode: selectMode,
+                   onTitleTap: {
+                       if selectMode { toggleSelect(server.id) } else { editTarget = server }
+                   })
+            .contentShape(Rectangle())
+            .onTapGesture {
                 if selectMode {
-                    ZStack {
-                        Circle().fill(selected.contains(server.id) ? FnColor.green : Color(hex: 0xD9DEE8))
-                            .frame(width: 26, height: 26)
-                        if selected.contains(server.id) {
-                            Image(systemName: "checkmark").font(.system(size: 13, weight: .bold)).foregroundStyle(.white)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .padding(6)
+                    toggleSelect(server.id)
+                } else {
+                    path.append(FolderRoute(serverID: server.id, path: "/"))
                 }
             }
-            .frame(height: 96)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(server.name)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(FnColor.ink)
-                    .lineLimit(1)
-                Text("\(server.host) · 账号 \(server.user)")
-                    .font(.system(size: 12))
-                    .foregroundStyle(FnColor.meta)
-                    .lineLimit(1)
+            .onLongPressGesture(minimumDuration: 0.4) {
+                if selectMode {
+                    selectMode = false
+                    selected.removeAll()
+                } else {
+                    selectMode = true
+                    selected.insert(server.id)
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 7)
-            .background(Color.white)
-        }
-        .background(Color.white)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(selected.contains(server.id) ? FnColor.blue : FnColor.orange, lineWidth: 2)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if selectMode {
-                toggleSelect(server.id)
-            } else {
-                path.append(FolderRoute(serverID: server.id, path: "/"))
-            }
-        }
-        .onLongPressGesture(minimumDuration: 0.4) {
-            editTarget = server
-        }
     }
 
     private var emptyView: some View {

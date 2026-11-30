@@ -127,6 +127,16 @@ actor SMBStore {
         try await c.removeItem(atPath: path)
     }
 
+    /// 递归删除目录（先删里面，再删自己）
+    func removeTree(server: ServerConfig, password: String, path: String) async throws {
+        if let list = try? await self.list(server: server, password: password, path: path) {
+            for it in list where it.isDirectory {
+                try await removeTree(server: server, password: password, path: it.path)
+            }
+        }
+        try await remove(server: server, password: password, path: path)
+    }
+
     func rename(server: ServerConfig, password: String, from: String, to: String) async throws {
         let c = try await client(server, password: password)
         try await c.moveItem(atPath: from, toPath: to)

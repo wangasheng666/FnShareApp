@@ -94,11 +94,13 @@ enum FnUtils {
             == .orderedAscending
     }
 
-    /// 目录项排序：文件夹在前、封面文件在最后、其余自然排序
+    /// 目录项排序：文件夹在前、「图片」目录与封面文件排到最后、其余自然排序
     static func sorted(_ items: [FileItem]) -> [FileItem] {
         items.sorted { lhs, rhs in
+            let lLast = lhs.isDirectory ? (lhs.name == "图片") : lhs.isFolderCover
+            let rLast = rhs.isDirectory ? (rhs.name == "图片") : rhs.isFolderCover
+            if lLast != rLast { return !lLast }
             if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-            if lhs.isFolderCover != rhs.isFolderCover { return rhs.isFolderCover }
             return naturalCompare(lhs.name, rhs.name)
         }
     }
