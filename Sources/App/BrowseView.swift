@@ -453,7 +453,7 @@ struct BrowseView: View {
                     .coordinateSpace(name: "grid")
                     .simultaneousGesture(dragSelectGesture)
 
-                    if !searchOpen { pager }
+                    if !searchOpen { pager.padding(.bottom, 44) }
                 }
                 .refreshable { await load() }
                 .scrollIndicators(.hidden)

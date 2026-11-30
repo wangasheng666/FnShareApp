@@ -117,10 +117,6 @@ struct FnSearchBar: View {
                     .foregroundStyle(.white)
                     .frame(width: 60, height: 31)
                     .background(FnColor.blueLight)
-                    .clipShape(
-                        .rect(topLeadingRadius: 0, bottomLeadingRadius: 0,
-                              bottomTrailingRadius: 10, topTrailingRadius: 10)
-                    )
             }
             .buttonStyle(.plain)
         }
