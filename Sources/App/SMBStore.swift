@@ -168,31 +168,58 @@ actor SMBStore {
         return (try? await c.attributesOfItem(atPath: path)) != nil
     }
 
-    // MARK: 共享探测（保存共享时自动列出可用的共享名）
+    // MARK: 共享枚举（SRVSVC：直接问服务器有哪些共享，名字 100% 准确）
 
-    func probeShare(host: String, port: Int, user: String, password: String, share: String) async -> Bool {
+    /// 真正向 NAS 要共享列表；失败时抛出真实错误，方便界面显示原因
+    func listShares(host: String, port: Int, user: String, password: String,
+                    includeHidden: Bool = false) async throws -> [(name: String, comment: String)] {
         var comps = URLComponents()
         comps.scheme = "smb"
         comps.host = host
         if port != 445 { comps.port = port }
-        guard let url = comps.url, url.host != nil else { return false }
+        guard let url = comps.url, url.host != nil else { throw SMBError.badHost }
+
         let credential = URLCredential(user: user.isEmpty ? "guest" : user,
                                        password: password, persistence: .forSession)
-        guard let m = SMB2Manager(url: url, credential: credential) else { return false }
-        m.timeout = 6
+        guard let m = SMB2Manager(url: url, credential: credential) else { throw SMBError.badHost }
+        m.timeout = 20
+
+        // 先连 IPC$（共享枚举走它），连不上也继续试，AMSMB2 会自己连
+        try? await m.connectShare(name: "IPC$", encrypted: false)
+        do {
+            let raw = try await m.listShares(enumerateHidden: includeHidden)
+            try? await m.disconnectShare(gracefully: false)
+            return raw.map { (name: $0.name, comment: $0.comment) }
+        } catch {
+            try? await m.disconnectShare(gracefully: false)
+            throw SMBError.denied(error.localizedDescription)
+        }
+    }
+
+    /// 枚举不出来的备用手段：逐个试连。返回 nil 表示能用，否则返回错误描述
+    func probeShare(host: String, port: Int, user: String, password: String, share: String) async -> String? {
+        var comps = URLComponents()
+        comps.scheme = "smb"
+        comps.host = host
+        if port != 445 { comps.port = port }
+        guard let url = comps.url, url.host != nil else { return "地址无效" }
+        let credential = URLCredential(user: user.isEmpty ? "guest" : user,
+                                       password: password, persistence: .forSession)
+        guard let m = SMB2Manager(url: url, credential: credential) else { return "地址无效" }
+        m.timeout = 8
         do {
             try await m.connectShare(name: share, encrypted: false)
         } catch {
-            return false
+            try? await m.disconnectShare(gracefully: false)
+            return error.localizedDescription
         }
-        let ok: Bool
         do {
             _ = try await m.contentsOfDirectory(atPath: "/")
-            ok = true
         } catch {
-            ok = false
+            try? await m.disconnectShare(gracefully: false)
+            return error.localizedDescription
         }
         try? await m.disconnectShare(gracefully: false)
-        return ok
+        return nil
     }
 }

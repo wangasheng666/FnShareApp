@@ -63,8 +63,10 @@ enum Models {
         "cover.jpg", "cover.png", "poster.jpg", "poster.png"
     ]
 
-    /// 「保存时选择共享目录」的候选共享名（SMB 共享名大小写不敏感，探测时逐个试连）
+    /// 「保存时选择共享目录」的备用候选共享名（枚举失败时逐个试连；SMB 共享名大小写不敏感）
     static let candidateShares = [
+        "外接存储-st3000dm001-1er166",
+        "外接存储-st3000vm002-1et166",
         "外接存储-ST3000DM001-1ER166",
         "外接存储-ST3000VM002-1ET166",
         "xunlei",
@@ -75,8 +77,8 @@ enum Models {
         "来自：百度网盘",
         "影视",
         "Download",
-        "Public",
-        "照片"
+        "照片",
+        "Public"
     ]
 }
 
