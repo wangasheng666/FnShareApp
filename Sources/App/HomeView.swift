@@ -15,47 +15,57 @@ struct HomeView: View {
     @State private var shareDates: [UUID: Date] = [:]
     @State private var topTick = 0
     @State private var sidebarOpen = false
+    @State private var navH: CGFloat = 96
 
     var body: some View {
         NavigationStack(path: $path) {
             ZStack(alignment: .trailing) {
                 FnColor.bg.ignoresSafeArea()
 
-                VStack(spacing: 0) {
-                    header
-
-                    // 下拉栏是浮在卡片上层；打开时卡片整体往下挪一点
-                    ZStack(alignment: .top) {
-                        ScrollViewReader { proxy in
-                            ScrollView {
-                                Color.clear.frame(height: 0).id("top")
-                                LazyVGrid(columns: cols, spacing: 14) {
-                                    ForEach(visibleServers) { server in
-                                        shareCard(server)
-                                    }
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.top, showFuncBar ? 12 : 0)
-                                .padding(.bottom, 16)
-
-                                if visibleServers.isEmpty {
-                                    emptyView
+                // 导航条浮在内容上方：卡片往上滑会从导航条下面穿过
+                ZStack(alignment: .top) {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            Color.clear.frame(height: 0).id("top")
+                            LazyVGrid(columns: cols, spacing: 14) {
+                                ForEach(visibleServers) { server in
+                                    shareCard(server)
                                 }
                             }
-                            .onChange(of: topTick) { _, _ in
-                                withAnimation { proxy.scrollTo("top", anchor: .top) }
+                            .padding(.horizontal, 10)
+                            .padding(.top, 0)
+                            .padding(.bottom, 16)
+
+                            if visibleServers.isEmpty {
+                                emptyView
                             }
                         }
-
-                        if showFuncBar {
-                            FnMenuPanel(items: funcItems)
-                                .transition(.move(edge: .top))
-                                .zIndex(2)
+                        .background(FnColor.bg)
+                        // 内容画到屏幕最底部，去掉底部白色区域
+                        .ignoresSafeArea(edges: .bottom)
+                        .safeAreaPadding(.bottom, 20)
+                        .contentMargins(.top, navH + (showFuncBar ? 34 : 10), for: .scrollContent)
+                        .onChange(of: topTick) { _, _ in
+                            withAnimation { proxy.scrollTo("top", anchor: .top) }
                         }
                     }
-                    // 裁掉面板向上的滑动位移，让它只从导航条下沿「滑出来」，不会飘到导航条上
-                    .clipped()
+
+                    if showFuncBar {
+                        FnMenuPanel(items: funcItems)
+                            .padding(.top, navH)
+                            .transition(.move(edge: .top))
+                            .zIndex(2)
+                    }
+
+                    header
+                        .background(
+                            GeometryReader { g in
+                                Color.clear.preference(key: FnHeightKey.self, value: g.size.height)
+                            }
+                        )
+                        .zIndex(3)
                 }
+                .onPreferenceChange(FnHeightKey.self) { navH = $0 }
 
                 // 侧边栏：默认藏在右边，从右边缘往左滑才出来（网页 .sidebar 同一套）
                 if sidebarOpen {
@@ -190,7 +200,7 @@ struct HomeView: View {
             .padding(.trailing, 9)
             .frame(height: 40)
             .padding(.top, 10)
-            .padding(.bottom, 11)
+            .padding(.bottom, 6)
         }
         // 白色导航条：左右填满、下边直角、顶到状态栏；投影只加在白色底板上，
         // 不落到里面的搜索框 / 图标 / 下拉按钮上
@@ -200,7 +210,7 @@ struct HomeView: View {
                 .ignoresSafeArea(edges: .top)
                 .shadow(color: .black.opacity(0.10), radius: 4, x: 0, y: 2)
         )
-        .padding(.bottom, showFuncBar ? 0 : 10)
+        .padding(.bottom, 0)
     }
 
     // MARK: 功能栏（首页，与子页面同一套 18 个按钮）

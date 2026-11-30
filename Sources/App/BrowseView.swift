@@ -43,6 +43,7 @@ struct BrowseView: View {
     @State private var ascending = true
     @State private var menuOpen = false
     @State private var sidebarOpen = false
+    @State private var navH: CGFloat = 96
     @State private var highlightPath: String?
     @State private var pendingFocus: String?
 
@@ -119,21 +120,36 @@ struct BrowseView: View {
                     .foregroundStyle(FnColor.meta)
                     .padding(.top, 80)
             } else {
-                VStack(spacing: 0) {
-                    header
-                    ZStack(alignment: .top) {
-                        content
-                        // 下拉栏浮在卡片上层（不是把内容压下去），同时卡片会整体微微下移
-                        if menuOpen {
-                            FnMenuPanel(items: menuItems)
-                                .transition(.move(edge: .top))
-                                .zIndex(2)
-                        }
+                // 导航条浮在内容上层：卡片往上滑会从导航条下面穿过，而不是被裁掉
+                ZStack(alignment: .top) {
+                    content
+                        .background(FnColor.bg)
+                        // 卡片与导航条之间是「距离」：留出导航条高度 + 一段间距，
+                        // 下拉栏展开时间距再加大，有被顶下去的感觉
+                        .contentMargins(.top, navH + (menuOpen ? 34 : 10), for: .scrollContent)
+
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        if !model.clipboard.isEmpty { pasteBar }
                     }
-                    // 面板只从导航条下沿滑出，不允许飘到导航条上方
-                    .clipped()
-                    if !model.clipboard.isEmpty { pasteBar }
+
+                    // 下拉栏：从导航条下沿滑出，盖住整个卡片区域，不盖导航条
+                    if menuOpen {
+                        FnMenuPanel(items: menuItems)
+                            .padding(.top, navH)
+                            .transition(.move(edge: .top))
+                            .zIndex(2)
+                    }
+
+                    header
+                        .background(
+                            GeometryReader { g in
+                                Color.clear.preference(key: FnHeightKey.self, value: g.size.height)
+                            }
+                        )
+                        .zIndex(3)
                 }
+                .onPreferenceChange(FnHeightKey.self) { navH = $0 }
             }
 
             if sidebarOpen {
@@ -274,7 +290,7 @@ struct BrowseView: View {
             .padding(.trailing, 9)
             .frame(height: 40)
             .padding(.top, 10)
-            .padding(.bottom, 11)
+            .padding(.bottom, 6)
         }
         // 白色导航条：左右填满、下边直角、顶到状态栏；投影只加在白色底板上
         .background(
@@ -283,7 +299,7 @@ struct BrowseView: View {
                 .ignoresSafeArea(edges: .top)
                 .shadow(color: .black.opacity(0.10), radius: 4, x: 0, y: 2)
         )
-        .padding(.bottom, menuOpen ? 0 : 10)
+        .padding(.bottom, 0)
     }
 
     /// 网页版面包屑：/  →  共享名  →  各级目录（最后一级不可点）
@@ -432,13 +448,16 @@ struct BrowseView: View {
                         }
                     }
                     .padding(.horizontal, 10)
-                    .padding(.top, menuOpen ? 12 : 0)
+                    .padding(.top, 0)
                     .coordinateSpace(name: "grid")
                     .simultaneousGesture(dragSelectGesture)
 
                     if !searchOpen { pager }
                 }
                 .refreshable { await load() }
+                // 内容一直画到屏幕最底下，底部不会再露出一条白色区域
+                .ignoresSafeArea(edges: .bottom)
+                .safeAreaPadding(.bottom, 30)
                 .simultaneousGesture(swipeGesture)
                 .onChange(of: currentPath) { _, _ in
                     proxy.scrollTo("top", anchor: .top)

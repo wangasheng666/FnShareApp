@@ -167,34 +167,61 @@ struct FnBreadcrumb: View {
     var onTap: (String) -> Void
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 5) {
-                ForEach(Array(segs.enumerated()), id: \.element.id) { pair in
-                    let s = pair.element
-                    if pair.offset > 0 {
-                        Text("/")
-                            .font(.system(size: 15))
-                            .foregroundStyle(Color(hex: 0x999999))
-                            .fixedSize()
-                    }
-                    if let p = s.path {
-                        Button { onTap(p) } label: {
-                            Text(s.title)
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(Array(segs.enumerated()), id: \.element.id) { pair in
+                        let s = pair.element
+                        if pair.offset > 0 {
+                            Text("/")
                                 .font(.system(size: 15))
-                                .foregroundStyle(FnColor.blueLight)
+                                .foregroundStyle(Color(hex: 0x999999))
                                 .fixedSize()
                         }
-                        .buttonStyle(.plain)
-                    } else {
-                        Text(s.title)
-                            .font(.system(size: 15))
-                            .foregroundStyle(FnColor.ink)
-                            .fixedSize()
+                        if let p = s.path {
+                            Button { onTap(p) } label: {
+                                Text(s.title)
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(FnColor.blueLight)
+                                    .fixedSize()
+                            }
+                            .buttonStyle(.plain)
+                            .id(s.id)
+                        } else {
+                            Text(s.title)
+                                .font(.system(size: 15))
+                                .foregroundStyle(FnColor.ink)
+                                .fixedSize()
+                                .id(s.id)
+                        }
                     }
                 }
+                .padding(.trailing, 2)
             }
+            // 路径始终跟着当前目录：进入 / 返回后自动把当前这一段滚到可见处
+            .onAppear { scrollToEnd(proxy, animated: false) }
+            .onChange(of: segs.map(\.title)) { _, _ in scrollToEnd(proxy, animated: true) }
         }
         .frame(maxWidth: maxWidth, alignment: .leading)
+    }
+
+    private func scrollToEnd(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard let last = segs.last else { return }
+        DispatchQueue.main.async {
+            if animated {
+                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last.id, anchor: .trailing) }
+            } else {
+                proxy.scrollTo(last.id, anchor: .trailing)
+            }
+        }
+    }
+}
+
+/// 量导航条高度用（卡片要能滚到它下面）
+struct FnHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 
