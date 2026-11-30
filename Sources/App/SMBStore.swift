@@ -151,4 +151,38 @@ actor SMBStore {
         let c = try await client(server, password: password)
         try await c.write(data: data, toPath: path, progress: nil)
     }
+
+    /// 目标路径是否已存在
+    func exists(server: ServerConfig, password: String, path: String) async -> Bool {
+        guard let c = try? await client(server, password: password) else { return false }
+        return (try? await c.attributesOfItem(atPath: path)) != nil
+    }
+
+    // MARK: 共享探测（保存共享时自动列出可用的共享名）
+
+    func probeShare(host: String, port: Int, user: String, password: String, share: String) async -> Bool {
+        var comps = URLComponents()
+        comps.scheme = "smb"
+        comps.host = host
+        if port != 445 { comps.port = port }
+        guard let url = comps.url, url.host != nil else { return false }
+        let credential = URLCredential(user: user.isEmpty ? "guest" : user,
+                                       password: password, persistence: .forSession)
+        guard let m = SMB2Manager(url: url, credential: credential) else { return false }
+        m.timeout = 6
+        do {
+            try await m.connectShare(name: share, encrypted: false)
+        } catch {
+            return false
+        }
+        let ok: Bool
+        do {
+            _ = try await m.contentsOfDirectory(atPath: "/")
+            ok = true
+        } catch {
+            ok = false
+        }
+        try? await m.disconnectShare(gracefully: false)
+        return ok
+    }
 }

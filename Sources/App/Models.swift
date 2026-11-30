@@ -53,6 +53,38 @@ enum MediaKind {
     static func isCoverName(_ name: String) -> Bool { coverNames.contains(name.lowercased()) }
 }
 
+// MARK: - 常量
+
+enum Models {
+    /// 封面文件名候选（按优先级）
+    static let coverCandidates = [
+        "封面.jpg", "封面.jpeg", "封面.png", "封面.webp",
+        "folder.jpg", "folder.jpeg", "folder.png",
+        "cover.jpg", "cover.png", "poster.jpg", "poster.png"
+    ]
+
+    /// 「保存时选择共享目录」的候选共享名（SMB 共享名大小写不敏感，探测时逐个试连）
+    static let candidateShares = [
+        "外接存储-ST3000DM001-1ER166",
+        "外接存储-ST3000VM002-1ET166",
+        "xunlei",
+        "远程挂载-夸克网盘_坚韧不拔的青松",
+        "远程挂载-百度网盘_5事半功倍",
+        "远程挂载-webdav_wang_192.168.31.162_dav",
+        "权限转换",
+        "来自：百度网盘",
+        "影视",
+        "Download",
+        "Public",
+        "照片"
+    ]
+}
+
+enum ClipMode: String {
+    case none, copy, move
+    var title: String { self == .copy ? "复制" : (self == .move ? "移动" : "") }
+}
+
 // MARK: - 工具
 
 enum FnUtils {

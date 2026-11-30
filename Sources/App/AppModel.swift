@@ -7,6 +7,12 @@ final class AppModel: ObservableObject {
     @Published var servers: [ServerConfig] = []
     @Published var pageSize: Int = 30
     @Published var lastError: String?
+    @Published var toastText: String?
+    @Published var clipboard: [FileItem] = []
+    @Published var clipMode: ClipMode = .none
+    @Published var clipboardDir: String = "/"
+
+    private var toastTask: Task<Void, Never>?
 
     private let serversKey = "fn.servers"
     private let pageSizeKey = "fn.pageSize"
@@ -58,6 +64,18 @@ final class AppModel: ObservableObject {
     func setPageSize(_ n: Int) {
         pageSize = max(10, min(200, n))
         defaults.set(pageSize, forKey: pageSizeKey)
+    }
+
+    // MARK: - 提示条
+
+    func toast(_ text: String) {
+        toastTask?.cancel()
+        toastText = text
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { self?.toastText = nil }
+        }
     }
 
     // MARK: - 常用请求

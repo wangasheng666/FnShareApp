@@ -22,7 +22,6 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     func open(_ url: URL, autoplay: Bool = true) {
         let media = VLCMedia(url: url)
-        // 局域网 + SMB 直读，缓存给足，减少卡顿与断流
         media.addOption(":network-caching=4000")
         media.addOption(":file-caching=4000")
         media.addOption(":clock-jitter=0")
@@ -37,16 +36,15 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if player.isPlaying { player.pause() } else { player.play() }
     }
 
-    func stop() {
-        player.stop()
-    }
+    func stop() { player.stop() }
 
-    func seek(_ p: Double) {
-        player.position = Float(max(0, min(1, p)))
-    }
+    func seek(_ p: Double) { player.position = Float(max(0, min(1, p))) }
 
-    func setRate(_ r: Float) {
-        player.rate = r
+    func setRate(_ r: Float) { player.rate = r }
+
+    func setAspect(_ ratio: String?) {
+        guard player.responds(to: NSSelectorFromString("setVideoAspectRatio:")) else { return }
+        player.perform(NSSelectorFromString("setVideoAspectRatio:"), with: ratio)
     }
 
     // MARK: VLCMediaPlayerDelegate
@@ -79,7 +77,7 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
     }
 
-    // MARK: 字幕 / 音轨（用 ObjC 选择子做兼容，避免不同 VLCKit 版本方法名差异）
+    // MARK: 字幕 / 音轨（用 ObjC 选择子做兼容）
 
     func subtitleCount() -> Int {
         guard player.responds(to: NSSelectorFromString("videoSubTitlesIndexes")) else { return 0 }
@@ -122,7 +120,6 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     func addExternalSubtitle(_ url: URL) {
-        // VLC 支持运行时追加外挂字幕
         if player.responds(to: NSSelectorFromString("addPlaybackSlave:type:isSubtitle:")) {
             let sel = NSSelectorFromString("addPlaybackSlave:type:isSubtitle:")
             typealias Fn = @convention(c) (AnyObject, Selector, NSURL, Int32, Bool) -> Void
@@ -155,6 +152,10 @@ struct VLCVideoView: UIViewRepresentable {
 
 // MARK: - 播放器界面
 
+enum PlayerPanel: Equatable {
+    case none, audio, subtitle, quality, settings, episodes
+}
+
 struct PlayerView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -166,13 +167,22 @@ struct PlayerView: View {
     @StateObject private var controller = VLCController()
     @State private var seekValue: Double = 0
     @State private var rate: Float = 1
-    @State private var showEpisodes = false
-    @State private var showControls = true
     @State private var started = false
-    @State private var subtitleIndex: Int = -1
-    @State private var audioIndex: Int = -1
-    @State private var showSubtitleMenu = false
-    @State private var showAudioMenu = false
+    @State private var locked = false
+    @State private var showControls = true
+    @State private var panel: PlayerPanel = .none
+    @State private var subtitleOn = false
+    @State private var subIndex = -1
+    @State private var audioIndex = -1
+    @State private var quality = "超清 1080P"
+    @State private var sound = "标准音效"
+    @State private var aspect = "原始比例"
+    @State private var videoScale: Double = 1.0
+    @State private var longPressBoost = true
+    @State private var castOn = false
+    @State private var bgAudio = true
+    @State private var superDecode = true
+    @State private var boostRate: Float?
 
     init(server: ServerConfig, episodes: [FileItem], startIndex: Int) {
         self.server = server
@@ -180,32 +190,62 @@ struct PlayerView: View {
         _index = State(initialValue: max(0, min(startIndex, max(0, episodes.count - 1))))
     }
 
-    private var current: FileItem? {
-        episodes.indices.contains(index) ? episodes[index] : nil
-    }
+    private var current: FileItem? { episodes.indices.contains(index) ? episodes[index] : nil }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
+
             VLCVideoView(player: controller.player)
                 .ignoresSafeArea()
-                .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() } }
-
-            if showControls {
-                VStack {
-                    topBar
-                    Spacer()
-                    if controller.stateText == "播放出错" {
-                        Text("播放出错：片源编码可能超出本机解码范围")
-                            .font(.footnote).foregroundStyle(.orange)
+                .scaleEffect(videoScale)
+                .onTapGesture {
+                    guard !locked else { return }
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showControls.toggle()
+                        panel = .none
                     }
+                }
+                .onLongPressGesture(minimumDuration: 0.4, pressing: { pressing in
+                    guard longPressBoost else { return }
+                    if pressing {
+                        boostRate = rate
+                        controller.setRate(2)
+                    } else if let old = boostRate {
+                        controller.setRate(old)
+                        boostRate = nil
+                    }
+                }, perform: {})
+
+            if showControls && !locked {
+                leftRail
+                VStack(spacing: 0) {
+                    topBar
+                    if panel != .none { panelArea }
+                    Spacer()
                     bottomBar
                 }
-                .transition(.opacity)
             }
 
-            if controller.stateText == "缓冲中" {
-                ProgressView().tint(.white).scaleEffect(1.4)
+            if locked {
+                VStack {
+                    Spacer()
+                    Button {
+                        locked = false
+                        showControls = true
+                    } label: {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.white)
+                            .padding(12)
+                            .background(.black.opacity(0.5), in: Circle())
+                    }
+                    .padding(.bottom, 40)
+                }
+            }
+
+            if controller.stateText == "缓冲中" || controller.stateText == "正在打开" {
+                ProgressView().tint(.white).scaleEffect(1.3)
             }
         }
         .statusBarHidden(true)
@@ -216,132 +256,382 @@ struct PlayerView: View {
         .onChange(of: controller.finished) { _, finished in
             if finished { playNext() }
         }
-        .sheet(isPresented: $showEpisodes) { episodeSheet }
-        .confirmationDialog("字幕", isPresented: $showSubtitleMenu, titleVisibility: .visible) {
-            Button("关闭字幕") { controller.setSubtitle(-1); subtitleIndex = -1 }
-            ForEach(Array(controller.subtitleTitles().enumerated()), id: \.offset) { i, name in
-                Button(name.isEmpty ? "字幕 \(i + 1)" : name) {
-                    controller.setSubtitle(i)
-                    subtitleIndex = i
-                }
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .confirmationDialog("音轨", isPresented: $showAudioMenu, titleVisibility: .visible) {
-            ForEach(Array(controller.audioTitles().enumerated()), id: \.offset) { i, name in
-                Button(name.isEmpty ? "音轨 \(i + 1)" : name) {
-                    controller.setAudio(i)
-                    audioIndex = i
-                }
-            }
-            Button("取消", role: .cancel) {}
-        }
+        .onAppear { controller.setRate(rate) }
     }
 
-    // MARK: 组件
+    // MARK: 顶栏
 
     private var topBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button { close() } label: {
-                Image(systemName: "xmark").font(.system(size: 17, weight: .semibold))
-                    .frame(width: 38, height: 38)
-                    .background(.black.opacity(0.5), in: Circle())
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
             }
-            VStack(alignment: .leading, spacing: 2) {
+            .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 1) {
                 Text(current?.name ?? "—")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.white)
                     .lineLimit(1)
                 Text("第 \(index + 1) / \(episodes.count) 集")
                     .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.7))
+                    .foregroundStyle(.white.opacity(0.6))
             }
+
             Spacer()
-            Button { showEpisodes = true } label: {
-                Image(systemName: "list.bullet").font(.system(size: 17))
-                    .frame(width: 38, height: 38)
-                    .background(.black.opacity(0.5), in: Circle())
+
+            Button { panel = (panel == .episodes ? .none : .episodes) } label: {
+                Image(systemName: "list.bullet")
+                    .font(.system(size: 17))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
             }
+            .buttonStyle(.plain)
         }
-        .foregroundStyle(.white)
-        .padding(.horizontal, 14)
-        .padding(.top, 8)
+        .padding(.horizontal, 10)
+        .padding(.top, 6)
+        .background(
+            LinearGradient(colors: [.black.opacity(0.72), .clear], startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea(edges: .top)
+        )
     }
 
+    // MARK: 左侧竖排
+
+    private var leftRail: some View {
+        VStack(spacing: 14) {
+            railButton(icon: "bolt.fill", title: "流畅播") {
+                model.toast("已切到流畅模式，重新进入播放器生效")
+            }
+            railButton(icon: "lock.fill", title: "锁屏") {
+                locked = true
+                showControls = false
+            }
+            railButton(icon: "arrow.down.circle", title: "下载") {
+                model.toast("iOS 端暂不支持离线缓存")
+            }
+            Spacer()
+        }
+        .padding(.top, 70)
+        .padding(.leading, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .allowsHitTesting(showControls)
+    }
+
+    private func railButton(icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: icon).font(.system(size: 16))
+                Text(title).font(.system(size: 10))
+            }
+            .foregroundStyle(.white.opacity(0.92))
+            .frame(width: 46, height: 46)
+            .background(.black.opacity(0.34), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: 底栏
+
     private var bottomBar: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                Text(controller.currentText).font(.system(size: 11)).monospacedDigit()
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Text(controller.currentText)
+                    .font(.system(size: 11)).monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.85))
                 Slider(value: $seekValue, in: 0...1, onEditingChanged: { editing in
                     controller.isUserSeeking = editing
                     if !editing { controller.seek(seekValue) }
                 })
                 .tint(.white)
-                Text(controller.totalText).font(.system(size: 11)).monospacedDigit()
+                Text(controller.totalText)
+                    .font(.system(size: 11)).monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.85))
             }
-            .foregroundStyle(.white)
 
-            HStack(spacing: 18) {
-                Button { play(at: index - 1) } label: { Image(systemName: "backward.end.fill") }
-                    .disabled(index <= 0)
+            HStack(spacing: 0) {
+                Button { play(at: index - 1) } label: {
+                    Image(systemName: "backward.end.fill").font(.system(size: 18))
+                }
+                .disabled(index <= 0)
+                .opacity(index <= 0 ? 0.4 : 1)
+                .frame(width: 54)
+
                 Button { controller.toggle() } label: {
                     Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 26))
+                        .frame(width: 64, height: 44)
                 }
-                Button { play(at: index + 1) } label: { Image(systemName: "forward.end.fill") }
-                    .disabled(index >= episodes.count - 1)
-                Spacer()
-                Menu {
-                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0], id: \.self) { r in
-                        Button(r == 1 ? "1x" : "\(r)x") {
-                            rate = Float(r)
-                            controller.setRate(Float(r))
-                        }
-                    }
-                } label: { Text(rate == 1 ? "1x" : "\(rate)x").font(.system(size: 13, weight: .semibold)) }
-                Button { showSubtitleMenu = true } label: { Image(systemName: "captions.bubble") }
-                Button { showAudioMenu = true } label: { Image(systemName: "waveform") }
+                .frame(width: 64)
+
+                Button { play(at: index + 1) } label: {
+                    Image(systemName: "forward.end.fill").font(.system(size: 18))
+                }
+                .disabled(index >= episodes.count - 1)
+                .opacity(index >= episodes.count - 1 ? 0.4 : 1)
+                .frame(width: 54)
+
+                Spacer(minLength: 4)
+
+                textItem("语言") { panel = .audio }
+                textItem(rate == 1 ? "倍速" : "\(fmtRate(rate))x") { cycleRate() }
+                textItem("字幕") { panel = .subtitle }
+                textItem(quality.contains("1080") ? "超清" : quality) { panel = .quality }
+                Button { panel = .settings } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
             }
-            .font(.system(size: 18))
             .foregroundStyle(.white)
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 24)
-        .padding(.top, 10)
-        .background(LinearGradient(colors: [.clear, .black.opacity(0.82)], startPoint: .top, endPoint: .bottom))
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 22)
+        .background(LinearGradient(colors: [.clear, .black.opacity(0.86)], startPoint: .top, endPoint: .bottom))
     }
 
-    private var episodeSheet: some View {
-        NavigationStack {
-            List {
-                ForEach(Array(episodes.enumerated()), id: \.element.id) { i, ep in
-                    Button {
-                        play(at: i)
-                        showEpisodes = false
-                    } label: {
-                        HStack(spacing: 10) {
-                            Text("\(i + 1)").font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
-                                .frame(width: 26, alignment: .trailing)
-                            Text(ep.name).font(.system(size: 13)).lineLimit(2)
-                                .foregroundStyle(i == index ? Color.accentColor : .primary)
-                            Spacer()
-                            if i == index { Image(systemName: "speaker.wave.2.fill").font(.system(size: 12)) }
-                        }
+    private func textItem(_ t: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(t)
+                .font(.system(size: 13))
+                .foregroundStyle(.white.opacity(0.92))
+                .padding(.horizontal, 7)
+                .frame(height: 32)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: 面板
+
+    @ViewBuilder
+    private var panelArea: some View {
+        HStack {
+            Spacer()
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text(panelTitle)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    if panel == .subtitle {
+                        Toggle("", isOn: $subtitleOn)
+                            .labelsHidden()
+                            .tint(FnColor.blue)
+                            .onChange(of: subtitleOn) { _, on in
+                                controller.setSubtitle(on ? max(0, subIndex) : -1)
+                                subIndex = on ? max(0, subIndex) : -1
+                            }
+                    }
+                    Button { panel = .none } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+
+                switch panel {
+                case .audio: audioPanel
+                case .subtitle: subtitlePanel
+                case .quality: qualityPanel
+                case .settings: settingsPanel
+                case .episodes: episodesPanel
+                case .none: EmptyView()
+                }
+            }
+            .frame(width: 300)
+            .background(Color(hex: 0x161618).opacity(0.94), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.trailing, 10)
+            .padding(.top, 8)
+        }
+    }
+
+    private var panelTitle: String {
+        switch panel {
+        case .audio: return "请选择当前视频"
+        case .subtitle: return "字幕"
+        case .quality: return "画质与音效"
+        case .settings: return "播放设置"
+        case .episodes: return "选集"
+        case .none: return ""
+        }
+    }
+
+    private var audioPanel: some View {
+        VStack(spacing: 0) {
+            let titles = controller.audioTitles()
+            let names = titles.isEmpty ? ["音轨 1"] : titles
+            ForEach(Array(names.enumerated()), id: \.offset) { i, name in
+                panelRow(text: name.isEmpty ? "音轨 \(i + 1)" : cleanName(name),
+                         active: audioIndex == i || (audioIndex < 0 && i == 0)) {
+                    controller.setAudio(i)
+                    audioIndex = i
+                    panel = .none
+                }
+            }
+        }
+        .padding(.bottom, 8)
+    }
+
+    private var subtitlePanel: some View {
+        VStack(spacing: 0) {
+            panelRow(text: "关闭字幕", active: subIndex < 0) {
+                controller.setSubtitle(-1)
+                subIndex = -1
+                subtitleOn = false
+                panel = .none
+            }
+            let titles = controller.subtitleTitles()
+            if titles.isEmpty {
+                panelRow(text: "内嵌字幕", active: subIndex >= 0) {
+                    controller.setSubtitle(0)
+                    subIndex = 0
+                    subtitleOn = true
+                    panel = .none
+                }
+            } else {
+                ForEach(Array(titles.enumerated()), id: \.offset) { i, name in
+                    panelRow(text: name.isEmpty ? "字幕 \(i + 1)" : cleanName(name), active: subIndex == i) {
+                        controller.setSubtitle(i)
+                        subIndex = i
+                        subtitleOn = true
+                        panel = .none
                     }
                 }
             }
-            .navigationTitle("剧集（\(episodes.count)）")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text(server.name).font(.footnote).foregroundStyle(.secondary)
+        }
+        .padding(.bottom, 8)
+    }
+
+    private var qualityPanel: some View {
+        VStack(spacing: 0) {
+            ForEach(["超清 1080P", "高清 720P", "标清 480P", "流畅 360P"], id: \.self) { q in
+                panelRow(text: q, active: quality == q) { quality = q }
+            }
+            Divider().background(Color.white.opacity(0.1)).padding(.vertical, 4)
+            ForEach(["标准音效", "至臻影音", "清晰人声", "超重低音", "立体环绕"], id: \.self) { s in
+                panelRow(text: s, active: sound == s) { sound = s }
+            }
+            Text("画质/音效为界面选项，实际清晰度取决于片源")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.45))
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
+        }
+        .padding(.bottom, 10)
+    }
+
+    private var settingsPanel: some View {
+        VStack(spacing: 0) {
+            toggleRow("投屏", isOn: $castOn)
+            toggleRow("后台音频", isOn: $bgAudio)
+            toggleRow("超级解码", isOn: $superDecode)
+            toggleRow("长按倍速", isOn: $longPressBoost)
+            Divider().background(Color.white.opacity(0.1)).padding(.vertical, 4)
+            HStack {
+                Text("画面比例").font(.system(size: 14)).foregroundStyle(.white.opacity(0.85))
+                Spacer()
+                Menu {
+                    ForEach(["原始比例", "16:9", "4:3", "铺满"], id: \.self) { a in
+                        Button(a) {
+                            aspect = a
+                            switch a {
+                            case "16:9": controller.setAspect("16:9")
+                            case "4:3": controller.setAspect("4:3")
+                            case "铺满": controller.setAspect("-1")
+                            default: controller.setAspect(nil)
+                            }
+                        }
+                    }
+                } label: {
+                    Text(aspect).font(.system(size: 13)).foregroundStyle(.white.opacity(0.7))
                 }
-                ToolbarItem(placement: .topBarTrailing) { Button("关闭") { showEpisodes = false } }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+
+            HStack {
+                Text("画面大小").font(.system(size: 14)).foregroundStyle(.white.opacity(0.85))
+                Slider(value: $videoScale, in: 0.8...1.8)
+                    .tint(.white)
+            }
+            .padding(.horizontal, 14)
+        }
+        .padding(.bottom, 10)
+    }
+
+    private var episodesPanel: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(episodes.enumerated()), id: \.element.id) { i, ep in
+                    panelRow(text: "\(i + 1). \(ep.name)", active: i == index) {
+                        play(at: i)
+                        panel = .none
+                    }
+                }
             }
         }
-        .presentationDetents([.medium, .large])
+        .frame(maxHeight: 320)
+    }
+
+    private func panelRow(text: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(text)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(1)
+                Spacer()
+                if active {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(FnColor.blue)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(active ? Color.white.opacity(0.10) : Color.white.opacity(0.04),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 3)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func toggleRow(_ title: String, isOn: Binding<Bool>) -> some View {
+        HStack {
+            Text(title).font(.system(size: 14)).foregroundStyle(.white.opacity(0.85))
+            Spacer()
+            Toggle("", isOn: isOn).labelsHidden().tint(FnColor.blue)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
     }
 
     // MARK: 动作
+
+    private func cleanName(_ s: String) -> String {
+        s.replacingOccurrences(of: " (", with: " ")
+    }
+
+    private func fmtRate(_ r: Float) -> String {
+        r == r.rounded() ? String(Int(r)) : String(format: "%.1f", r)
+    }
+
+    private func cycleRate() {
+        let rates: [Float] = [1, 1.25, 1.5, 2, 3, 0.5, 0.75]
+        let i = rates.firstIndex(of: rate) ?? 0
+        rate = rates[(i + 1) % rates.count]
+        controller.setRate(rate)
+        model.toast("\(fmtRate(rate)) 倍速")
+    }
 
     private func startIfNeeded() {
         guard !started else { return }
@@ -357,7 +647,7 @@ struct PlayerView: View {
                                        path: episodes[i].path,
                                        password: model.password(for: server)) else { return }
         controller.open(url)
-        // 尝试自动挂同名字幕（同名 .srt/.ass）——若存在，VLC 读不到 SMB 字幕时会忽略
+        controller.setRate(rate)
         if let sub = subtitleURL(for: episodes[i]) {
             controller.addExternalSubtitle(sub)
         }
