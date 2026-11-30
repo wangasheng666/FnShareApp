@@ -97,29 +97,31 @@ struct FnSearchBar: View {
     var placeholder: String = "全局搜索..."
     var onSubmit: () -> Void
 
+    /// 网页版实测：输入框 183×31（圆角 11、1px #A1A1A1 边框），蓝色「搜索」60×31，
+    /// 只有右端 10px 圆角，两者紧贴成一整条，整条靠右贴边 7px。
     var body: some View {
         HStack(spacing: 0) {
             TextField(placeholder, text: $text)
-                .font(.system(size: 15))
+                .font(.system(size: 14))
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .submitLabel(.search)
                 .onSubmit(onSubmit)
-                .padding(.leading, 12)
-                .padding(.trailing, 8)
-                .frame(height: 36)
+                .padding(.leading, 15)
+                .padding(.trailing, 6)
+                .frame(width: 183, height: 31)
                 .background(Color.white)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .stroke(FnColor.border, lineWidth: 1)
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
 
             Button(action: onSubmit) {
                 Text("搜索")
-                    .font(.system(size: 16))
+                    .font(.system(size: 15))
                     .foregroundStyle(.white)
-                    .frame(width: 64, height: 36)
+                    .frame(width: 60, height: 31)
                     .background(FnColor.blueLight)
                     .clipShape(
                         .rect(topLeadingRadius: 0, bottomLeadingRadius: 0,
@@ -128,7 +130,65 @@ struct FnSearchBar: View {
             }
             .buttonStyle(.plain)
             .offset(x: -1)
+            .zIndex(1)
         }
+    }
+}
+
+// MARK: - 「…」下拉按钮（网页：浅灰 13px 圆角，20px 加粗点，底部留 7px 把点抬起来）
+
+struct FnMoreChip: View {
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text("...")
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(FnColor.grayText)
+                .frame(width: 52, height: 24)
+                .padding(.bottom, 7)
+                .background(FnColor.softBg, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - 路径面包屑（可横向滑动、每一段可点）
+
+struct FnCrumbSeg: Identifiable {
+    let id = UUID()
+    let title: String
+    /// nil = 当前目录（不可点，深色）
+    let path: String?
+}
+
+struct FnBreadcrumb: View {
+    let segs: [FnCrumbSeg]
+    var maxWidth: CGFloat = 220
+    var onTap: (String) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(segs) { s in
+                    if let p = s.path {
+                        Button { onTap(p) } label: {
+                            Text(s.title)
+                                .font(.system(size: 14))
+                                .foregroundStyle(FnColor.blueLight)
+                                .fixedSize()
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Text(s.title)
+                            .font(.system(size: 14))
+                            .foregroundStyle(FnColor.ink)
+                            .fixedSize()
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: maxWidth, alignment: .leading)
     }
 }
 
@@ -163,8 +223,9 @@ struct FnFileCard: View {
     @State private var cover: UIImage?
     @State private var loaded = false
 
-    /// 视频卡片矮，文件夹 / 图片 / 文档卡片高（照网页 210 vs 395 的比例）
-    private var coverHeight: CGFloat { item.isVideo ? 84 : 150 }
+    /// 网页版实测（截图按 3 倍像素反算）：卡片高 195、封面高 145、边框 1px。
+    private var coverHeight: CGFloat { 145 }
+    private var cardHeight: CGFloat { 195 }
 
     private var borderColor: Color {
         if selected { return FnColor.blue }
@@ -174,71 +235,77 @@ struct FnFileCard: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            ZStack(alignment: .topLeading) {
+        ZStack(alignment: .top) {
+            VStack(spacing: 0) {
                 coverArea
                     .frame(maxWidth: .infinity)
                     .frame(height: coverHeight)
                     .clipped()
 
-                if selectMode {
-                    selectionDot.padding(6)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.name)
+                        .font(.system(size: item.isVideo ? 13 : 14, weight: .medium))
+                        .foregroundStyle(FnColor.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(metaText)
+                        .font(.system(size: 10))
+                        .foregroundStyle(FnColor.meta)
+                        .lineLimit(1)
                 }
-                if item.isVideo && cover == nil && loaded {
-                    Image(systemName: "play.circle.fill")
-                        .font(.system(size: 26))
-                        .foregroundStyle(Color(hex: 0xC6CCD8))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 6)
+                .padding(.trailing, 6)
+                .padding(.top, 4)
+                .contentShape(Rectangle())
+                .onTapGesture { onTitleTap() }
+
+                Spacer(minLength: 0)
             }
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(item.name)
-                    .font(.system(size: item.isVideo ? 13 : 14, weight: .semibold))
-                    .foregroundStyle(FnColor.ink)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(metaText)
-                    .font(.system(size: 11))
-                    .foregroundStyle(FnColor.meta)
-                    .lineLimit(1)
+            if selectMode {
+                selectionDot
+                    .padding(6)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 6)
-            .padding(.top, 5)
-            .padding(.bottom, 6)
-            .background(Color.white)
-            .contentShape(Rectangle())
-            .onTapGesture { onTitleTap() }
 
+            // 网页：点文字栏后，封面下沿上方浮出两个 36px 黑色半透明圆钮（左右各 8px）
             if actionsOpen {
                 HStack(spacing: 0) {
-                    Button { onRename() } label: {
-                        Text("重命名")
-                            .font(.system(size: 12))
-                            .foregroundStyle(FnColor.blueLight)
-                            .frame(maxWidth: .infinity, minHeight: 26)
-                    }
-                    .buttonStyle(.plain)
-                    Rectangle().fill(Color(hex: 0xE6E9EF)).frame(width: 1, height: 20)
-                    Button { onDelete() } label: {
-                        Text("删除")
-                            .font(.system(size: 12))
-                            .foregroundStyle(FnColor.red)
-                            .frame(maxWidth: .infinity, minHeight: 26)
-                    }
-                    .buttonStyle(.plain)
+                    roundButton("trash.fill", action: onDelete)
+                    Spacer(minLength: 0)
+                    roundButton("pencil", action: onRename)
                 }
-                .background(Color(hex: 0xF7F8FA))
+                .padding(.horizontal, 8)
+                .offset(y: coverHeight - 49)
             }
         }
+        .frame(height: cardHeight)
         .background(Color.white)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(borderColor, lineWidth: selected ? 3 : 2)
+                .stroke(borderColor, lineWidth: selected ? 2 : 1)
         )
+        .shadow(color: .black.opacity(selected ? 0.26 : 0.08),
+                radius: selected ? 10 : 3,
+                x: 0, y: selected ? 8 : 3)
+        .scaleEffect(selected ? 0.935 : 1)
+        .animation(.easeOut(duration: 0.15), value: selected)
         .task(id: item.path) { await loadCover() }
+    }
+
+    private func roundButton(_ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 36, height: 36)
+                .background(Color.black.opacity(0.70), in: Circle())
+                .overlay(Circle().stroke(Color.white, lineWidth: 1))
+                .shadow(color: .black.opacity(0.30), radius: 2, y: 2)
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
@@ -252,8 +319,12 @@ struct FnFileCard: View {
                     .clipped()
             } else if item.isDirectory {
                 Image(systemName: "folder.fill")
-                    .font(.system(size: 34))
+                    .font(.system(size: 46))
                     .foregroundStyle(FnColor.orange)
+            } else if item.isVideo && loaded {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 30))
+                    .foregroundStyle(Color(hex: 0xC6CCD8))
             }
         }
     }
@@ -275,10 +346,10 @@ struct FnFileCard: View {
     private var metaText: String {
         let date = item.modified.map { fmt($0) } ?? ""
         if item.isDirectory {
-            return date.isEmpty ? "文件夹" : "文件夹  \(date)"
+            return date.isEmpty ? "文件夹" : "文件夹 \(date)"
         }
         let size = item.sizeText
-        return date.isEmpty ? size : "\(size)  \(date)"
+        return date.isEmpty ? size : "\(size) \(date)"
     }
 
     private func fmt(_ d: Date) -> String {

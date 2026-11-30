@@ -106,6 +106,14 @@ actor SMBStore {
         return items
     }
 
+    // MARK: 共享根目录时间（首页卡片显示「文件夹 2026-11-25」用）
+
+    func rootModified(server: ServerConfig, password: String) async -> Date? {
+        guard let c = try? await client(server, password: password) else { return nil }
+        guard let attrs = try? await c.attributesOfItem(atPath: "/") else { return nil }
+        return attrs[.contentModificationDateKey] as? Date
+    }
+
     // MARK: 读文件（封面 / 字幕 / 小图）
     func readData(server: ServerConfig, password: String, path: String, maxSize: Int64 = 40 * 1024 * 1024) async throws -> Data {
         let c = try await client(server, password: password)

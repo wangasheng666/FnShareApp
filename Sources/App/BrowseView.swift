@@ -101,7 +101,7 @@ struct BrowseView: View {
     }
 
     private var cols: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: 3)
+        Array(repeating: GridItem(.flexible(), spacing: 9, alignment: .top), count: 3)
     }
 
     private var currentPath: String { stack.last ?? path }
@@ -203,53 +203,79 @@ struct BrowseView: View {
     // MARK: - 顶部
 
     private var header: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 0) {
+            // 第一行：搜索条整体贴右，左边图标占位（网页这里原本是空白）
             HStack(spacing: 8) {
-                FnSearchBar(text: $query, placeholder: "全局搜索...") {
-                    Task { await runSearch() }
-                }
                 Button {
                     withAnimation(.easeOut(duration: 0.16)) { menuOpen.toggle() }
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 16))
-                        .foregroundStyle(FnColor.grayText)
-                        .frame(width: 38, height: 36)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(Color(hex: 0xDDE1E7), lineWidth: 1))
+                    Image(systemName: "internaldrive.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(FnColor.blueLight)
+                        .frame(width: 31, height: 31)
+                        .background(FnColor.softBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 8)
-            .padding(.top, 6)
 
-            HStack(spacing: 6) {
-                Text(pathText)
-                    .font(.system(size: 14))
-                    .foregroundStyle(FnColor.blueLight)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-                Spacer(minLength: 4)
-                if selectMode {
-                    Text("已选 \(selected.count)")
-                        .font(.system(size: 12))
-                        .foregroundStyle(FnColor.meta)
+                Spacer(minLength: 0)
+
+                FnSearchBar(text: $query, placeholder: "全局搜索...") {
+                    Task { await runSearch() }
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.bottom, 6)
+            .padding(.top, 14)
+
+            // 第二行：当前路径（可横滑、每段可点）+ 右侧「…」
+            HStack(spacing: 8) {
+                Text("当前路径：")
+                    .font(.system(size: 14))
+                    .foregroundStyle(FnColor.blueLight)
+                    .fixedSize()
+
+                FnBreadcrumb(segs: crumbSegs, maxWidth: 190) { p in goto(p) }
+
+                Spacer(minLength: 0)
+
+                FnMoreChip {
+                    withAnimation(.easeOut(duration: 0.16)) { menuOpen.toggle() }
+                }
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 7)
+            .frame(height: 40)
+            .padding(.top, 12)
+            .padding(.bottom, 26)
         }
         .background(FnColor.bg)
     }
 
-    private var pathText: String {
-        var t = "当前路径：/ 【所有共享磁盘/目录】"
-        if let server { t += " / " + server.name }
-        let rel = currentPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if !rel.isEmpty { t += " / " + rel.replacingOccurrences(of: "/", with: " / ") }
-        if searchOpen { t += "  ·  搜索「\(query)」" }
-        return t
+    /// 网页版面包屑：/  →  共享名  →  各级目录（最后一级不可点）
+    private var crumbSegs: [FnCrumbSeg] {
+        let cp = currentPath
+        if cp == "/" {
+            return [FnCrumbSeg(title: "/ 【根目录】", path: nil)]
+        }
+        var out: [FnCrumbSeg] = [FnCrumbSeg(title: "/", path: "/")]
+        if let s = server {
+            out.append(FnCrumbSeg(title: s.name, path: "/"))
+        }
+        let comps = cp.split(separator: "/").map(String.init)
+        var acc = ""
+        for (i, c) in comps.enumerated() {
+            acc += "/" + c
+            out.append(FnCrumbSeg(title: c, path: i == comps.count - 1 ? nil : acc))
+        }
+        return out
+    }
+
+    private func goto(_ p: String) {
+        guard p != currentPath else { return }
+        forward.removeAll()
+        stack.append(p)
+        page = 1
+        actionsOpenPath = nil
+        searchOpen = false
     }
 
     // MARK: - 下拉菜单（18 个）
@@ -357,7 +383,7 @@ struct BrowseView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     Color.clear.frame(height: 0).id("top")
-                    LazyVGrid(columns: cols, spacing: 8) {
+                    LazyVGrid(columns: cols, spacing: 14) {
                         ForEach(pageItems) { item in
                             cell(item)
                                 .background(
@@ -371,8 +397,8 @@ struct BrowseView: View {
                                 )
                         }
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.top, 8)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 0)
                     .coordinateSpace(name: "grid")
                     .simultaneousGesture(dragSelectGesture)
 

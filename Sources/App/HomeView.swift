@@ -12,6 +12,7 @@ struct HomeView: View {
     @State private var showAdd = false
     @State private var editTarget: ServerConfig?
     @State private var path: [FolderRoute] = []
+    @State private var shareDates: [UUID: Date] = [:]
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -22,13 +23,14 @@ struct HomeView: View {
                     header
                     if showFuncBar { funcBar }
                     ScrollView {
-                        LazyVGrid(columns: cols, spacing: 10) {
+                        LazyVGrid(columns: cols, spacing: 14) {
                             ForEach(visibleServers) { server in
                                 shareCard(server)
                             }
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 10)
+                        .padding(.horizontal, 10)
+                        .padding(.top, 0)
+                        .padding(.bottom, 16)
 
                         if visibleServers.isEmpty {
                             emptyView
@@ -62,12 +64,22 @@ struct HomeView: View {
                 Button("删除", role: .destructive) { deleteSelected() }
                 Button("取消", role: .cancel) {}
             }
+            .task { await loadShareDates() }
         }
         .tint(FnColor.blue)
     }
 
+    /// 首页卡片要显示「文件夹 2026-11-25」，向 NAS 取每个共享根目录的修改时间
+    private func loadShareDates() async {
+        for s in model.servers where shareDates[s.id] == nil {
+            if let d = await SMBStore.shared.rootModified(server: s, password: model.password(for: s)) {
+                shareDates[s.id] = d
+            }
+        }
+    }
+
     private var cols: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: 8), count: 3)
+        Array(repeating: GridItem(.flexible(), spacing: 9, alignment: .top), count: 3)
     }
 
     private var visibleServers: [ServerConfig] {
@@ -82,42 +94,49 @@ struct HomeView: View {
     // MARK: 顶部
 
     private var header: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 0) {
-                FnSearchBar(text: $query, placeholder: "搜索共享...") {
-                    showFuncBar = true
-                }
+        VStack(spacing: 0) {
+            // 第一行：网页版搜索条整体贴右、左边留空 —— 这里放一个图标先占位
+            HStack(spacing: 8) {
                 Button {
-                    showFuncBar.toggle()
+                    withAnimation(.easeOut(duration: 0.16)) { showFuncBar.toggle() }
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 18))
-                        .foregroundStyle(FnColor.grayText)
-                        .frame(width: 40, height: 36)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color(hex: 0xDDE1E7), lineWidth: 1))
+                    Image(systemName: "internaldrive.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(FnColor.blueLight)
+                        .frame(width: 31, height: 31)
+                        .background(FnColor.softBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .padding(.leading, 8)
-            }
-            .padding(.horizontal, 8)
-            .padding(.top, 6)
 
-            HStack(spacing: 4) {
-                Text("当前路径：/ 【所有共享磁盘/目录】")
-                    .font(.system(size: 15))
-                    .foregroundStyle(FnColor.blueLight)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                Spacer(minLength: 4)
-                if selectMode {
-                    Text("已选 \(selected.count)")
-                        .font(.system(size: 13))
-                        .foregroundStyle(FnColor.meta)
+                Spacer(minLength: 0)
+
+                FnSearchBar(text: $query, placeholder: "全局搜索...") {
+                    model.toast("已筛选 \(visibleServers.count) 项")
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.bottom, 6)
+            .padding(.top, 14)
+
+            // 第二行：当前路径（可横向滑动、可点）+ 右侧「…」
+            HStack(spacing: 8) {
+                Text("当前路径：")
+                    .font(.system(size: 14))
+                    .foregroundStyle(FnColor.blueLight)
+                    .fixedSize()
+
+                FnBreadcrumb(segs: [FnCrumbSeg(title: "/ 【所有共享磁盘/目录】", path: nil)], maxWidth: 190) { _ in }
+
+                Spacer(minLength: 0)
+
+                FnMoreChip {
+                    withAnimation(.easeOut(duration: 0.16)) { showFuncBar.toggle() }
+                }
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 7)
+            .frame(height: 40)
+            .padding(.top, 12)
+            .padding(.bottom, 26)
         }
         .background(FnColor.bg)
     }
@@ -162,7 +181,8 @@ struct HomeView: View {
     @ViewBuilder
     private func shareCard(_ server: ServerConfig) -> some View {
         let start = server.remotePath.isEmpty ? "/" : server.remotePath
-        let item = FileItem(name: server.name, path: start, isDirectory: true, size: 0, modified: nil)
+        let item = FileItem(name: server.name, path: start, isDirectory: true,
+                            size: 0, modified: shareDates[server.id])
         FnFileCard(item: item,
                    server: server,
                    password: model.password(for: server),
