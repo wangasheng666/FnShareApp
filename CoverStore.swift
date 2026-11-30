@@ -1,0 +1,271 @@
+import Foundation
+import UIKit
+
+/// 封面 / 图片本地备份仓库。
+/// 手机沙盒 Documents/备份 下按「共享名/目录结构」原样镜像 SMB 上的文件，
+/// 这样既能让封面秒开（读本地），也能在「文件」App 里直接翻到备份。
+final class CoverStore {
+    static let shared = CoverStore()
+
+    private let fm = FileManager.default
+    private var openSessions = Set<String>()
+
+    /// Documents/备份
+    var root: URL {
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return docs.appendingPathComponent("备份", isDirectory: true)
+    }
+
+    func rootPath() -> String { root.path }
+
+    /// 共享名做一次合法化（去掉不允许的字符）
+    private func shareFolder(_ share: String) -> String {
+        let bad = CharacterSet(charactersIn: "/\\:*?\"<>|")
+        let cleaned = share.components(separatedBy: bad).joined(separator: "_")
+        return cleaned.isEmpty ? "share" : cleaned
+    }
+
+    /// SMB 路径 -> 本地镜像文件 URL
+    func localURL(share: String, path: String) -> URL {
+        var url = root.appendingPathComponent(shareFolder(share), isDirectory: true)
+        let comps = path.split(separator: "/").map(String.init)
+        for c in comps { url = url.appendingPathComponent(c) }
+        return url
+    }
+
+    func localExists(share: String, path: String) -> Bool {
+        fm.fileExists(atPath: localURL(share: share, path: path).path)
+    }
+
+    func localImage(share: String, path: String) -> UIImage? {
+        let url = localURL(share: share, path: path)
+        guard fm.fileExists(atPath: url.path) else { return nil }
+        if let data = try? Data(contentsOf: url), let img = UIImage(data: data) { return img }
+        return nil
+    }
+
+    func save(_ data: Data, share: String, path: String) {
+        let url = localURL(share: share, path: path)
+        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+
+    func remove(share: String, path: String) {
+        let url = localURL(share: share, path: path)
+        try? fm.removeItem(at: url)
+    }
+
+    func localSize(share: String, path: String) -> Int64 {
+        let url = localURL(share: share, path: path)
+        let attrs = try? fm.attributesOfItem(atPath: url.path)
+        return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
+    /// 列出某个本地镜像目录下的所有文件（相对共享根的路径）
+    func listLocalFiles(share: String, subPath: String) -> [String] {
+        let base = localURL(share: share, path: subPath)
+        var out: [String] = []
+        guard let en = fm.enumerator(at: base, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
+            return out
+        }
+        for case let url as URL in en {
+            let isFile = (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile ?? false
+            if !isFile { continue }
+            let full = url.path
+            let rootPrefix = localURL(share: share, path: "/").path
+            var rel = full.hasPrefix(rootPrefix) ? String(full.dropFirst(rootPrefix.count)) : full
+            if !rel.hasPrefix("/") { rel = "/" + rel }
+            out.append(rel)
+        }
+        return out
+    }
+
+    // MARK: - 封面解析
+
+    /// 文件夹卡片：按网页优先级找封面文件
+    func folderCover(server: ServerConfig, password: String, folderPath: String, nameKey: String) async -> UIImage? {
+        if let hit = ImageCache.shared.image(for: nameKey) { return hit }
+        for name in Models.coverCandidates {
+            let p = FnUtils.join(folderPath, name)
+            if let local = localImage(share: server.share, path: p) {
+                ImageCache.shared.store(local, for: nameKey)
+                return local
+            }
+            if let data = try? await SMBStore.shared.readData(server: server, password: password, path: p, maxSize: 12 * 1024 * 1024),
+               let img = UIImage(data: data) {
+                save(data, share: server.share, path: p)
+                ImageCache.shared.store(img, for: nameKey)
+                return img
+            }
+        }
+        return nil
+    }
+
+    /// 视频卡片：找同目录「图片」文件夹里与视频同名的图片（格式不限）
+    func videoCover(server: ServerConfig, password: String, videoPath: String, nameKey: String) async -> UIImage? {
+        if let hit = ImageCache.shared.image(for: nameKey) { return hit }
+        let dir = FnUtils.parentPath(videoPath)
+        let base = ((FnUtils.fileName(videoPath) as NSString).deletingPathExtension)
+        let framesDir = videoPath.contains("/图片/") ? dir : FnUtils.join(dir, "图片")
+
+        // 先本地镜像
+        for ext in ["jpg", "jpeg", "png", "webp", "bmp", "heic"] {
+            let p = FnUtils.join(framesDir, base + "." + ext)
+            if let local = localImage(share: server.share, path: p) {
+                ImageCache.shared.store(local, for: nameKey)
+                return local
+            }
+        }
+        // 再问 SMB：列一次「图片」目录，按名字匹配（不区分扩展名）
+        if let list = try? await SMBStore.shared.list(server: server, password: password, path: framesDir) {
+            let hit = list.first { it in
+                !it.isDirectory && ((it.name as NSString).deletingPathExtension).caseInsensitiveCompare(base) == .orderedSame
+            }
+            if let hit,
+               let data = try? await SMBStore.shared.readData(server: server, password: password, path: hit.path, maxSize: 12 * 1024 * 1024),
+               let img = UIImage(data: data) {
+                save(data, share: server.share, path: hit.path)
+                ImageCache.shared.store(img, for: nameKey)
+                return img
+            }
+        }
+        // 最后退回本目录的 封面.jpg
+        return await folderCover(server: server, password: password, folderPath: dir, nameKey: nameKey + "@dir")
+    }
+
+    /// 普通图片：优先本地
+    func imageCover(server: ServerConfig, password: String, imagePath: String, nameKey: String) async -> UIImage? {
+        if let hit = ImageCache.shared.image(for: nameKey) { return hit }
+        if let local = localImage(share: server.share, path: imagePath) {
+            ImageCache.shared.store(local, for: nameKey)
+            return local
+        }
+        if let data = try? await SMBStore.shared.readData(server: server, password: password, path: imagePath, maxSize: 12 * 1024 * 1024),
+           let img = UIImage(data: data) {
+            save(data, share: server.share, path: imagePath)
+            ImageCache.shared.store(img, for: nameKey)
+            return img
+        }
+        return nil
+    }
+
+    // MARK: - 备份同步（「更新」按钮）
+
+    struct SyncPlan {
+        var missing: [String] = []      // 源里有、备份没有
+        var extra: [String] = []        // 备份里有、源里没有
+        var mismatch: [String] = []     // 两边都有但大小不同
+        var junk: [String] = []         // 图片文件夹里的杂图（有视频的目录才处理）
+    }
+
+    /// 需要备份的文件：封面类文件名，或位于 图片/ 目录下的图片
+    private func isBackupWorthy(path: String, name: String) -> Bool {
+        if MediaKind.isCoverName(name) { return true }
+        let dir = FnUtils.parentPath(path)
+        let dirName = FnUtils.fileName(dir)
+        if dirName == "图片", MediaKind.isImage((name as NSString).pathExtension) { return true }
+        return false
+    }
+
+    /// 扫描 SMB 一棵子树（限制深度/数量），收集需要备份的文件名 -> 大小
+    func scanRemote(server: ServerConfig, password: String, subPath: String) async -> [String: Int64] {
+        var out: [String: Int64] = [:]
+        var queue: [(String, Int)] = [(subPath, 0)]
+        var visited = 0
+        while !queue.isEmpty && visited < 200 {
+            let (cur, depth) = queue.removeFirst()
+            visited += 1
+            guard let list = try? await SMBStore.shared.list(server: server, password: password, path: cur) else { continue }
+            for it in list {
+                if it.isDirectory {
+                    if depth < 4 { queue.append((it.path, depth + 1)) }
+                } else if isBackupWorthy(path: it.path, name: it.name) {
+                    out[it.path] = it.size
+                }
+            }
+        }
+        return out
+    }
+
+    func makePlan(server: ServerConfig, password: String, subPath: String) async -> SyncPlan {
+        var plan = SyncPlan()
+        let remote = await scanRemote(server: server, password: password, subPath: subPath)
+        let local = listLocalFiles(share: server.share, subPath: subPath)
+        for (p, size) in remote {
+            if local.isEmpty || !local.contains(p) {
+                plan.missing.append(p)
+            } else {
+                let lsize = localSize(share: server.share, path: p)
+                if size > 0 && lsize != size { plan.mismatch.append(p) }
+            }
+        }
+        for p in local where remote[p] == nil {
+            plan.extra.append(p)
+        }
+        // 图片文件夹杂图：目录里一个视频都没有就整块跳过
+        let frameDirs = Set(remote.keys.filter { FnUtils.fileName(FnUtils.parentPath($0)) == "图片" }
+            .map { FnUtils.parentPath($0) })
+        for d in frameDirs {
+            let parent = FnUtils.parentPath(d)
+            guard let list = try? await SMBStore.shared.list(server: server, password: password, path: parent) else { continue }
+            let videos = list.filter { !$0.isDirectory && $0.isVideo }
+            if videos.isEmpty { continue }
+            let bases = Set(videos.map { ($0.name as NSString).deletingPathExtension.lowercased() })
+            for p in local where FnUtils.parentPath(p) == d {
+                let name = FnUtils.fileName(p)
+                if namespace(name) { continue }
+                if baseLower(name) == "封面" { continue }
+                if !bases.contains(baseLower(name)) { plan.junk.append(p) }
+            }
+        }
+        // 去重
+        plan.missing = Array(Set(plan.missing))
+        plan.extra = Array(Set(plan.extra))
+        plan.mismatch = Array(Set(plan.mismatch))
+        plan.junk = Array(Set(plan.junk))
+        plan.missing.sort()
+        plan.extra.sort()
+        plan.mismatch.sort()
+        plan.junk.sort()
+        return plan
+    }
+
+    private func baseLower(_ name: String) -> String {
+        ((name as NSString).deletingPathExtension).lowercased()
+    }
+
+    private func namespace(_ name: String) -> Bool { MediaKind.isCoverName(name) }
+
+    /// 执行同步
+    func applyPlan(server: ServerConfig, password: String, plan: SyncPlan) async -> (deleted: Int, added: Int) {
+        var deleted = 0
+        var added = 0
+        for p in plan.extra + plan.junk {
+            remove(share: server.share, path: p)
+            deleted += 1
+        }
+        for p in plan.mismatch + plan.missing {
+            if let data = try? await SMBStore.shared.readData(server: server, password: password, path: p, maxSize: 12 * 1024 * 1024) {
+                save(data, share: server.share, path: p)
+                added += 1
+            }
+        }
+        pruneEmptyDirs()
+        return (deleted, added)
+    }
+
+    /// 清掉因删文件而变空的目录（保留 备份 根）
+    func pruneEmptyDirs() {
+        guard let en = fm.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return }
+        var dirs: [URL] = []
+        for case let url as URL in en {
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            if isDir { dirs.append(url) }
+        }
+        for d in dirs.sorted(by: { $0.path.count > $1.path.count }) {
+            let contents = (try? fm.contentsOfDirectory(atPath: d.path)) ?? []
+            if contents.isEmpty { try? fm.removeItem(at: d) }
+        }
+    }
+}

@@ -1,0 +1,1076 @@
+import UIKit
+import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
+
+struct FolderRoute: Hashable {
+    let serverID: UUID
+    let path: String
+}
+
+struct PlayTarget: Identifiable {
+    let id = UUID()
+    let server: ServerConfig
+    let episodes: [FileItem]
+    let start: Int
+}
+
+enum ConflictDecision {
+    case overwrite, keepBoth, skip
+}
+
+struct ConflictCtx: Equatable {
+    var item: FileItem
+    var target: String
+    var move: Bool
+    var dir: String
+}
+
+struct BrowseView: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let serverID: UUID
+    let path: String
+
+    // 导航（自带前进 / 后退栈，等价网页版）
+    @State private var stack: [String] = []
+    @State private var forward: [String] = []
+
+    @State private var all: [FileItem] = []
+    @State private var loading = false
+    @State private var err: String?
+    @State private var page = 1
+    @State private var ascending = true
+    @State private var menuOpen = false
+
+    @State private var query = ""
+    @State private var searching = false
+    @State private var searchResults: [FileItem] = []
+    @State private var searchOpen = false
+
+    @State private var selectMode = false
+    @State private var selected: Set<String> = []
+    @State private var actionsOpenPath: String?
+
+    @State private var playTarget: PlayTarget?
+    @State private var previewItem: FileItem?
+
+    @State private var showNewFolder = false
+    @State private var newFolderName = ""
+    @State private var showRemoveText = false
+    @State private var removeText = ""
+    @State private var showBracketConfirm = false
+    @State private var showDeleteAllConfirm = false
+    @State private var deleteTarget: FileItem?
+    @State private var renameTarget: FileItem?
+    @State private var renameText = ""
+
+    @State private var showPageSize = false
+    @State private var pageSizeDraft = 0
+    @State private var showUpload = false
+    @State private var showPhotoPicker = false
+    @State private var photoItem: PhotosPickerItem?
+
+    @State private var conflict: ConflictCtx?
+    @State private var decision: ConflictDecision?
+
+    @State private var plan: CoverStore.SyncPlan?
+    @State private var showPlan = false
+    @State private var syncing = false
+
+    @State private var frames: [String: CGRect] = [:]
+    @State private var dragVisited: Set<String> = []
+    @State private var lastSwipe: CGFloat = 0
+    @State private var topTick = 0
+
+    private var server: ServerConfig? { model.servers.first { $0.id == serverID } }
+    private var pwd: String { server.map { model.password(for: $0) } ?? "" }
+    private var pageSize: Int { model.pageSize }
+
+    private var shownList: [FileItem] { searchOpen ? searchResults : all }
+
+    private var totalPages: Int {
+        searchOpen ? 1 : max(1, Int(ceil(Double(all.count) / Double(max(1, pageSize)))))
+    }
+
+    private var pageItems: [FileItem] {
+        guard !searchOpen else { return Array(searchResults.prefix(600)) }
+        let start = (page - 1) * pageSize
+        guard start < all.count else { return [] }
+        return Array(all[start..<min(start + pageSize, all.count)])
+    }
+
+    private var cols: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: 3)
+    }
+
+    private var currentPath: String { stack.last ?? path }
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            FnColor.bg.ignoresSafeArea()
+
+            if server == nil {
+                Text("这个共享配置已不存在，请返回首页重新添加")
+                    .font(.system(size: 15))
+                    .foregroundStyle(FnColor.meta)
+                    .padding(.top, 80)
+            } else {
+                VStack(spacing: 0) {
+                    header
+                    if menuOpen { FnMenuPanel(items: menuItems) }
+                    content
+                    if !model.clipboard.isEmpty { pasteBar }
+                }
+            }
+
+            FnSideButtons(canBack: !stack.isEmpty,
+                          canForward: !forward.isEmpty,
+                          onTop: { topTick += 1 },
+                          onBack: { goBack() },
+                          onForward: { goForward() },
+                          onHome: { dismiss() })
+                .padding(.trailing, 10)
+                .padding(.bottom, 24)
+
+            if let t = model.toastText {
+                VStack { Spacer(); FnToast(text: t).padding(.bottom, 80) }
+                    .allowsHitTesting(false)
+            }
+            if searching {
+                VStack { Spacer(); HStack(spacing: 8) { ProgressView(); Text("正在搜索…") }
+                    .padding(12).background(.ultraThinMaterial, in: Capsule()).padding(.bottom, 80) }
+            }
+        }
+        .navigationBarBackButtonHidden(true)
+        .task(id: currentPath) { await load() }
+        .sheet(item: $playTarget) { t in
+            PlayerView(server: t.server, episodes: t.episodes, startIndex: t.start)
+                .environmentObject(model)
+        }
+        .sheet(item: $previewItem) { item in
+            ImagePreview(server: server!, item: item, password: pwd)
+        }
+        .sheet(isPresented: conflictBinding) { conflictSheet }
+        .sheet(isPresented: $showPlan) { planSheet }
+        .sheet(isPresented: $showPageSize) { pageSizeSheet }
+        .fileImporter(isPresented: $showUpload, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            Task { await handleImport(result) }
+        }
+        .photosPicker(isPresented: $showPhotoPicker, selection: $photoItem, matching: .images)
+        .onChange(of: photoItem) { _, newValue in
+            guard let newValue else { return }
+            Task { await applyManualCover(newValue) }
+        }
+        .confirmationDialog("全部删除选中的 \(selected.count) 项？删除后不可恢复",
+                            isPresented: $showDeleteAllConfirm, titleVisibility: .visible) {
+            Button("删除", role: .destructive) { Task { await deleteSelected() } }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("删除「\(deleteTarget?.name ?? "")」？",
+                            isPresented: Binding(get: { deleteTarget != nil },
+                                                 set: { if !$0 { deleteTarget = nil } }),
+                            titleVisibility: .visible) {
+            Button("删除", role: .destructive) {
+                if let t = deleteTarget { Task { await deleteSingle(t) } }
+            }
+            Button("取消", role: .cancel) { deleteTarget = nil }
+        }
+        .alert("新建文件夹", isPresented: $showNewFolder) {
+            TextField("文件夹名称", text: $newFolderName)
+            Button("取消", role: .cancel) {}
+            Button("创建") { Task { await createFolder() } }
+        }
+        .alert("去除文字", isPresented: $showRemoveText) {
+            TextField("要去掉的文字（留空则去掉数字）", text: $removeText)
+            Button("取消", role: .cancel) {}
+            Button("确定") { Task { await doRemoveText() } }
+        }
+        .alert("重命名", isPresented: Binding(get: { renameTarget != nil },
+                                            set: { if !$0 { renameTarget = nil } })) {
+            TextField("新名称", text: $renameText)
+            Button("取消", role: .cancel) { renameTarget = nil }
+            Button("确定") {
+                if let t = renameTarget { Task { await renameSingle(t, to: renameText) } }
+            }
+        }
+        .confirmationDialog(bracketPreviewText, isPresented: $showBracketConfirm, titleVisibility: .visible) {
+            Button("确认改名（\(bracketTargets.count) 项）") { Task { await doBracket() } }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    // MARK: - 顶部
+
+    private var header: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                FnSearchBar(text: $query, placeholder: "全局搜索...") {
+                    Task { await runSearch() }
+                }
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) { menuOpen.toggle() }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16))
+                        .foregroundStyle(FnColor.grayText)
+                        .frame(width: 38, height: 36)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(Color(hex: 0xDDE1E7), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, 6)
+
+            HStack(spacing: 6) {
+                Text(pathText)
+                    .font(.system(size: 14))
+                    .foregroundStyle(FnColor.blueLight)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                Spacer(minLength: 4)
+                if selectMode {
+                    Text("已选 \(selected.count)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(FnColor.meta)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 6)
+        }
+        .background(FnColor.bg)
+    }
+
+    private var pathText: String {
+        var t = "当前路径：/ 【所有共享磁盘/目录】"
+        if let server { t += " / " + server.name }
+        let rel = currentPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !rel.isEmpty { t += " / " + rel.replacingOccurrences(of: "/", with: " / ") }
+        if searchOpen { t += "  ·  搜索「\(query)」" }
+        return t
+    }
+
+    // MARK: - 下拉菜单（18 个）
+
+    private var allSelected: Bool {
+        !pageItems.isEmpty && pageItems.allSatisfy { selected.contains($0.path) }
+    }
+
+    private var menuItems: [FnMenuItem] {
+        var items: [FnMenuItem] = []
+        items.append(FnMenuItem(title: "正序", style: ascending ? .blue : .white, disabled: false) {
+            ascending = true; resort()
+        })
+        items.append(FnMenuItem(title: "倒序", style: ascending ? .white : .blue, disabled: false) {
+            ascending = false; resort()
+        })
+        items.append(FnMenuItem(title: "提取封面", style: .white, disabled: false) {
+            model.toast("iOS 端暂不支持自动抽帧，请用「手动提取封面」")
+        })
+        items.append(FnMenuItem(title: "显示数量", style: .white, disabled: false) {
+            pageSizeDraft = pageSize
+            showPageSize = true
+        })
+        items.append(FnMenuItem(title: "更新", style: .orange, disabled: syncing) {
+            Task { await preparePlan() }
+        })
+        items.append(FnMenuItem(title: "添加共享", style: .green, disabled: false) {
+            model.toast("回到首页点「…」→「添加共享」")
+        })
+        items.append(FnMenuItem(title: allSelected ? "取消全选" : "全选",
+                                style: allSelected ? .blue : .white,
+                                disabled: pageItems.isEmpty) {
+            if allSelected {
+                selected.removeAll()
+            } else {
+                selectMode = true
+                selected.formUnion(pageItems.map { $0.path })
+            }
+        })
+        items.append(FnMenuItem(title: "全部删除", style: .white, disabled: selected.isEmpty) {
+            showDeleteAllConfirm = true
+        })
+        items.append(FnMenuItem(title: "去除", style: .white, disabled: selected.isEmpty) {
+            removeText = ""
+            showRemoveText = true
+        })
+        items.append(FnMenuItem(title: "添加[]", style: .white, disabled: selected.isEmpty) {
+            showBracketConfirm = true
+        })
+        items.append(FnMenuItem(title: "复制", style: model.clipMode == .copy ? .blue : .white,
+                                disabled: selected.isEmpty) { setClipboard(move: false) })
+        items.append(FnMenuItem(title: "粘贴", style: .white, disabled: model.clipboard.isEmpty) {
+            Task { await runPaste(model.clipboard, to: currentPath, move: false, from: model.clipboardDir) }
+        })
+        items.append(FnMenuItem(title: "移动", style: model.clipMode == .move ? .blue : .white,
+                                disabled: selected.isEmpty) { setClipboard(move: true) })
+        items.append(FnMenuItem(title: "移动确认", style: .white,
+                                disabled: model.clipboard.isEmpty || model.clipMode != .move) {
+            Task { await runPaste(model.clipboard, to: currentPath, move: true, from: model.clipboardDir) }
+        })
+        items.append(FnMenuItem(title: "备份图片", style: .white, disabled: selected.isEmpty) {
+            Task { await backupImages() }
+        })
+        items.append(FnMenuItem(title: "上传文件", style: .white, disabled: false) {
+            showUpload = true
+        })
+        items.append(FnMenuItem(title: "手动提取封面", style: .white, disabled: false) {
+            showPhotoPicker = true
+        })
+        items.append(FnMenuItem(title: "新建文件夹", style: .white, disabled: false) {
+            newFolderName = ""
+            showNewFolder = true
+        })
+        return items
+    }
+
+    // MARK: - 内容
+
+    @ViewBuilder
+    private var content: some View {
+        if loading && all.isEmpty {
+            VStack(spacing: 10) {
+                ProgressView()
+                Text("正在读取目录…").font(.system(size: 14)).foregroundStyle(FnColor.meta)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let err, all.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(FnColor.orange)
+                Text(err).font(.system(size: 14)).foregroundStyle(FnColor.meta)
+                    .multilineTextAlignment(.center).padding(.horizontal, 24)
+                Button("重试") { Task { await load() } }
+                    .padding(.horizontal, 20).padding(.vertical, 9)
+                    .background(FnColor.blueLight, in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(.white)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if pageItems.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: "folder").font(.system(size: 44)).foregroundStyle(Color(hex: 0xC6CCD8))
+                Text(searchOpen ? "没有搜索结果" : "空文件夹").font(.system(size: 15)).foregroundStyle(FnColor.meta)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    Color.clear.frame(height: 0).id("top")
+                    LazyVGrid(columns: cols, spacing: 8) {
+                        ForEach(pageItems) { item in
+                            cell(item)
+                                .background(
+                                    GeometryReader { g in
+                                        Color.clear
+                                            .onAppear { frames[item.path] = g.frame(in: .named("grid")) }
+                                            .onChange(of: g.frame(in: .named("grid"))) { _, new in
+                                                frames[item.path] = new
+                                            }
+                                    }
+                                )
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.top, 8)
+                    .coordinateSpace(name: "grid")
+                    .simultaneousGesture(dragSelectGesture)
+
+                    if !searchOpen { pager }
+                }
+                .refreshable { await load() }
+                .simultaneousGesture(swipeGesture)
+                .onChange(of: currentPath) { _, _ in
+                    proxy.scrollTo("top", anchor: .top)
+                }
+                .onChange(of: topTick) { _, _ in
+                    withAnimation { proxy.scrollTo("top", anchor: .top) }
+                }
+            }
+        }
+    }
+
+    // MARK: 卡片
+
+    @ViewBuilder
+    private func cell(_ item: FileItem) -> some View {
+        FnFileCard(item: item,
+                   server: server!,
+                   password: pwd,
+                   selected: selected.contains(item.path),
+                   selectMode: selectMode,
+                   actionsOpen: actionsOpenPath == item.path,
+                   onTitleTap: {
+                       if selectMode {
+                           toggle(item.path)
+                       } else {
+                           actionsOpenPath = (actionsOpenPath == item.path) ? nil : item.path
+                       }
+                   },
+                   onDelete: { deleteTarget = item },
+                   onRename: {
+                       renameText = item.name
+                       renameTarget = item
+                   })
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if selectMode {
+                    toggle(item.path)
+                } else {
+                    actionsOpenPath = nil
+                    open(item)
+                }
+            }
+            .onLongPressGesture(minimumDuration: 0.4) {
+                if selectMode {
+                    selectMode = false
+                    selected.removeAll()
+                    actionsOpenPath = nil
+                } else {
+                    selectMode = true
+                    selected.insert(item.path)
+                    actionsOpenPath = nil
+                }
+            }
+    }
+
+    private var dragSelectGesture: some Gesture {
+        DragGesture(minimumDistance: 4)
+            .onChanged { v in
+                guard selectMode else { return }
+                let p = v.location
+                if let hit = frames.first(where: { $0.value.contains(p) })?.key {
+                    if !dragVisited.contains(hit) {
+                        dragVisited.insert(hit)
+                        if selected.contains(hit) { selected.remove(hit) } else { selected.insert(hit) }
+                    }
+                }
+            }
+            .onEnded { _ in dragVisited.removeAll() }
+    }
+
+    private var swipeGesture: some Gesture {
+        DragGesture(minimumDistance: 40)
+            .onEnded { v in
+                guard !selectMode else { return }
+                let dx = v.translation.width
+                let dy = v.translation.height
+                guard abs(dx) > 70, abs(dy) < 55 else { return }
+                if dx > 0 { goBack() } else { goForward() }
+            }
+    }
+
+    // MARK: 分页（首页 / 上一页 / 页码 / 下一页 / 末页）
+
+    private var pageNumbers: [Int] {
+        let tp = totalPages
+        if tp <= 7 { return Array(1...tp) }
+        var out: [Int] = []
+        let lo = max(1, page - 2)
+        let hi = min(tp, page + 2)
+        for i in lo...hi { out.append(i) }
+        return out
+    }
+
+    private var pager: some View {
+        HStack(spacing: 6) {
+            pageBtn("首页", enabled: page > 1) { page = 1 }
+            pageBtn("上一页", enabled: page > 1) { page = max(1, page - 1) }
+
+            if totalPages > 7 && pageNumbers.first! > 2 {
+                Text("…").font(.system(size: 13)).foregroundStyle(FnColor.meta)
+            }
+            ForEach(pageNumbers, id: \.self) { n in
+                Button { page = n } label: {
+                    Text("\(n)")
+                        .font(.system(size: 13))
+                        .foregroundStyle(n == page ? .white : FnColor.ink)
+                        .frame(minWidth: 30, minHeight: 30)
+                        .background(n == page ? FnColor.blueLight : Color.white,
+                                    in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6)
+                            .stroke(n == page ? Color.clear : Color(hex: 0xDDE1E7), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+            if totalPages > 7 && pageNumbers.last! < totalPages - 1 {
+                Text("…").font(.system(size: 13)).foregroundStyle(FnColor.meta)
+            }
+
+            pageBtn("下一页", enabled: page < totalPages) { page = min(totalPages, page + 1) }
+            pageBtn("末页", enabled: page < totalPages) { page = totalPages }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func pageBtn(_ title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13))
+                .foregroundStyle(enabled ? FnColor.blueLight : Color(hex: 0xB9C0CC))
+                .padding(.horizontal, 8)
+                .frame(minHeight: 30)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6)
+                    .stroke(enabled ? FnColor.blueLight : Color(hex: 0xDDE1E7), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+    }
+
+    // MARK: 粘贴条
+
+    private var pasteBar: some View {
+        HStack(spacing: 8) {
+            Text("待\(model.clipMode == .move ? "移动" : "粘贴") \(model.clipboard.count) 项")
+                .font(.system(size: 13)).foregroundStyle(FnColor.ink)
+            Spacer()
+            FnButton(title: "粘贴到这里", style: .blue) {
+                Task { await runPaste(model.clipboard, to: currentPath, move: model.clipMode == .move, from: model.clipboardDir) }
+            }
+            .frame(width: 120)
+            Button {
+                model.clipboard = []
+                model.clipMode = .none
+            } label: {
+                Image(systemName: "xmark").font(.system(size: 12)).foregroundStyle(FnColor.meta)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color.white)
+        .overlay(Rectangle().fill(Color(hex: 0xE6E9EF)).frame(height: 1), alignment: .top)
+    }
+
+    // MARK: 弹窗
+
+    private var conflictBinding: Binding<Bool> {
+        Binding(get: { conflict != nil }, set: { if !$0 { conflict = nil } })
+    }
+
+    private var conflictSheet: some View {
+        VStack(spacing: 0) {
+            Text("同名文件已存在").font(.system(size: 17, weight: .semibold)).foregroundStyle(FnColor.ink)
+                .padding(.top, 18)
+            Text(conflict?.item.name ?? "").font(.system(size: 13)).foregroundStyle(FnColor.meta)
+                .lineLimit(1).padding(.top, 6).padding(.horizontal, 20)
+
+            HStack(spacing: 10) {
+                Button { resolve(.overwrite) } label: {
+                    Text("覆盖").font(.system(size: 15)).foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(FnColor.red, in: RoundedRectangle(cornerRadius: 8))
+                }
+                Button { resolve(.keepBoth) } label: {
+                    Text("保留两个").font(.system(size: 15)).foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(FnColor.blue, in: RoundedRectangle(cornerRadius: 8))
+                }
+                Button { resolve(.skip) } label: {
+                    Text("跳过").font(.system(size: 15)).foregroundStyle(FnColor.ink)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Color(hex: 0xF2F4F7), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .padding(16)
+            Button { decision = nil; conflict = nil } label: {
+                Text("取消剩余").font(.system(size: 14)).foregroundStyle(FnColor.meta)
+            }
+            .buttonStyle(.plain)
+            .padding(.bottom, 16)
+        }
+        .presentationDetents([.height(220)])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var pageSizeSheet: some View {
+        VStack(spacing: 16) {
+            Text("显示数量").font(.system(size: 17, weight: .semibold)).foregroundStyle(FnColor.ink)
+                .padding(.top, 20)
+            HStack(spacing: 14) {
+                StepBtn(title: "−") { pageSizeDraft = max(10, pageSizeDraft - 10); applyPageSize() }
+                TextField("数量", text: Binding(
+                    get: { String(pageSizeDraft) },
+                    set: { pageSizeDraft = max(10, min(200, Int($0) ?? pageSizeDraft)); applyPageSize() }
+                ))
+                .keyboardType(.numberPad)
+                .multilineTextAlignment(.center)
+                .font(.system(size: 18))
+                .frame(width: 80, height: 40)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(FnColor.border, lineWidth: 1))
+                StepBtn(title: "＋") { pageSizeDraft = min(200, pageSizeDraft + 10); applyPageSize() }
+            }
+            Text("每页 \(pageSize) 项，共 \(totalPages) 页")
+                .font(.system(size: 13)).foregroundStyle(FnColor.meta)
+            FnButton(title: "完成", style: .blue) { showPageSize = false }
+                .frame(width: 160)
+            Spacer()
+        }
+        .presentationDetents([.height(240)])
+    }
+
+    private func StepBtn(title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 20))
+                .foregroundStyle(FnColor.blueLight)
+                .frame(width: 44, height: 40)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(FnColor.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var planSheet: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("更新（备份同步预览）").font(.system(size: 17, weight: .semibold)).foregroundStyle(FnColor.ink)
+                if let plan {
+                    row("真实磁盘封面/帧图", "\(plan.missing.count + (plan.mismatch.count)) 待补")
+                    row("备份里已有的", "\(CoverStore.shared.listLocalFiles(share: server!.share, subPath: currentPath).count) 个文件")
+                    row("备份里多出（要删）", "\(plan.extra.count) 个")
+                    row("缺失（要补）", "\(plan.missing.count) 个")
+                    row("大小不一致（要覆盖）", "\(plan.mismatch.count) 个")
+                    row("图片文件夹里的杂图（要删）", "\(plan.junk.count) 个")
+                    if !plan.extra.isEmpty {
+                        Text("前几个要删的：").font(.system(size: 13)).foregroundStyle(FnColor.meta)
+                        ForEach(plan.extra.prefix(5), id: \.self) { p in
+                            Text(FnUtils.fileName(p)).font(.system(size: 12)).foregroundStyle(FnColor.meta)
+                        }
+                    }
+                } else {
+                    ProgressView()
+                }
+                HStack(spacing: 10) {
+                    FnButton(title: "确认执行", style: .blue) { Task { await applyPlan() } }
+                    FnButton(title: "取消", style: .gray) { showPlan = false }
+                }
+                .padding(.top, 8)
+            }
+            .padding(16)
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func row(_ l: String, _ r: String) -> some View {
+        HStack {
+            Text(l).font(.system(size: 14)).foregroundStyle(FnColor.ink)
+            Spacer()
+            Text(r).font(.system(size: 14)).foregroundStyle(FnColor.blueLight)
+        }
+    }
+
+    // MARK: - 数据
+
+    private func load() async {
+        guard let server else { return }
+        loading = true
+        err = nil
+        do {
+            let list = try await SMBStore.shared.list(server: server, password: pwd, path: currentPath)
+            all = FnUtils.sorted(list)
+            all = ascending ? all : Array(all.reversed())
+            if page > totalPages { page = max(1, totalPages) }
+        } catch {
+            err = error.localizedDescription
+        }
+        loading = false
+    }
+
+    private func resort() {
+        let base = FnUtils.sorted(all)
+        all = ascending ? base : Array(base.reversed())
+    }
+
+    private func toggle(_ p: String) {
+        if selected.contains(p) { selected.remove(p) } else { selected.insert(p) }
+    }
+
+    private func goBack() {
+        guard !stack.isEmpty else { dismiss(); return }
+        forward.append(currentPath)
+        let p = stack.removeLast()
+        page = 1
+        _ = p
+        // currentPath 由 stack.last 决定，任务自动重载
+    }
+
+    private func goForward() {
+        guard let next = forward.popLast() else { return }
+        stack.append(next)
+        page = 1
+    }
+
+    private func open(_ item: FileItem) {
+        if item.isDirectory {
+            forward.removeAll()
+            stack.append(item.path)
+            page = 1
+            return
+        }
+        if item.isVideo {
+            let videos = shownList.filter { $0.isVideo }
+            let idx = videos.firstIndex(where: { $0.path == item.path }) ?? 0
+            playTarget = PlayTarget(server: server!, episodes: videos, start: idx)
+        } else if item.isImage {
+            previewItem = item
+        }
+    }
+
+    private func setClipboard(move: Bool) {
+        let items = all.filter { selected.contains($0.path) }
+        guard !items.isEmpty else { return }
+        model.clipboard = items
+        model.clipMode = move ? .move : .copy
+        model.clipboardDir = currentPath
+        model.toast("已\(move ? "移动" : "复制") \(items.count) 项，去目标目录点「粘贴」")
+    }
+
+    private func runSearch() async {
+        guard let server else { return }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        searching = true
+        searchOpen = true
+        searchResults = []
+        var queue: [(String, Int)] = [(currentPath, 0)]
+        var visited = 0
+        while !queue.isEmpty && visited < 240 && searchResults.count < 300 {
+            let cur = queue.removeFirst()
+            visited += 1
+            if let list = try? await SMBStore.shared.list(server: server, password: pwd, path: cur.0) {
+                for it in list {
+                    if it.name.localizedCaseInsensitiveContains(q) { searchResults.append(it) }
+                    if it.isDirectory && cur.1 < 4 { queue.append((it.path, cur.1 + 1)) }
+                }
+            }
+        }
+        searching = false
+        if searchResults.isEmpty { model.toast("没有找到「\(q)」") }
+    }
+
+    private func createFolder() async {
+        guard let server else { return }
+        let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        do {
+            try await SMBStore.shared.createFolder(server: server, password: pwd, path: FnUtils.join(currentPath, name))
+            await load()
+            model.toast("已创建「\(name)」")
+        } catch { model.lastError = error.localizedDescription }
+    }
+
+    // MARK: 删除
+
+    private func deleteSelected() async {
+        guard let server else { return }
+        let targets = all.filter { selected.contains($0.path) }
+        var failed = 0
+        for it in targets {
+            do {
+                if it.isDirectory { try await SMBStore.shared.removeTree(server: server, password: pwd, path: it.path) }
+                else { try await SMBStore.shared.remove(server: server, password: pwd, path: it.path) }
+            } catch { failed += 1 }
+        }
+        selected.removeAll()
+        selectMode = false
+        model.toast(failed == 0 ? "删除成功" : "有 \(failed) 项删除失败")
+        await load()
+    }
+
+    private func deleteSingle(_ item: FileItem) async {
+        guard let server else { return }
+        deleteTarget = nil
+        do {
+            if item.isDirectory { try await SMBStore.shared.removeTree(server: server, password: pwd, path: item.path) }
+            else { try await SMBStore.shared.remove(server: server, password: pwd, path: item.path) }
+            CoverStore.shared.remove(share: server.share, path: item.path)
+            model.toast("删除成功")
+            await load()
+        } catch { model.toast("删除失败：\(error.localizedDescription)") }
+    }
+
+    // MARK: 重命名
+
+    private func renameSingle(_ item: FileItem, to newName: String) async {
+        guard let server else { return }
+        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        renameTarget = nil
+        guard !name.isEmpty, name != item.name else { return }
+        do {
+            try await SMBStore.shared.rename(server: server, password: pwd,
+                                             from: item.path, to: FnUtils.join(currentPath, name))
+            model.toast("已重命名为 \(name)")
+            await load()
+        } catch { model.toast("重命名失败：\(error.localizedDescription)") }
+    }
+
+    private func doRemoveText() async {
+        guard let server else { return }
+        let targets = all.filter { selected.contains($0.path) }
+        var ok = 0
+        for it in targets {
+            var name = it.name
+            if removeText.isEmpty {
+                name = name.replacingOccurrences(of: "[0-9]", with: "", options: .regularExpression)
+            } else {
+                name = name.replacingOccurrences(of: removeText, with: "")
+            }
+            let ext = (it.name as NSString).pathExtension
+            if !ext.isEmpty, !name.hasSuffix("." + ext) { name += "." + ext }
+            guard !name.isEmpty, name != it.name else { continue }
+            do {
+                try await SMBStore.shared.rename(server: server, password: pwd,
+                                                 from: it.path, to: FnUtils.join(currentPath, name))
+                ok += 1
+            } catch { }
+        }
+        model.toast("已去除文字 \(ok) 项")
+        selected.removeAll()
+        selectMode = false
+        await load()
+    }
+
+    /// 批量加 []：已带 [] 的跳过，扩展名留在括号外
+    private var bracketTargets: [FileItem] {
+        all.filter { selected.contains($0.path) && !$0.isDirectory && !$0.name.hasPrefix("[") }
+    }
+
+    private func bracketName(_ name: String) -> String {
+        let ext = (name as NSString).pathExtension
+        let base = ext.isEmpty ? name : String(name.dropLast(ext.count + 1))
+        if base.hasPrefix("[") && base.hasSuffix("]") { return name }
+        return "[" + base + "]" + (ext.isEmpty ? "" : "." + ext)
+    }
+
+    private var bracketPreviewText: String {
+        let sample = bracketTargets.prefix(3).map { "\($0.name) → \(bracketName($0.name))" }.joined(separator: "\n")
+        return "确认批量加 [ ]（\(bracketTargets.count) 项）\n" + sample
+    }
+
+    private func doBracket() async {
+        guard let server else { return }
+        showBracketConfirm = false
+        var ok = 0
+        for it in bracketTargets {
+            let newName = bracketName(it.name)
+            guard newName != it.name else { continue }
+            do {
+                try await SMBStore.shared.rename(server: server, password: pwd,
+                                                 from: it.path, to: FnUtils.join(currentPath, newName))
+                ok += 1
+            } catch { }
+        }
+        model.toast("已改名 \(ok) 项")
+        selected.removeAll()
+        selectMode = false
+        await load()
+    }
+
+    // MARK: 备份 / 同步
+
+    private func backupImages() async {
+        guard let server else { return }
+        let targets = all.filter { selected.contains($0.path) && ($0.isImage || $0.isVideo) }
+        guard !targets.isEmpty else { model.toast("请先选中图片或视频"); return }
+        var ok = 0
+        for it in targets {
+            var paths: [String] = []
+            if it.isImage { paths = [it.path] }
+            if it.isVideo {
+                let base = (it.name as NSString).deletingPathExtension
+                let dir = FnUtils.join(FnUtils.parentPath(it.path), "图片")
+                if let frames = try? await SMBStore.shared.list(server: server, password: pwd, path: dir) {
+                    paths = frames.filter {
+                        !$0.isDirectory && ($0.name as NSString).deletingPathExtension.caseInsensitiveCompare(base) == .orderedSame
+                    }.map { $0.path }
+                }
+            }
+            for p in paths {
+                if let data = try? await SMBStore.shared.readData(server: server, password: pwd, path: p, maxSize: 12 * 1024 * 1024) {
+                    CoverStore.shared.save(data, share: server.share, path: p)
+                    ok += 1
+                }
+            }
+        }
+        model.toast("已备份 \(ok) 个文件到「备份」目录")
+    }
+
+    private func preparePlan() async {
+        guard let server else { return }
+        syncing = true
+        model.toast("正在统计备份差异…")
+        let p = await CoverStore.shared.makePlan(server: server, password: pwd, subPath: currentPath)
+        plan = p
+        showPlan = true
+        syncing = false
+    }
+
+    private func applyPlan() async {
+        guard let server, let plan else { return }
+        showPlan = false
+        syncing = true
+        let r = await CoverStore.shared.applyPlan(server: server, password: pwd, plan: plan)
+        syncing = false
+        model.toast("更新完成：删 \(r.deleted)，补 \(r.added)，杂图 \(plan.junk.count)")
+        self.plan = nil
+        await load()
+    }
+
+    // MARK: 上传 / 封面
+
+    private func handleImport(_ result: Result<[URL], Error>) async {
+        guard let server else { return }
+        guard case .success(let urls) = result else { model.toast("选择文件失败"); return }
+        var ok = 0
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: url) else { continue }
+            if data.count > 400 * 1024 * 1024 {
+                model.toast("\(url.lastPathComponent) 超过 400MB，暂不支持")
+                continue
+            }
+            do {
+                try await SMBStore.shared.write(server: server, password: pwd, data: data,
+                                                to: FnUtils.join(currentPath, url.lastPathComponent))
+                ok += 1
+            } catch { model.lastError = error.localizedDescription }
+        }
+        model.toast("已上传 \(ok) 个文件")
+        await load()
+    }
+
+    private func applyManualCover(_ item: PhotosPickerItem) async {
+        guard let server else { return }
+        guard let data = try? await item.loadTransferable(type: Data.self),
+              var img = UIImage(data: data) else { model.toast("读取图片失败"); return }
+        let maxW: CGFloat = 1200
+        if img.size.width > maxW {
+            let scale = maxW / img.size.width
+            img = img.resized(to: CGSize(width: maxW, height: img.size.height * scale))
+        }
+        guard let jpeg = img.jpegData(compressionQuality: 0.85) else { return }
+        let folder = all.first { selected.contains($0.path) && $0.isDirectory }?.path ?? currentPath
+        do {
+            try await SMBStore.shared.write(server: server, password: pwd, data: jpeg, to: FnUtils.join(folder, "封面.jpg"))
+            CoverStore.shared.save(jpeg, share: server.share, path: FnUtils.join(folder, "封面.jpg"))
+            ImageCache.shared.store(img, for: "cover:" + server.share + ":" + folder)
+            model.toast("封面已更新")
+            await load()
+        } catch { model.lastError = error.localizedDescription }
+    }
+
+    // MARK: 粘贴 / 移动
+
+    private func runPaste(_ items: [FileItem], to dir: String, move: Bool, from: String) async {
+        guard let server else { return }
+        guard !items.isEmpty else { return }
+        var done = 0
+        var skipped = 0
+        var rest = items
+        if dir == from && !move { model.toast("已在当前目录"); return }
+        while let it = rest.first {
+            rest.removeFirst()
+            var target = FnUtils.join(dir, it.name)
+            if target == it.path { skipped += 1; continue }
+            if await SMBStore.shared.exists(server: server, password: pwd, path: target) {
+                conflict = ConflictCtx(item: it, target: target, move: move, dir: dir)
+                decision = nil
+                while decision == nil { try? await Task.sleep(nanoseconds: 60_000_000) }
+                guard let d = decision else { continue }
+                decision = nil
+                conflict = nil
+                switch d {
+                case .skip: skipped += 1; continue
+                case .overwrite: try? await SMBStore.shared.remove(server: server, password: pwd, path: target)
+                case .keepBoth: target = uniqueName(target)
+                }
+            }
+            do {
+                if move {
+                    try await SMBStore.shared.move(server: server, password: pwd, from: it.path, to: target)
+                } else {
+                    try await SMBStore.shared.copy(server: server, password: pwd, from: it.path, to: target)
+                }
+                done += 1
+            } catch {
+                model.lastError = error.localizedDescription
+                skipped += 1
+            }
+        }
+        model.toast(move ? "已移动 \(done) 项" : "已粘贴 \(done) 项\(skipped > 0 ? "，跳过 \(skipped)" : "")")
+        model.clipboard = []
+        model.clipMode = .none
+        await load()
+    }
+
+    private func uniqueName(_ target: String) -> String {
+        let dir = FnUtils.parentPath(target)
+        let name = FnUtils.fileName(target)
+        let ext = (name as NSString).pathExtension
+        let base = ext.isEmpty ? name : String(name.dropLast(ext.count + 1))
+        return FnUtils.join(dir, "\(base) (2)" + (ext.isEmpty ? "" : "." + ext))
+    }
+
+    private func resolve(_ d: ConflictDecision) { decision = d }
+
+    private func applyPageSize() {
+        model.setPageSize(pageSizeDraft)
+    }
+}
+
+// MARK: - 图片预览
+
+struct ImagePreview: View {
+    @Environment(\.dismiss) private var dismiss
+    let server: ServerConfig
+    let item: FileItem
+    let password: String
+    @State private var image: UIImage?
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let image {
+                Image(uiImage: image).resizable().scaledToFit()
+            } else {
+                ProgressView().tint(.white)
+            }
+            VStack {
+                HStack {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(12)
+                    }
+                    Spacer()
+                    Text(item.name).font(.system(size: 14)).foregroundStyle(.white.opacity(0.9)).lineLimit(1)
+                    Spacer()
+                    Color.clear.frame(width: 42, height: 42)
+                }
+                .padding(.top, 8)
+                Spacer()
+            }
+        }
+        .statusBarHidden()
+        .task {
+            image = await CoverStore.shared.imageCover(server: server, password: password,
+                                                       imagePath: item.path, nameKey: "cover:" + server.share + ":" + item.path)
+        }
+    }
+}
+
+extension UIImage {
+    func resized(to size: CGSize) -> UIImage {
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { _ in
+            draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+}
