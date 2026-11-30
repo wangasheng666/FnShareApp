@@ -28,6 +28,7 @@ struct ConflictCtx {
 
 struct BrowseView: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
     let serverID: UUID
     let path: String
 
@@ -72,7 +73,7 @@ struct BrowseView: View {
         searchOpen ? searchResults : all
     }
 
-    private var totalPages: Int { max(1, Int(ceil(Double(shownList.count) / Double(max(1, pageSize)))) }
+    private var totalPages: Int { max(1, Int(ceil(Double(shownList.count) / Double(max(1, pageSize))))) }
 
     private var pageItems: [FileItem] {
         guard !searchOpen else { return Array(searchResults.prefix(600)) }
@@ -677,10 +678,7 @@ struct BrowseView: View {
         let name = FnUtils.fileName(target)
         let ext = (name as NSString).pathExtension
         let base = ext.isEmpty ? name : String(name.dropLast(ext.count + 1))
-        var i = 2
-        var candidate = FnUtils.join(dir, "\(base) (\(i))" + (ext.isEmpty ? "" : "." + ext))
-        print("unique candidate", candidate)
-        return candidate
+        return FnUtils.join(dir, "\(base) (2)" + (ext.isEmpty ? "" : "." + ext))
     }
 
     private func resolve(_ d: ConflictDecision) {
