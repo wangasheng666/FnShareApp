@@ -388,6 +388,8 @@ struct SharePickerView: View {
     @State private var scanVersion = 0
     @State private var manual = ""
     @State private var showManual = false
+    /// 实际用于登录的密码（为空时自动取本机已保存的那台服务器的密码）
+    @State private var pwd = ""
 
     // 浏览子目录
     @State private var browseShare: String?
@@ -421,6 +423,31 @@ struct SharePickerView: View {
                 }
             }
             .task(id: scanVersion) { await scan() }
+            .onAppear(perform: loadPassword)
+        }
+    }
+
+    /// 真正拿去登录的密码：输入框有就用输入框的，没有就用本机存过的那台服务器的
+    private func effectivePassword() -> String {
+        if !pwd.isEmpty { return pwd }
+        if !password.isEmpty { return password }
+        if let saved = model.servers.first(where: { $0.host == host && $0.user == user }) {
+            return model.password(for: saved)
+        }
+        if let saved = model.servers.first(where: { $0.host == host }) {
+            return model.password(for: saved)
+        }
+        return ""
+    }
+
+    private func loadPassword() {
+        if !password.isEmpty {
+            pwd = password
+            return
+        }
+        if let saved = model.servers.first(where: { $0.host == host && $0.user == user }) {
+            let p = model.password(for: saved)
+            if !p.isEmpty { pwd = p }
         }
     }
 
@@ -445,6 +472,21 @@ struct SharePickerView: View {
                     Text(scanError)
                         .font(.system(size: 12))
                         .foregroundStyle(FnColor.red)
+                }
+                HStack(spacing: 8) {
+                    Image(systemName: "person.crop.circle").foregroundStyle(FnColor.meta)
+                    Text(user.isEmpty ? "guest" : user)
+                        .font(.system(size: 13))
+                        .foregroundStyle(FnColor.ink)
+                    SecureField("密码（留空则用已保存的）", text: $pwd)
+                        .font(.system(size: 13))
+                        .textInputAutocapitalization(.never)
+                }
+                Button {
+                    scanVersion += 1
+                } label: {
+                    Label("用这个账号密码重新扫描", systemImage: "arrow.clockwise")
+                        .font(.system(size: 13))
                 }
             }
 
@@ -616,7 +658,7 @@ struct SharePickerView: View {
         guard let server = browseServer else { browseLoading = false; return }
 
         do {
-            let list = try await SMBStore.shared.list(server: server, password: password, path: browsePath)
+            let list = try await SMBStore.shared.list(server: server, password: effectivePassword(), path: browsePath)
             browseItems = FnUtils.sorted(list.filter { $0.isDirectory })
             browseLoading = false
         } catch {
@@ -636,7 +678,7 @@ struct SharePickerView: View {
 
         // 1) 直接问服务器要共享列表（最准）
         do {
-            let list = try await SMBStore.shared.listShares(host: host, port: port, user: user, password: password)
+            let list = try await SMBStore.shared.listShares(host: host, port: port, user: user, password: effectivePassword())
             var entries = list
                 .filter { !$0.name.hasSuffix("$") }
                 .map { ShareEntry(name: $0.name, comment: $0.comment) }
@@ -652,17 +694,18 @@ struct SharePickerView: View {
         }
 
         // 2) 退回：常见共享名逐个试连，并保留真实报错
-        var candidates = Models.candidateShares
-        if !initialShare.isEmpty && !candidates.contains(initialShare) { candidates.insert(initialShare, at: 0) }
-        if let existing = model.servers.first(where: { $0.host == host && $0.user == user })?.share,
-           !candidates.contains(existing) {
-            candidates.insert(existing, at: 0)
+        var candidates = Models.candidateShares.map { shareName($0) }
+        let initShare = shareName(initialShare)
+        if !initShare.isEmpty && !candidates.contains(initShare) { candidates.insert(initShare, at: 0) }
+        if let existing = model.servers.first(where: { $0.host == host && $0.user == user })?.share {
+            let s = shareName(existing)
+            if !s.isEmpty && !candidates.contains(s) { candidates.insert(s, at: 0) }
         }
 
         var ok: [ShareEntry] = []
         var bad: [ShareEntry] = []
         for c in candidates {
-            let err = await SMBStore.shared.probeShare(host: host, port: port, user: user, password: password, share: c)
+            let err = await SMBStore.shared.probeShare(host: host, port: port, user: user, password: effectivePassword(), share: c)
             if let err { bad.append(ShareEntry(name: c, comment: err)) }
             else { ok.append(ShareEntry(name: c, comment: "")) }
         }
@@ -671,8 +714,16 @@ struct SharePickerView: View {
             if scanError == nil {
                 scanError = "服务器没返回共享列表，下面是常见命名里能连通的"
             }
+        } else if bad.contains(where: { $0.comment.contains("Error code 1") || $0.comment.contains("权限") }) {
+            scanError = (scanError ?? "") + "\n账号或密码不对，请在上面填一次密码再点「用这个账号密码重新扫描」。"
         }
         failedProbe = bad
         scanning = false
+    }
+
+    /// 共享名里不允许带路径，取第一段
+    private func shareName(_ raw: String) -> String {
+        let parts = raw.split(separator: "/").map(String.init)
+        return parts.first ?? raw
     }
 }
