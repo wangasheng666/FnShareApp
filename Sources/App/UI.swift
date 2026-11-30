@@ -322,24 +322,28 @@ struct FnFileCard: View {
 
     @ViewBuilder
     private var coverArea: some View {
-        ZStack {
-            (item.isDirectory ? FnColor.orangeBg : FnColor.coverGray)
-            if let cover {
-                Image(uiImage: cover)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-            } else if item.isDirectory {
-                Image(systemName: "folder.fill")
-                    .font(.system(size: 46))
-                    .foregroundStyle(FnColor.orange)
-            } else if item.isVideo && loaded {
-                Image(systemName: "play.fill")
-                    .font(.system(size: 30))
-                    .foregroundStyle(Color(hex: 0xC6CCD8))
+        // 用 Canvas 做底，封面只当叠加层：无论原图多大都按比例放大铺满，超出部分裁掉，
+        // 绝不会撑大卡片（网页 .file-cover img 就是 object-fit:cover）
+        Color.clear
+            .overlay {
+                if let cover {
+                    Image(uiImage: cover)
+                        .resizable()
+                        .scaledToFill()
+                } else if item.isDirectory {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 46))
+                        .foregroundStyle(FnColor.orange)
+                } else if item.isVideo && loaded {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(Color(hex: 0xC6CCD8))
+                } else {
+                    EmptyView()
+                }
             }
-        }
+            .background(item.isDirectory ? FnColor.orangeBg : FnColor.coverGray)
+            .clipped()
     }
 
     private var selectionDot: some View {

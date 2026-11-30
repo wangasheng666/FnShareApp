@@ -136,7 +136,7 @@ struct BrowseView: View {
             }
 
             if sidebarOpen {
-                FnSideButtons(canBack: !stack.isEmpty,
+                FnSideButtons(canBack: true,
                               canForward: !forward.isEmpty,
                               onTop: { topTick += 1; closeSidebar() },
                               onBack: { goBack(); closeSidebar() },
@@ -275,16 +275,10 @@ struct BrowseView: View {
             .padding(.top, 10)
             .padding(.bottom, 11)
         }
-        // 白色导航条 + 下边投影（比屏幕窄 12pt，「…」右侧留出间隙）
-        .background(Color.white)
-        .clipShape(
-            UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 14,
-                                   bottomTrailingRadius: 14, topTrailingRadius: 0,
-                                   style: .continuous)
-        )
+        // 白色导航条：左右填满、下边直角、顶到状态栏
+        .background(Color.white.ignoresSafeArea(edges: .top))
         .shadow(color: .black.opacity(0.10), radius: 4, x: 0, y: 2)
-        .padding(.horizontal, 6)
-        .padding(.bottom, menuOpen ? 22 : 10)
+        .padding(.bottom, menuOpen ? 0 : 10)
     }
 
     /// 网页版面包屑：/  →  共享名  →  各级目录（最后一级不可点）
@@ -778,7 +772,12 @@ struct BrowseView: View {
     }
 
     private func goBack() {
-        guard !stack.isEmpty else { dismiss(); return }
+        guard !stack.isEmpty else {
+            // 已经在这一层的根目录：退回首页，同时记下来，首页还能「前进」回来
+            model.homeForward.append(FolderRoute(serverID: serverID, path: currentPath))
+            dismiss()
+            return
+        }
         // 记住"刚刚离开的那个文件夹"，回到上一层后把它滚到视窗中间并高亮
         pendingFocus = currentPath
         forward.append(currentPath)

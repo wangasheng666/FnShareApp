@@ -11,6 +11,8 @@ final class AppModel: ObservableObject {
     @Published var clipboard: [FileItem] = []
     @Published var clipMode: ClipMode = .none
     @Published var clipboardDir: String = "/"
+    /// 从 SMB 目录退回首页时记下刚离开的目录，首页就能「前进」回到它
+    @Published var homeForward: [FolderRoute] = []
 
     private var toastTask: Task<Void, Never>?
 

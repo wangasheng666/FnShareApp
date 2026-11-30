@@ -58,10 +58,10 @@ struct HomeView: View {
 
                 // 侧边栏：默认藏在右边，从右边缘往左滑才出来（网页 .sidebar 同一套）
                 if sidebarOpen {
-                    FnSideButtons(canBack: false, canForward: false,
+                    FnSideButtons(canBack: false, canForward: !model.homeForward.isEmpty,
                                   onTop: { topTick += 1; closeSidebar() },
                                   onBack: { closeSidebar() },
-                                  onForward: { closeSidebar() },
+                                  onForward: { goForwardFromHome(); closeSidebar() },
                                   onHome: { closeSidebar() })
                         .padding(.trailing, 0)
                         .offset(y: 40)
@@ -115,6 +115,12 @@ struct HomeView: View {
 
     private func openSidebar() { sidebarOpen = true }
     private func closeSidebar() { sidebarOpen = false }
+
+    /// 首页「前进」：回到刚刚退出来的那个 SMB 目录
+    private func goForwardFromHome() {
+        guard let r = model.homeForward.popLast() else { return }
+        path.append(r)
+    }
 
     /// 首页卡片要显示「文件夹 2026-11-25」，向 NAS 取每个共享根目录的修改时间
     private func loadShareDates() async {
@@ -185,16 +191,10 @@ struct HomeView: View {
             .padding(.top, 10)
             .padding(.bottom, 11)
         }
-        // 白色导航条 + 下边投影；左右各留 6pt，所以比屏幕窄一点，「…」右侧自然留出间隙
-        .background(Color.white)
-        .clipShape(
-            UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 14,
-                                   bottomTrailingRadius: 14, topTrailingRadius: 0,
-                                   style: .continuous)
-        )
+        // 白色导航条：左右填满、下边直角、一直顶到屏幕最上面（含状态栏）；下边只有投影
+        .background(Color.white.ignoresSafeArea(edges: .top))
         .shadow(color: .black.opacity(0.10), radius: 4, x: 0, y: 2)
-        .padding(.horizontal, 6)
-        .padding(.bottom, showFuncBar ? 22 : 10)
+        .padding(.bottom, showFuncBar ? 0 : 10)
     }
 
     // MARK: 功能栏（首页，与子页面同一套 18 个按钮）
@@ -252,6 +252,7 @@ struct HomeView: View {
                 if selectMode {
                     toggleSelect(server.id)
                 } else {
+                    model.homeForward.removeAll()
                     path.append(FolderRoute(serverID: server.id, path: start))
                 }
             }
