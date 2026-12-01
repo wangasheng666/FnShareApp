@@ -16,24 +16,24 @@ struct HomeView: View {
     @State private var topTick = 0
     @State private var sidebarOpen = false
     @State private var highlightServer: UUID?
+    // 导航条高度写死（搜索行 31 + 上边距 14 + 路径行 40 + 10 + 6 = 101）：
+    // 不再靠测量，避免不同页面测量值不同导致卡片到导航条的距离忽大忽小
+    private let navH: CGFloat = 101
 
     var body: some View {
         NavigationStack(path: $path) {
             ZStack(alignment: .trailing) {
                 FnColor.bg.ignoresSafeArea()
 
-                // 导航条在真实布局里占位（不再浮层），下面滚动的距离就不会受测量误差影响：
-                // 不管有几个文件夹，卡片到导航条的距离永远是同一段
-                VStack(spacing: 0) {
-                    header
-
-                    ZStack(alignment: .top) {
+                // 导航条浮在内容上方：卡片往上滑会从导航条下面穿过
+                ZStack(alignment: .top) {
                     ScrollViewReader { proxy in
                         ScrollView {
-                            // 顶部留白用一个「实体占位块」：收起 10、展开 62，
-                            // 不管有多少个文件夹都一样；和面板位移同一个 0.15 秒动画
+                            // 顶部留白用一个「实体占位块」，不用 contentMargins：
+                            // 这样不管有多少个文件夹，卡片到导航条的距离都完全一样；
+                            // 展开下拉栏时它的高度和面板位移在同一个 0.15 秒动画里一起变，一起停
                             Color.clear
-                                .frame(height: showFuncBar ? 62 : 10)
+                                .frame(height: navH + (showFuncBar ? 52 : 10))
                                 .id("top")
                             LazyVGrid(columns: cols, spacing: 14) {
                                 ForEach(visibleServers) { server in
@@ -74,17 +74,19 @@ struct HomeView: View {
                         }
                     }
 
-                    // 下拉栏常驻在导航条正下方：收起时整块藏在导航条后面，
+                    // 下拉栏常驻在导航条正下方：收起时整块藏在白色导航条后面，
                     // 展开时用位移滑出来 —— 和下面卡片间距是同一个 0.15 秒过渡，一起开始一起停
                     FnMenuPanel(items: funcItems)
                         // 阴影只在展开时给：收起时面板藏在导航条后面，
                         // 如果还带阴影会在导航条下沿透出来，看起来像导航条投影变大了
                         .shadow(color: .black.opacity(showFuncBar ? 0.20 : 0), radius: 11, y: 8)
+                        .padding(.top, navH)
                         .offset(y: showFuncBar ? 0 : -menuPanelHeight)
                         .allowsHitTesting(showFuncBar)
                         .zIndex(2)
-                    }
-                    .animation(.easeInOut(duration: 0.15), value: showFuncBar)
+
+                    header
+                        .zIndex(3)
                 }
 
                 // 侧边栏：默认藏在右边，从右边缘往左滑才出来（网页 .sidebar 同一套）

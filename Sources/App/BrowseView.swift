@@ -43,6 +43,9 @@ struct BrowseView: View {
     @State private var ascending = true
     @State private var menuOpen = false
     @State private var sidebarOpen = false
+    // 导航条高度写死（搜索行 31 + 上边距 14 + 路径行 40 + 10 + 6 = 101）：
+    // 不再靠测量，任何文件夹、任何文件数量，卡片到导航条的距离都完全一致
+    private let navH: CGFloat = 101
     @State private var highlightPath: String?
     @State private var pendingFocus: String?
 
@@ -128,29 +131,31 @@ struct BrowseView: View {
                     .foregroundStyle(FnColor.meta)
                     .padding(.top, 80)
             } else {
-                // 导航条在真实布局里占位：卡片到导航条的距离不再受测量误差影响
-                VStack(spacing: 0) {
-                    header
+                // 导航条浮在内容上层：卡片往上滑会从导航条下面穿过，而不是被裁掉
+                ZStack(alignment: .top) {
+                    content
+                        .background(FnColor.bg)
+                        // 顶部留白由 content 里的实体占位块负责（不管文件多少距离都一样），
+                        // 这里只负责让它跟下拉栏用同一个 0.15 秒过渡
+                        .animation(.easeInOut(duration: 0.15), value: menuOpen)
 
-                    ZStack(alignment: .top) {
-                        content
-                            .background(FnColor.bg)
-
-                        VStack(spacing: 0) {
-                            Spacer(minLength: 0)
-                            if !model.clipboard.isEmpty { pasteBar }
-                        }
-
-                        // 下拉栏常驻在导航条正下方：收起时整块藏在白色导航条后面，
-                        // 展开时用位移滑出来 —— 和卡片间距是同一个 0.15 秒过渡，一起开始一起停
-                        FnMenuPanel(items: menuItems)
-                            // 阴影只在展开时给，收起时不会有阴影从导航条下沿透出来
-                            .shadow(color: .black.opacity(menuOpen ? 0.20 : 0), radius: 11, y: 8)
-                            .offset(y: menuOpen ? 0 : -menuPanelHeight)
-                            .allowsHitTesting(menuOpen)
-                            .zIndex(2)
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        if !model.clipboard.isEmpty { pasteBar }
                     }
-                    .animation(.easeInOut(duration: 0.15), value: menuOpen)
+
+                    // 下拉栏常驻在导航条正下方：收起时整块藏在白色导航条后面，
+                    // 展开时用位移滑出来 —— 和卡片间距是同一个 0.15 秒过渡，一起开始一起停
+                    FnMenuPanel(items: menuItems)
+                        // 阴影只在展开时给，收起时不会有阴影从导航条下沿透出来
+                        .shadow(color: .black.opacity(menuOpen ? 0.20 : 0), radius: 11, y: 8)
+                        .padding(.top, navH)
+                        .offset(y: menuOpen ? 0 : -menuPanelHeight)
+                        .allowsHitTesting(menuOpen)
+                        .zIndex(2)
+
+                    header
+                        .zIndex(3)
                 }
             }
 
@@ -463,14 +468,16 @@ struct BrowseView: View {
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    // 顶部留白用实体占位块：收起 10、展开 62，不管这页有几个文件都一样；
+                    // 顶部留白用实体占位块：不管这页有几个文件，距离都完全一致；
                     // 展开下拉栏时它和面板位移在同一个 0.15 秒动画里一起变、一起停
                     Color.clear
-                        .frame(height: menuOpen ? 62 : 10)
+                        .frame(height: navH + (menuOpen ? 52 : 10))
                         .id("top")
                     // 空白区域：已经选了文件时长按，弹出「复制 / 移动 / 删除」
-                    // 用 ZStack 垫在卡片下面，卡片自己的手势照旧优先
-                    ZStack {
+                    // 用 ZStack 垫在卡片下面，卡片自己的手势照旧优先。
+                    // 必须 .top 对齐：垫底层有 320 的最小高度，默认居中会把卡片整体往下推，
+                    // 文件少（比如只有 2 个文件夹）时卡片就离导航条更远 —— 这就是距离不一致的根源
+                    ZStack(alignment: .top) {
                         Color.clear
                             .frame(maxWidth: .infinity, minHeight: 320)
                             .contentShape(Rectangle())
