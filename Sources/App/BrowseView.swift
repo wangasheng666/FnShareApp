@@ -455,7 +455,8 @@ struct BrowseView: View {
             }
             model.toast(model.coverPickMode ? "已进入提取封面模式：点视频拖时间轴" : "已退出提取封面模式")
         })
-        items.append(FnMenuItem(title: "从相册选封面", style: .white, disabled: false) {
+        // 手动提取封面右边：上传封面（从相册选图当封面，写给选中的文件夹 / 当前目录的 封面.jpg）
+        items.append(FnMenuItem(title: "上传封面", style: .white, disabled: false) {
             showPhotoPicker = true
         })
         items.append(FnMenuItem(title: "新建文件夹", style: .white, disabled: false) {
