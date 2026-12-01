@@ -1,11 +1,19 @@
 import UIKit
 import Foundation
 import MobileVLCKit
+import ImageIO
 
 /// 批量提取封面：给「当前页」的每个视频抽取同一时间点（第 N 秒）的画面，
 /// 按视频原始比例和尺寸存成 <目录>/图片/<视频同名>.jpg，
 /// 落在手机「文件 App → 我的 iPhone → 飞牛共享 → 备份/共享名/原目录结构/图片/」里，
 /// 已存在同名文件直接覆盖。
+///
+/// 稳定性要点（v36 起）：
+/// 1) 每个视频都用**全新的** VLCMediaPlayer，抽完立刻 stop + 释放，
+///    不再反复给同一个播放器换 media（换 media 是 MobileVLCKit 最常见的崩溃点）。
+/// 2) 每张图处理都包在 autoreleasepool 里，4K 大图不会累积占内存。
+/// 3) 校验图片只做「缩略图级别的轻量解码」，不再整张大图解码 + 重编码，
+///    既避免内存爆掉被系统杀掉，也不会再产生半截文件。
 final class BatchCoverExtractor {
     struct Outcome {
         var ok = 0
@@ -13,20 +21,21 @@ final class BatchCoverExtractor {
         var failedNames: [String] = []
     }
 
-    /// VLC 抽帧必须有 video output 才能出图，这里用一个隐形画布挂着
+    /// VLC 抽帧必须有 video output，用一个隐形画布挂着（只创建一次，全程复用）
     private let canvas = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
-
-    /// 抽帧失败 / 抽完都统一停掉，避免多个媒体对象堆着把内存吃爆
-    private var player: VLCMediaPlayer?
 
     func run(server: ServerConfig, password: String, videos: [FileItem], second: Int,
              progress: @escaping (Int, Int, String) -> Void) async -> Outcome {
-        // drawable 在主线程挂上，避免后台线程碰 UIKit
-        let p = VLCMediaPlayer()
         canvas.backgroundColor = .black
         canvas.isHidden = true
-        p.drawable = canvas
-        player = p
+        // 把画布挂到窗口外面（不可见），让 VLC 的 video output 真正跑起来，
+        // 否则抽帧常常抽不到画面
+        DispatchQueue.main.sync {
+            if let win = fnKeyWindow() {
+                self.canvas.frame = CGRect(x: -600, y: -600, width: 320, height: 180)
+                win.addSubview(self.canvas)
+            }
+        }
 
         return await withCheckedContinuation { (cont: CheckedContinuation<Outcome, Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -36,7 +45,6 @@ final class BatchCoverExtractor {
 
                 for (i, video) in videos.enumerated() {
                     progress(i, total, video.name)
-                    // 每个视频单独一个自动释放池：大图处理完立刻回收，防止连着抽几张就闪退
                     let ok: Bool = autoreleasepool {
                         self.grab(server: server, password: password, video: video,
                                   second: second, tmp: tmp)
@@ -47,29 +55,31 @@ final class BatchCoverExtractor {
                         out.failed += 1
                         out.failedNames.append(video.name)
                     }
-                    // 给 VLC 一点时间彻底释放上一个文件句柄
-                    Thread.sleep(forTimeInterval: 0.15)
                 }
-
-                self.player?.stop()
-                self.player?.media = nil
-                self.player?.drawable = nil
-                self.player = nil
+                self.detachCanvas()
                 cont.resume(returning: out)
             }
+        }
+    }
+
+    /// 抽完把画布从窗口摘掉
+    private func detachCanvas() {
+        DispatchQueue.main.async {
+            self.canvas.removeFromSuperview()
         }
     }
 
     /// 抽一个视频的某一秒，成功返回 true（图片已写进本地备份镜像）
     private func grab(server: ServerConfig, password: String, video: FileItem,
                       second: Int, tmp: String) -> Bool {
-        guard let p = player,
-              let url = FnUtils.smbURL(server: server, path: video.path, password: password) else {
+        guard let url = FnUtils.smbURL(server: server, path: video.path, password: password) else {
             return false
         }
         try? FileManager.default.removeItem(atPath: tmp)
-        p.stop()
-        p.media = nil
+
+        let p = VLCMediaPlayer()
+        // UIView 相关赋值放主线程做，避免后台线程直接碰 UIKit
+        DispatchQueue.main.sync { p.drawable = self.canvas }
 
         let media = VLCMedia(url: url)
         media.addOption(":network-caching=320")
@@ -83,13 +93,12 @@ final class BatchCoverExtractor {
         var lengthMs = 0
         let parseDeadline = Date().addingTimeInterval(6)
         while Date() < parseDeadline {
-            lengthMs = Int(p.media?.length.intValue ?? 0)
+            lengthMs = Int(media.length.intValue)
             if lengthMs > 0 { break }
             usleep(100_000)
         }
         guard lengthMs > 0 else {
-            p.stop()
-            p.media = nil
+            finish(p)
             return false
         }
 
@@ -109,19 +118,13 @@ final class BatchCoverExtractor {
         p.pause()
         usleep(80_000)
 
-        // 原始尺寸出图（width/height 传 0 = 视频自己的比例和分辨率）
-        var finalData: Data?
+        var picked: Data?
         for attempt in 0..<2 {
             try? FileManager.default.removeItem(atPath: tmp)
-            if fnSnapshotFrame(p, to: tmp), let raw = fnReadStableImage(tmp) {
-                // 关键：VLC 写 JPG 是异步的，可能只写了一半就被读到，
-                // 那样存进「文件」里就是打不开的残缺图 / 占位图。
-                // 这里统一解码成 UIImage 再重新编码一遍，保证落盘的是完整文件。
-                if let img = UIImage(data: raw), img.size.width > 1, img.size.height > 1,
-                   let good = img.jpegData(compressionQuality: 0.92) {
-                    finalData = good
-                    break
-                }
+            if fnSnapshotFrame(p, to: tmp), let raw = fnReadStableImage(tmp),
+               fnJPEGLooksComplete(raw) {
+                picked = raw
+                break
             }
             if attempt == 0 {
                 p.play()
@@ -130,9 +133,8 @@ final class BatchCoverExtractor {
                 usleep(80_000)
             }
         }
-        p.stop()
-        p.media = nil
-        guard let data = finalData else { return false }
+        finish(p)
+        guard let data = picked else { return false }
 
         // 存到 备份/共享名/<原目录>/图片/<视频同名>.jpg（同名直接覆盖）
         let dir = FnUtils.parentPath(video.path)
@@ -142,6 +144,25 @@ final class BatchCoverExtractor {
         CoverStore.shared.save(data, share: server.share, path: target)
         return true
     }
+
+    /// 收尾：停播、断开 media、断开 drawable，再等一会儿让 libvlc 线程退干净
+    private func finish(_ p: VLCMediaPlayer) {
+        p.stop()
+        p.media = nil
+        DispatchQueue.main.sync { p.drawable = nil }
+        Thread.sleep(forTimeInterval: 0.2)
+    }
+}
+
+/// 取当前 App 的 key window
+func fnKeyWindow() -> UIWindow? {
+    let scenes = UIApplication.shared.connectedScenes
+    for scene in scenes {
+        guard let ws = scene as? UIWindowScene else { continue }
+        if let w = ws.windows.first(where: { $0.isKeyWindow }) { return w }
+        if let w = ws.windows.first { return w }
+    }
+    return nil
 }
 
 /// 等图片文件写完：连续两次读到的文件大小一致才算稳定（最多 3 秒）
@@ -154,8 +175,7 @@ func fnReadStableImage(_ path: String, timeout: Double = 3.0) -> Data? {
         let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
         if size > 1024 {
             if size == lastSize {
-                // 大小稳定了，再给 60ms 收尾，然后读一次
-                Thread.sleep(forTimeInterval: 0.06)
+                Thread.sleep(forTimeInterval: 0.08)
                 if let data = try? Data(contentsOf: URL(fileURLWithPath: path)), data.count == size {
                     return data
                 }
@@ -165,4 +185,17 @@ func fnReadStableImage(_ path: String, timeout: Double = 3.0) -> Data? {
         Thread.sleep(forTimeInterval: 0.12)
     }
     return nil
+}
+
+/// 轻量校验：只解出一张 240px 缩略图，能解出来就说明 JPEG 是完整的，
+/// 不会像整图解码那样吃掉几十 MB 内存
+func fnJPEGLooksComplete(_ data: Data) -> Bool {
+    guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
+    guard CGImageSourceGetCount(src) > 0 else { return false }
+    let opts: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceThumbnailMaxPixelSize: 240,
+        kCGImageSourceCreateThumbnailWithTransform: true
+    ]
+    return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) != nil
 }
