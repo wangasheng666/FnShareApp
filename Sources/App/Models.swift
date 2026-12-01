@@ -151,6 +151,12 @@ final class ImageCache {
 
     func store(_ image: UIImage, for key: String) { cache.setObject(image, forKey: key as NSString) }
 
+    /// 清空缓存（批量提取封面后，让卡片重新读新图）
+    func clear() {
+        cache.removeAllObjects()
+        queue.sync { missing.removeAll() }
+    }
+
     func isMissing(_ key: String) -> Bool { queue.sync { missing.contains(key) } }
 
     func markMissing(_ key: String) { queue.sync { missing.insert(key) } }

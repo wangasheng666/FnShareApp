@@ -103,6 +103,12 @@ struct BrowseView: View {
     @State private var syncValue: Double = 0
     @State private var syncLabel = ""
 
+    /// 批量提取封面：设置面板 / 时间点（秒）/ 正在跑 / 卡片刷新计数
+    @State private var showBatchCover = false
+    @State private var batchSecond = 5
+    @State private var batchRunning = false
+    @State private var coverTick = 0
+
     /// 选中后长按空白区域的「复制 / 移动 / 删除」小弹窗
     @State private var showBlankActions = false
 
@@ -240,6 +246,7 @@ struct BrowseView: View {
         .sheet(isPresented: conflictBinding) { conflictSheet }
         .sheet(isPresented: $showPlan) { planSheet }
         .sheet(isPresented: $showPageSize) { pageSizeSheet }
+        .sheet(isPresented: $showBatchCover) { batchCoverSheet }
         .fileImporter(isPresented: $showUpload, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             Task { await handleImport(result) }
         }
@@ -464,7 +471,11 @@ struct BrowseView: View {
             }
             model.toast(model.coverPickMode ? "已进入提取封面模式：点视频拖时间轴" : "已退出提取封面模式")
         })
-        // 手动提取封面右边：上传封面（从相册选图当封面，写给选中的文件夹 / 当前目录的 封面.jpg）
+        // 批量提取封面：设一个时间点（秒），给当前页所有视频抽这一帧
+        items.append(FnMenuItem(title: "批量提取封面", style: .white, disabled: false) {
+            showBatchCover = true
+        })
+        // 上传封面（从相册选图当封面，写给选中的文件夹 / 当前目录的 封面.jpg）
         items.append(FnMenuItem(title: "上传封面", style: .white, disabled: false) {
             showPhotoPicker = true
         })
@@ -604,6 +615,7 @@ struct BrowseView: View {
                    actionsOpen: actionsOpenPath == item.path,
                    highlight: highlightPath == item.path,
                    previewCover: model.coverPickPreviewPath == item.path ? model.coverPickPreview : nil,
+                   refreshTick: coverTick,
                    onTitleTap: {
                        if selectMode {
                            toggle(item.path)
@@ -856,6 +868,89 @@ struct BrowseView: View {
     private func changePageSize(_ delta: Int) {
         pageSizeDraft = max(1, pageSizeDraft + delta)
         applyPageSize()
+    }
+
+    // MARK: - 批量提取封面
+
+    private var pageVideos: [FileItem] {
+        pageItems.filter { $0.isVideo }
+    }
+
+    private var batchCoverSheet: some View {
+        VStack(spacing: 14) {
+            Text("批量提取封面")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(FnColor.ink)
+                .padding(.top, 20)
+
+            Text("当前页 \(pageVideos.count) 个视频，每个都取同一个时间点的画面")
+                .font(.system(size: 12))
+                .foregroundStyle(FnColor.meta)
+
+            HStack(spacing: 8) {
+                Text("提取第").font(.system(size: 15)).foregroundStyle(FnColor.ink)
+                TextField("秒", text: Binding(
+                    get: { String(batchSecond) },
+                    set: { t in
+                        let digits = t.filter { $0.isNumber }
+                        batchSecond = min(9999, max(0, Int(digits) ?? 0))
+                    }
+                ))
+                .keyboardType(.numberPad)
+                .multilineTextAlignment(.center)
+                .font(.system(size: 18))
+                .frame(width: 76, height: 40)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(FnColor.border, lineWidth: 1))
+                Text("秒的画面").font(.system(size: 15)).foregroundStyle(FnColor.ink)
+            }
+
+            Text("图片按视频原始比例和尺寸保存，已存在同名封面直接覆盖")
+                .font(.system(size: 11))
+                .foregroundStyle(FnColor.meta)
+                .multilineTextAlignment(.center)
+
+            FnButton(title: batchRunning ? "正在提取…" : "开始提取", style: .blue) {
+                startBatchCover()
+            }
+            .frame(width: 180)
+            .disabled(batchRunning || pageVideos.isEmpty || !(server != nil))
+            .opacity((batchRunning || pageVideos.isEmpty) ? 0.5 : 1)
+
+            Spacer()
+        }
+        .presentationDetents([.height(300)])
+    }
+
+    private func startBatchCover() {
+        guard let server else { return }
+        let videos = pageVideos
+        guard !videos.isEmpty else { model.toast("当前页没有视频"); return }
+        let sec = batchSecond
+        showBatchCover = false
+        batchRunning = true
+        syncVisible = true
+        syncValue = 0
+        syncLabel = "准备提取封面…"
+
+        let extractor = BatchCoverExtractor()
+        Task {
+            let out = await extractor.run(server: server, password: pwd, videos: videos, second: sec) { i, total, name in
+                DispatchQueue.main.async {
+                    self.syncValue = Double(i) / Double(max(1, total))
+                    self.syncLabel = "提取封面 \(i + 1)/\(total)：\(name)"
+                }
+            }
+            await MainActor.run {
+                self.syncValue = 1
+                self.syncLabel = "封面提取完成"
+                ImageCache.shared.clear()
+                self.coverTick += 1
+                self.syncVisible = false
+                self.batchRunning = false
+                self.model.toast("封面提取完成：成功 \(out.ok)，失败 \(out.failed)")
+            }
+        }
     }
 
     private func StepBtn(title: String, action: @escaping () -> Void) -> some View {

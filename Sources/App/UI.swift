@@ -360,6 +360,8 @@ struct FnFileCard: View {
     var highlight: Bool = false
     /// 「手动提取封面」拖动时间轴时的临时预览图：优先于真实封面显示，用来即时看效果
     var previewCover: UIImage? = nil
+    /// 批量提取封面后 +1，让卡片重新去读新封面
+    var refreshTick: Int = 0
     var onTitleTap: () -> Void = {}
     var onDelete: () -> Void = {}
     var onRename: () -> Void = {}
@@ -460,7 +462,7 @@ struct FnFileCard: View {
                 pressDown = false
             }
         }
-        .task(id: item.path) { await loadCover() }
+        .task(id: item.path + "#\(refreshTick)") { await loadCover() }
     }
 
     private func roundButton(_ icon: String, action: @escaping () -> Void) -> some View {
