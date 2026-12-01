@@ -102,8 +102,6 @@ struct BrowseView: View {
     @State private var syncVisible = false
     @State private var syncValue: Double = 0
     @State private var syncLabel = ""
-    /// 「备份图片」正在整盘扫描中（防止重复点）
-    @State private var allBackupRunning = false
 
     /// 选中后长按空白区域的「复制 / 移动 / 删除」小弹窗
     @State private var showBlankActions = false
@@ -448,7 +446,7 @@ struct BrowseView: View {
         })
         // 整盘备份：不依赖选中，扫所有目录下的全部图片
         items.append(FnMenuItem(title: "备份图片", style: .white, disabled: false) {
-            Task { await backupAllImages() }
+            model.startImageBackup()
         })
         items.append(FnMenuItem(title: "上传文件", style: .white, disabled: false) {
             showUpload = true
@@ -1146,57 +1144,6 @@ struct BrowseView: View {
     }
 
     // MARK: 备份 / 同步
-
-    /// 全盘备份图片：从共享根开始递归扫描所有目录，把找到的每一张图片都下载到
-    /// 手机「文件 App → 我的 iPhone → 飞牛共享 → 备份」里（与浏览时自动缓存的是同一套目录结构）
-    private func backupAllImages() async {
-        guard let server, !allBackupRunning else { return }
-        allBackupRunning = true
-        defer {
-            allBackupRunning = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { syncVisible = false }
-        }
-
-        syncVisible = true
-        syncValue = 0
-        syncLabel = "正在扫描全部目录…"
-
-        var queue: [String] = ["/"]
-        var images: [String] = []
-        var scannedDirs = 0
-
-        while let dir = queue.first {
-            queue.removeFirst()
-            scannedDirs += 1
-            syncLabel = "扫描目录 \(scannedDirs) 个，已找到 \(images.count) 张图"
-            guard let list = try? await SMBStore.shared.list(server: server, password: pwd, path: dir) else { continue }
-            for it in list {
-                if it.isDirectory { queue.append(it.path) }
-                else if it.isImage { images.append(it.path) }
-            }
-        }
-
-        guard !images.isEmpty else {
-            model.toast("这个共享盘里没有找到图片")
-            return
-        }
-
-        var exist = 0, failed = 0, ok = 0
-        for (i, p) in images.enumerated() {
-            syncValue = Double(i + 1) / Double(images.count)
-            syncLabel = "备份图片 \(i + 1)/\(images.count)"
-            if CoverStore.shared.localExists(share: server.share, path: p) { exist += 1; continue }
-            if let data = try? await SMBStore.shared.readData(server: server, password: pwd, path: p, maxSize: 64 * 1024 * 1024) {
-                CoverStore.shared.save(data, share: server.share, path: p)
-                ok += 1
-            } else {
-                failed += 1
-            }
-        }
-        syncValue = 1
-        syncLabel = "备份完成"
-        model.toast("备份完成：新增 \(ok)，已存在 \(exist)" + (failed > 0 ? "，失败 \(failed)" : ""))
-    }
 
     private func preparePlan() async {
         guard let server else { return }

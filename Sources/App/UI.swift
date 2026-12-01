@@ -1,6 +1,53 @@
 import UIKit
 import SwiftUI
 
+// MARK: - 备份图片进度浮窗（挂在根视图，任何页面都看得到，不挡操作）
+
+struct FnBackupBanner: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "photo.on.rectangle.angled")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(FnColor.blueLight)
+                Text(model.backupLabel)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(FnColor.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                if model.backupRunning {
+                    Text("后台进行中")
+                        .font(.system(size: 10))
+                        .foregroundStyle(FnColor.meta)
+                }
+            }
+            ProgressView(value: min(1, max(0, model.backupValue)))
+                .progressViewStyle(.linear)
+                .tint(FnColor.blueLight)
+            HStack {
+                Text(model.backupDetail.isEmpty ? " " : model.backupDetail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(FnColor.meta)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text("\(Int(min(1, max(0, model.backupValue)) * 100))%")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(FnColor.meta)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 340)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(FnColor.border.opacity(0.35), lineWidth: 1))
+        .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
+        .padding(.horizontal, 16)
+        .allowsHitTesting(false)
+    }
+}
+
 // MARK: - 颜色（严格照网页版取色）
 
 extension Color {

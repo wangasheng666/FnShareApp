@@ -93,6 +93,111 @@ final class AppModel: ObservableObject {
         let items = try await SMBStore.shared.list(server: server, password: pwd, path: path)
         return FnUtils.sorted(items.filter { !$0.isFolderCover || true })
     }
+
+    // MARK: - 全盘备份图片（不依赖选中，全局任务：切页面 / 回首页都继续跑）
+
+    /// 备份进度浮窗是否显示（全局，挂在 App 根视图上）
+    @Published var backupVisible = false
+    @Published var backupValue: Double = 0
+    @Published var backupLabel = ""
+    @Published var backupDetail = ""
+    @Published var backupRunning = false
+    private var backupTask: Task<Void, Never>?
+
+    /// NAS 自己的缩略图 / 回收站目录，扫进去只会拖慢速度，直接跳过
+    private static let backupSkipDirs: Set<String> = [
+        "@eadir", "#recycle", "#snapshot", "@recycle", ".trashes", ".@__thumb",
+        "$recycle.bin", "system volume information", ".thumbnails", ".git"
+    ]
+
+    /// 点「备份图片」：先递归扫描所有已添加共享的「指定目录」（= 首页添加时填的起始目录），
+    /// 再把找到的每一张图下载到 手机/备份/共享名/原目录结构 里，已存在的直接覆盖
+    func startImageBackup() {
+        guard !backupRunning else { return }
+        backupRunning = true
+        backupVisible = true
+        backupValue = 0
+        backupLabel = "正在扫描指定目录…"
+        backupDetail = ""
+
+        backupTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runImageBackup()
+        }
+    }
+
+    private func normRoot(_ p: String) -> String {
+        var s = p.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { s = "/" }
+        if !s.hasPrefix("/") { s = "/" + s }
+        while s.count > 1 && s.hasSuffix("/") { s.removeLast() }
+        return s
+    }
+
+    private func runImageBackup() async {
+        // 第一遍：扫描所有共享的指定目录（只往下走这一棵树，绝不越到上一级）
+        var found: [(server: ServerConfig, path: String)] = []
+        var scannedDirs = 0
+
+        for server in servers {
+            let pwd = password(for: server)
+            let root = normRoot(server.remotePath)
+            var queue: [String] = [root]
+            while let dir = queue.first {
+                queue.removeFirst()
+                scannedDirs += 1
+                backupLabel = "扫描「\(server.name)」第 \(scannedDirs) 个目录"
+                backupDetail = "已找到 \(found.count) 张图"
+                guard let items = try? await SMBStore.shared.list(server: server, password: pwd, path: dir) else { continue }
+                for it in items {
+                    if it.isDirectory {
+                        if Self.backupSkipDirs.contains(it.name.lowercased()) { continue }
+                        queue.append(it.path)
+                    } else if it.isImage {
+                        found.append((server, it.path))
+                    }
+                }
+            }
+        }
+
+        guard !found.isEmpty else {
+            backupLabel = "没找到图片"
+            backupDetail = ""
+            backupValue = 1
+            await finishBackup(message: "没有找到可备份的图片")
+            return
+        }
+
+        // 第二遍：下载（已存在的直接覆盖）
+        var added = 0, replaced = 0, failed = 0
+        for (i, f) in found.enumerated() {
+            backupValue = Double(i) / Double(found.count)
+            backupLabel = "备份图片 \(i + 1) / \(found.count)"
+            backupDetail = "新增 \(added) · 覆盖 \(replaced)" + (failed > 0 ? " · 失败 \(failed)" : "")
+
+            let existed = CoverStore.shared.localExists(share: f.server.share, path: f.path)
+            do {
+                let data = try await SMBStore.shared.readData(server: f.server, password: password(for: f.server),
+                                                              path: f.path, maxSize: 80 * 1024 * 1024)
+                CoverStore.shared.save(data, share: f.server.share, path: f.path)
+                if existed { replaced += 1 } else { added += 1 }
+            } catch {
+                failed += 1
+            }
+        }
+
+        backupValue = 1
+        backupLabel = "备份完成"
+        backupDetail = "新增 \(added) · 覆盖 \(replaced)" + (failed > 0 ? " · 失败 \(failed)" : "")
+        await finishBackup(message: "备份完成：新增 \(added)，覆盖 \(replaced)" + (failed > 0 ? "，失败 \(failed)" : ""))
+    }
+
+    private func finishBackup(message: String) async {
+        toast(message)
+        backupRunning = false
+        try? await Task.sleep(nanoseconds: 1_800_000_000)
+        backupVisible = false
+    }
 }
 
 // MARK: - Keychain
