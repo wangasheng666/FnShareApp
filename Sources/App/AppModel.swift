@@ -37,7 +37,7 @@ final class AppModel: ObservableObject {
             servers = decoded
         }
         let ps = defaults.integer(forKey: pageSizeKey)
-        if ps >= 10 { pageSize = ps }
+        if ps >= 1 { pageSize = ps }
     }
 
     func saveServers() {
@@ -69,7 +69,8 @@ final class AppModel: ObservableObject {
     }
 
     func setPageSize(_ n: Int) {
-        pageSize = max(10, min(200, n))
+        // 最小 1 个，最大不设上限（等于「全部」）；上限只是防止手滑填个天文数字
+        pageSize = max(1, min(100000, n))
         defaults.set(pageSize, forKey: pageSizeKey)
     }
 

@@ -102,6 +102,8 @@ struct BrowseView: View {
     @State private var syncVisible = false
     @State private var syncValue: Double = 0
     @State private var syncLabel = ""
+    /// 「备份图片」正在整盘扫描中（防止重复点）
+    @State private var allBackupRunning = false
 
     /// 选中后长按空白区域的「复制 / 移动 / 删除」小弹窗
     @State private var showBlankActions = false
@@ -257,7 +259,7 @@ struct BrowseView: View {
                               model.coverPickPreview = img
                               model.toast("封面已提取并备份")
                           })
-            .presentationDetents([.height(430), .large])
+            .presentationDetents([.height(470), .large])
             .presentationDragIndicator(.visible)
         }
         .confirmationDialog("已选 \(selected.count) 项", isPresented: $showBlankActions, titleVisibility: .visible) {
@@ -444,8 +446,9 @@ struct BrowseView: View {
                                 disabled: model.clipboard.isEmpty || model.clipMode != .move) {
             Task { await runPaste(model.clipboard, to: currentPath, move: true, from: model.clipboardDir) }
         })
-        items.append(FnMenuItem(title: "备份图片", style: .white, disabled: selected.isEmpty) {
-            Task { await backupImages() }
+        // 整盘备份：不依赖选中，扫所有目录下的全部图片
+        items.append(FnMenuItem(title: "备份图片", style: .white, disabled: false) {
+            Task { await backupAllImages() }
         })
         items.append(FnMenuItem(title: "上传文件", style: .white, disabled: false) {
             showUpload = true
@@ -822,26 +825,37 @@ struct BrowseView: View {
             Text("显示数量").font(.system(size: 17, weight: .semibold)).foregroundStyle(FnColor.ink)
                 .padding(.top, 20)
             HStack(spacing: 14) {
-                StepBtn(title: "−") { pageSizeDraft = max(10, pageSizeDraft - 10); applyPageSize() }
+                // 每按一次 ±1，最小 1 个，最大不设上限
+                StepBtn(title: "−") { changePageSize(-1) }
                 TextField("数量", text: Binding(
                     get: { String(pageSizeDraft) },
-                    set: { pageSizeDraft = max(10, min(200, Int($0) ?? pageSizeDraft)); applyPageSize() }
+                    set: { text in
+                        let digits = text.filter { $0.isNumber }
+                        pageSizeDraft = Int(digits) ?? 0
+                        applyPageSize()
+                    }
                 ))
                 .keyboardType(.numberPad)
                 .multilineTextAlignment(.center)
                 .font(.system(size: 18))
-                .frame(width: 80, height: 40)
+                .frame(width: 92, height: 40)
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(FnColor.border, lineWidth: 1))
-                StepBtn(title: "＋") { pageSizeDraft = min(200, pageSizeDraft + 10); applyPageSize() }
+                StepBtn(title: "＋") { changePageSize(1) }
             }
-            Text("每页 \(pageSize) 项，共 \(totalPages) 页")
+            Text("每页 \(pageSize) 项，共 \(max(1, totalPages)) 页")
                 .font(.system(size: 13)).foregroundStyle(FnColor.meta)
             FnButton(title: "完成", style: .blue) { showPageSize = false }
                 .frame(width: 160)
             Spacer()
         }
         .presentationDetents([.height(240)])
+        .onAppear { pageSizeDraft = pageSize }
+    }
+
+    private func changePageSize(_ delta: Int) {
+        pageSizeDraft = max(1, pageSizeDraft + delta)
+        applyPageSize()
     }
 
     private func StepBtn(title: String, action: @escaping () -> Void) -> some View {
@@ -1133,31 +1147,55 @@ struct BrowseView: View {
 
     // MARK: 备份 / 同步
 
-    private func backupImages() async {
-        guard let server else { return }
-        let targets = all.filter { selected.contains($0.path) && ($0.isImage || $0.isVideo) }
-        guard !targets.isEmpty else { model.toast("请先选中图片或视频"); return }
-        var ok = 0
-        for it in targets {
-            var paths: [String] = []
-            if it.isImage { paths = [it.path] }
-            if it.isVideo {
-                let base = (it.name as NSString).deletingPathExtension
-                let dir = FnUtils.join(FnUtils.parentPath(it.path), "图片")
-                if let frames = try? await SMBStore.shared.list(server: server, password: pwd, path: dir) {
-                    paths = frames.filter {
-                        !$0.isDirectory && ($0.name as NSString).deletingPathExtension.caseInsensitiveCompare(base) == .orderedSame
-                    }.map { $0.path }
-                }
-            }
-            for p in paths {
-                if let data = try? await SMBStore.shared.readData(server: server, password: pwd, path: p, maxSize: 12 * 1024 * 1024) {
-                    CoverStore.shared.save(data, share: server.share, path: p)
-                    ok += 1
-                }
+    /// 全盘备份图片：从共享根开始递归扫描所有目录，把找到的每一张图片都下载到
+    /// 手机「文件 App → 我的 iPhone → 飞牛共享 → 备份」里（与浏览时自动缓存的是同一套目录结构）
+    private func backupAllImages() async {
+        guard let server, !allBackupRunning else { return }
+        allBackupRunning = true
+        defer {
+            allBackupRunning = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { syncVisible = false }
+        }
+
+        syncVisible = true
+        syncValue = 0
+        syncLabel = "正在扫描全部目录…"
+
+        var queue: [String] = ["/"]
+        var images: [String] = []
+        var scannedDirs = 0
+
+        while let dir = queue.first {
+            queue.removeFirst()
+            scannedDirs += 1
+            syncLabel = "扫描目录 \(scannedDirs) 个，已找到 \(images.count) 张图"
+            guard let list = try? await SMBStore.shared.list(server: server, password: pwd, path: dir) else { continue }
+            for it in list {
+                if it.isDirectory { queue.append(it.path) }
+                else if it.isImage { images.append(it.path) }
             }
         }
-        model.toast("已备份 \(ok) 个文件到「备份」目录")
+
+        guard !images.isEmpty else {
+            model.toast("这个共享盘里没有找到图片")
+            return
+        }
+
+        var exist = 0, failed = 0, ok = 0
+        for (i, p) in images.enumerated() {
+            syncValue = Double(i + 1) / Double(images.count)
+            syncLabel = "备份图片 \(i + 1)/\(images.count)"
+            if CoverStore.shared.localExists(share: server.share, path: p) { exist += 1; continue }
+            if let data = try? await SMBStore.shared.readData(server: server, password: pwd, path: p, maxSize: 64 * 1024 * 1024) {
+                CoverStore.shared.save(data, share: server.share, path: p)
+                ok += 1
+            } else {
+                failed += 1
+            }
+        }
+        syncValue = 1
+        syncLabel = "备份完成"
+        model.toast("备份完成：新增 \(ok)，已存在 \(exist)" + (failed > 0 ? "，失败 \(failed)" : ""))
     }
 
     private func preparePlan() async {
@@ -1297,7 +1335,13 @@ struct BrowseView: View {
     private func resolve(_ d: ConflictDecision) { decision = d }
 
     private func applyPageSize() {
-        model.setPageSize(pageSizeDraft)
+        // 输入过程中允许暂时为 0（清空重输），但真正生效时至少 1 个
+        let v = max(1, pageSizeDraft)
+        pageSizeDraft = v
+        if v != pageSize {
+            model.setPageSize(v)
+            page = 1
+        }
     }
 }
 

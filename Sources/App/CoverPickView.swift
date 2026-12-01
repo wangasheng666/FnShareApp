@@ -129,9 +129,11 @@ struct CoverPickView: View {
     @State private var queuedTarget: Double?
     /// 上一次真正下发的 seek 是否还在生效，避免连续 seek 叠在一起导致画面卡住
     @State private var seekBusy = false
-
-    /// 每「一帧」按 1/25 秒算（大部分剧集都是 25fps）
-    private static let frameStep = 1.0 / 25.0
+    /// settle 轮次号：连点时让上一轮的「暂停 + 抓图」自动作废，只保留最后一次
+    @State private var settleToken = 0
+    /// 微调步长（可改）：毫秒步长 1…2000，秒步长 0.1…600
+    @State private var msStep: Int = 40
+    @State private var secStep: Double = 1
 
     /// 12.5 次/秒的节流：够跟手，又不会把解码器压死
     private let timer = Timer.publish(every: 0.08, on: .main, in: .common).autoconnect()
@@ -226,13 +228,13 @@ struct CoverPickView: View {
     }
 
     private var timeline: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             // 第一行：当前时间 + 自绘滑条 + 总时长
             HStack(spacing: 8) {
-                Text(controller.currentText)
+                Text(currentTimeText)
                     .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(FnColor.meta)
-                    .frame(width: 46, alignment: .leading)
+                    .foregroundStyle(FnColor.ink)
+                    .frame(width: 78, alignment: .leading)
 
                 FnScrubber(value: slider,
                            enabled: ready,
@@ -253,18 +255,34 @@ struct CoverPickView: View {
                            })
                     .frame(height: 30)
 
-                Text(controller.totalText)
+                Text(totalTimeText)
                     .font(.system(size: 12).monospacedDigit())
                     .foregroundStyle(FnColor.meta)
-                    .frame(width: 46, alignment: .trailing)
+                    .frame(width: 62, alignment: .trailing)
             }
 
-            // 第二行：微调按钮 + 提取
+            // 第二行：毫秒微调（数值可改，点多少次就加减多少次）
             HStack(spacing: 8) {
-                stepButton("−1秒") { step(-1) }
-                stepButton("−1帧") { step(-Self.frameStep) }
-                stepButton("+1帧") { step(Self.frameStep) }
-                stepButton("+1秒") { step(1) }
+                stepButton("−\(msStep)毫秒") { stepBy(-Double(msStep) / 1000) }
+                stepField(text: Binding(
+                    get: { String(msStep) },
+                    set: { msStep = max(1, min(2000, Int($0.filter { $0.isNumber }) ?? msStep)) }
+                ), unit: "毫秒")
+                stepButton("+\(msStep)毫秒") { stepBy(Double(msStep) / 1000) }
+                Spacer(minLength: 0)
+            }
+
+            // 第三行：秒微调 + 提取
+            HStack(spacing: 8) {
+                stepButton("−\(secText)秒") { stepBy(-secStep) }
+                stepField(text: Binding(
+                    get: { secText },
+                    set: { t in
+                        let v = Double(t.filter { $0.isNumber || $0 == "." }) ?? secStep
+                        secStep = min(600, max(0.1, v))
+                    }
+                ), unit: "秒")
+                stepButton("+\(secText)秒") { stepBy(secStep) }
                 Spacer(minLength: 0)
                 Button { extract() } label: {
                     Text("提取")
@@ -288,10 +306,33 @@ struct CoverPickView: View {
             Text(title)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(ready ? FnColor.ink : FnColor.meta)
-                .frame(width: 52, height: 28)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 8)
+                .frame(height: 28)
                 .background(Color(hex: 0xEFF3F9), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
+        .disabled(!ready)
+        .opacity(ready ? 1 : 0.5)
+    }
+
+    /// 步长输入框：点进去改数字，改完立刻生效
+    private func stepField(text: Binding<String>, unit: String) -> some View {
+        HStack(spacing: 2) {
+            TextField("", text: text)
+                .keyboardType(.decimalPad)
+                .multilineTextAlignment(.center)
+                .font(.system(size: 12).monospacedDigit())
+                .frame(width: 40, height: 28)
+            Text(unit)
+                .font(.system(size: 10))
+                .foregroundStyle(FnColor.meta)
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 28)
+        .background(Color.white, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(FnColor.border, lineWidth: 1))
         .disabled(!ready)
         .opacity(ready ? 1 : 0.5)
     }
@@ -333,12 +374,16 @@ struct CoverPickView: View {
         controller.player.position = p
         seekBusy = true
         guard settle else { return }
-        // settle：短暂播放 → 暂停 → 抓图
+        // settle：短暂播放 → 暂停 → 抓图。旧的一轮（被后续连点取代）直接作废，避免抢着暂停
+        settleToken &+= 1
+        let token = settleToken
         controller.player.play()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+            guard token == settleToken else { return }
             controller.player.pause()
             seekBusy = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                guard token == settleToken else { return }
                 controller.isUserSeeking = false
                 capturePreview()
             }
@@ -357,15 +402,42 @@ struct CoverPickView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { seekBusy = false }
     }
 
-    /// 微调：±1 秒 / ±1 帧
-    private func step(_ seconds: Double) {
+    /// 微调：以滑条当前值（而不是播放器回报的旧位置）为基准累加，连点多少次就精确加减多少次
+    private func stepBy(_ seconds: Double) {
         let d = durationSeconds
         guard ready, d > 0 else { return }
-        let cur = Double(controller.player.position) * d
-        let next = min(max(cur + seconds, 0), max(0, d - 0.04))
+        queuedTarget = nil
+        let cur = Double(slider) * d
+        let next = min(max(cur + seconds, 0), max(0, d - 0.02))
         let pos = next / d
         slider = pos
         seek(to: pos, settle: true)
+    }
+
+    /// 当前时间码：直接由滑条位置 × 总时长换算，拖动 / 连点时和画面一一对应，不等播放器回报
+    private var currentTimeText: String {
+        let d = durationSeconds
+        guard d > 0 else { return controller.currentText }
+        return Self.timeText(Double(slider) * d)
+    }
+
+    private var totalTimeText: String {
+        let d = durationSeconds
+        guard d > 0 else { return controller.totalText }
+        return Self.timeText(d)
+    }
+
+    private var secText: String {
+        secStep == secStep.rounded() ? String(Int(secStep)) : String(format: "%.1f", secStep)
+    }
+
+    private static func timeText(_ t: Double) -> String {
+        let v = max(0, t)
+        let total = Int(v)
+        let h = total / 3600, m = (total % 3600) / 60, s = total % 60
+        let ms = Int(((v - Double(total)) * 1000).rounded())
+        if h > 0 { return String(format: "%d:%02d:%02d", h, m, s) }
+        return String(format: "%02d:%02d.%03d", m, s, ms)
     }
 
     private func capturePreview() {
