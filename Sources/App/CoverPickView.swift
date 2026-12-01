@@ -102,6 +102,178 @@ func fnWaitImage(_ path: String, timeout: Double = 2.5) -> UIImage? {
     return nil
 }
 
+// MARK: - 抽帧定位引擎（串行 + 合并请求 + 看门狗）
+
+/// 之前卡死的根源：拖动时每秒往 VLC 塞 6～12 次定位请求，旧的还没完成新的就到了，
+/// 再叠加 `network-caching=4000`（每次定位都要等 4 秒缓冲），VLC 的输入线程就永远停在
+/// 「正在定位」的状态里，画面再也刷不出来。
+///
+/// 这里的做法：
+/// 1. 所有定位只在一条串行队列上跑，同一时刻最多一个定位在路上；
+/// 2. 拖动过程中只保留「最新目标」，中间那些直接丢掉（合并），不会堆积；
+/// 3. 每个定位都等到时间码真的对上目标才放行，并「播一小下再停」保证画面重画；
+/// 4. 超过 2.5 秒没有任何进展就判定卡死，自动重建输入并跳回目标位置（硬恢复，绝不无限卡着）。
+final class FnScrubEngine: ObservableObject {
+    private let queue = DispatchQueue(label: "fn.cover.scrub", qos: .userInitiated)
+    private let lock = NSLock()
+    private weak var player: VLCMediaPlayer?
+    private var url: URL?
+
+    /// 下面这些只在 queue 上读写
+    private var recovering = false
+    private var lastGood = Date()
+    private var missCount = 0
+    private var target: Double = 0
+
+    /// 下面这些跨线程，用 lock 保护
+    private var latest: Double?          // 最新想要的进度（0…1），只保留一个
+    private var scheduled = false        // 是否已经排了一次定位任务
+    private var finalWaiting = false     // 松手后要抓图
+    private var finalCallback: (() -> Void)?
+    private var lastActivity = Date.distantPast
+
+    func attach(_ player: VLCMediaPlayer, url: URL) {
+        queue.async {
+            self.player = player
+            self.url = url
+            self.lastGood = Date()
+            self.missCount = 0
+        }
+    }
+
+    /// 拖动中：只覆盖「最新目标」，立刻返回；一串拖动最多排一次定位任务
+    func request(_ pos: Double) {
+        push(pos, isFinal: false, done: nil)
+    }
+
+    /// 松手 / 微调：定位到这一帧后回调（回调一定对应最后一次目标）
+    func settle(_ pos: Double, done: @escaping () -> Void) {
+        push(pos, isFinal: true, done: done)
+    }
+
+    private func push(_ pos: Double, isFinal: Bool, done: (() -> Void)?) {
+        lock.lock()
+        latest = min(max(pos, 0), 1)
+        lastActivity = Date()
+        if isFinal {
+            finalWaiting = true
+            finalCallback = done
+        }
+        let needSchedule = !scheduled
+        if needSchedule { scheduled = true }
+        lock.unlock()
+        if needSchedule {
+            queue.async { self.drain() }
+        }
+    }
+
+    /// 一条串行任务：一直取「当前最新目标」定位，直到没有新目标为止
+    private func drain() {
+        while true {
+            lock.lock()
+            let p = latest
+            latest = nil
+            let wantFinal = finalWaiting
+            if p == nil && wantFinal { finalWaiting = false }
+            lock.unlock()
+
+            if let p {
+                target = p
+                seekOnce(p)
+                continue
+            }
+            if wantFinal {
+                lock.lock()
+                let cb = finalCallback
+                finalCallback = nil
+                lock.unlock()
+                if let cb { DispatchQueue.main.async { cb() } }
+            }
+            break
+        }
+
+        lock.lock()
+        scheduled = false
+        let more = latest != nil
+        if more { scheduled = true }
+        lock.unlock()
+        if more { queue.async { self.drain() } }
+    }
+
+    private func seekOnce(_ p: Double) {
+        guard let player else { return }
+        player.position = Float(p)
+
+        // 等时间码真的走到目标附近（0.55 秒封顶）
+        var landed = false
+        let deadline = Date().addingTimeInterval(0.55)
+        while Date() < deadline {
+            lock.lock()
+            let hasNewer = latest != nil
+            lock.unlock()
+            if hasNewer { break }
+            let st = player.state
+            if st == .buffering || st == .opening { usleep(20_000); continue }
+            if let ms = player.media?.length.intValue, ms > 0 {
+                let cur = Double(player.time.intValue) / 1000.0
+                if abs(cur / (Double(ms) / 1000.0) - p) < 0.03 { landed = true; break }
+            }
+            usleep(20_000)
+        }
+
+        // 暂停态很多片源不会重画：短播一下再停，只播这一小段，不会叠加
+        if !player.isPlaying {
+            player.play()
+            usleep(120_000)
+        }
+        player.pause()
+
+        if landed {
+            missCount = 0
+            lastGood = Date()
+        } else {
+            missCount += 1
+        }
+    }
+
+    /// 看门狗：连续两次定位没落到目标（或 2.5 秒没有任何一帧成功）= VLC 内部堵住，
+    /// 直接重建输入并跳回目标位置硬恢复，绝不让画面一直卡着。
+    func healthCheck(_ currentPos: Double, recovered: @escaping () -> Void) {
+        lock.lock()
+        let busy = scheduled || latest != nil
+        let active = Date().timeIntervalSince(lastActivity) < 4
+        lock.unlock()
+        guard !busy, active else { return }
+
+        queue.async {
+            guard !self.recovering else { return }
+            let stalled = self.missCount >= 2 || Date().timeIntervalSince(self.lastGood) > 2.5
+            guard stalled else { return }
+            guard let player = self.player, let url = self.url else { return }
+            self.recovering = true
+            self.missCount = 0
+            let pos = min(max(self.target, Double(currentPos)), 1)
+            player.stop()
+            let media = VLCMedia(url: url)
+            media.addOption(":network-caching=320")
+            media.addOption(":file-caching=320")
+            media.addOption(":no-audio")
+            media.addOption(":clock-jitter=0")
+            media.addOption(":clock-synchro=0")
+            media.addOption(":no-video-title-show")
+            player.media = media
+            player.play()
+            usleep(800_000)
+            player.position = Float(pos)
+            usleep(300_000)
+            player.pause()
+            self.recovering = false
+            self.lastGood = Date()
+            DispatchQueue.main.async { recovered() }
+        }
+    }
+}
+
 // MARK: - 手动提取封面面板
 
 /// 打开某个视频 → 暂停画面 + 时间轴；拖到哪一帧，卡片封面就临时显示哪一帧；
@@ -117,6 +289,8 @@ struct CoverPickView: View {
 
     @Environment(\.dismiss) private var dismiss
     @StateObject private var controller = VLCController()
+    /// 定位引擎：串行 + 合并 + 看门狗，避免连续拖动把 VLC 喂死
+    @StateObject private var scrub = FnScrubEngine()
 
     @State private var slider: Double = 0
     @State private var dragging = false
@@ -125,18 +299,12 @@ struct CoverPickView: View {
     @State private var note = "正在打开视频…"
     /// 只用来触发重绘：视频尺寸解码出来以后靠它刷新预览比例
     @State private var aspectTick = 0
-    /// 拖动过程中「最新想要的时间点」，由定时器节流后喂给播放器，滑太快也不会把播放器喂死
-    @State private var queuedTarget: Double?
-    /// 上一次真正下发的 seek 是否还在生效，避免连续 seek 叠在一起导致画面卡住
-    @State private var seekBusy = false
-    /// settle 轮次号：连点时让上一轮的「暂停 + 抓图」自动作废，只保留最后一次
-    @State private var settleToken = 0
     /// 微调步长（可改）：毫秒步长 1…2000，秒步长 0.1…600
     @State private var msStep: Int = 40
     @State private var secStep: Double = 1
 
-    /// 12.5 次/秒的节流：够跟手，又不会把解码器压死
-    private let timer = Timer.publish(every: 0.08, on: .main, in: .common).autoconnect()
+    /// 看门狗：每 0.7 秒问一次「怎么还没动」，卡死就自动硬恢复
+    private let watchdog = Timer.publish(every: 0.7, on: .main, in: .common).autoconnect()
 
     /// 视频总时长（秒）
     private var durationSeconds: Double {
@@ -160,6 +328,13 @@ struct CoverPickView: View {
         .onDisappear { controller.stop() }
         .onReceive(controller.$position) { p in
             if !dragging && !controller.isUserSeeking { slider = p }
+        }
+        // 看门狗：定位长时间没进展就自动恢复，绝不让画面一直卡着
+        .onReceive(watchdog) { _ in
+            guard ready, !busy else { return }
+            scrub.healthCheck(slider) {
+                note = "已自动恢复，继续拖动即可"
+            }
         }
     }
 
@@ -239,19 +414,21 @@ struct CoverPickView: View {
                 FnScrubber(value: slider,
                            enabled: ready,
                            onScrub: { v in
-                               // 只在手指拖动过程中记录目标值，由定时器统一喂给播放器（避免刷屏卡死）
+                               // 拖动中：只记最新目标，定位由串行引擎合并下发（同一时刻只有一个）
                                slider = v
                                if !dragging {
                                    dragging = true
                                    controller.isUserSeeking = true
                                }
-                               queuedTarget = v
+                               scrub.request(v)
                            },
                            onEnd: { v in
                                slider = v
                                dragging = false
-                               queuedTarget = nil
-                               seek(to: v, settle: true)
+                               scrub.settle(v) {
+                                   controller.isUserSeeking = false
+                                   capturePreview()
+                               }
                            })
                     .frame(height: 30)
 
@@ -298,7 +475,6 @@ struct CoverPickView: View {
         }
         .padding(.horizontal, 12)
         .padding(.top, 12)
-        .onReceive(timer) { _ in flushSeek() }
     }
 
     private func stepButton(_ title: String, _ action: @escaping () -> Void) -> some View {
@@ -344,8 +520,10 @@ struct CoverPickView: View {
             note = "路径无效"
             return
         }
+        // 抽帧专用参数：小缓存 + 关音频 —— 定位不会因为等缓冲而卡住
+        controller.openForScrub(url, autoplay: true)
+        scrub.attach(controller.player, url: url)
         // 先让它跑起来（VLC 只有解码后才出画面），随即暂停到开头
-        controller.open(url, autoplay: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
             controller.player.pause()
             controller.player.position = 0
@@ -365,53 +543,20 @@ struct CoverPickView: View {
 
     // MARK: - 定位（拖动 / 微调）
 
-    /// 把播放器定位到 0…1 的某个位置。
-    /// settle = true 时会「播一小下再暂停」，保证解码器真的把这一帧画出来（暂停状态直接 seek 经常不刷新画面）。
-    private func seek(to pos: Double, settle: Bool) {
-        guard ready else { return }
-        let p = Float(min(max(pos, 0), 1))
-        controller.isUserSeeking = true
-        controller.player.position = p
-        seekBusy = true
-        guard settle else { return }
-        // settle：短暂播放 → 暂停 → 抓图。旧的一轮（被后续连点取代）直接作废，避免抢着暂停
-        settleToken &+= 1
-        let token = settleToken
-        controller.player.play()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-            guard token == settleToken else { return }
-            controller.player.pause()
-            seekBusy = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                guard token == settleToken else { return }
-                controller.isUserSeeking = false
-                capturePreview()
-            }
-        }
-    }
-
-    /// 定时器调用：把拖动中最新记录的目标值下发一次（节流），不会堆积请求
-    private func flushSeek() {
-        guard let t = queuedTarget, ready else { return }
-        guard !seekBusy else { return }
-        guard abs(t - controller.position) > 0.0015 else { return }
-        queuedTarget = nil
-        seekBusy = true
-        controller.player.position = Float(t)
-        // 给解码器一点时间响应，再允许下一次下发
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { seekBusy = false }
-    }
-
     /// 微调：以滑条当前值（而不是播放器回报的旧位置）为基准累加，连点多少次就精确加减多少次
     private func stepBy(_ seconds: Double) {
         let d = durationSeconds
         guard ready, d > 0 else { return }
-        queuedTarget = nil
         let cur = Double(slider) * d
         let next = min(max(cur + seconds, 0), max(0, d - 0.02))
         let pos = next / d
         slider = pos
-        seek(to: pos, settle: true)
+        controller.isUserSeeking = true
+        // 连点时也只有一个定位在跑，中间目标自动合并，不会把播放器塞死
+        scrub.settle(pos) {
+            controller.isUserSeeking = false
+            capturePreview()
+        }
     }
 
     /// 当前时间码：直接由滑条位置 × 总时长换算，拖动 / 连点时和画面一一对应，不等播放器回报

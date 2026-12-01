@@ -36,6 +36,22 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if player.isPlaying { player.pause() } else { player.play() }
     }
 
+    /// 抽帧预览专用：小缓存 + 关音频。
+    /// 原来的 :network-caching=4000 意味着每次定位都要等 4 秒缓冲，SMB 上根本等不到，
+    /// 表现出来就是「拖到某一帧画面卡住不动」。
+    func openForScrub(_ url: URL, autoplay: Bool = true) {
+        let media = VLCMedia(url: url)
+        media.addOption(":network-caching=320")
+        media.addOption(":file-caching=320")
+        media.addOption(":no-audio")
+        media.addOption(":clock-jitter=0")
+        media.addOption(":clock-synchro=0")
+        media.addOption(":no-video-title-show")
+        player.media = media
+        finished = false
+        if autoplay { player.play() }
+    }
+
     func stop() { player.stop() }
 
     func seek(_ p: Double) { player.position = Float(max(0, min(1, p))) }
