@@ -122,6 +122,7 @@ struct FnSearchBar: View {
                 .onSubmit(onSubmit)
                 .padding(.leading, 15)
                 .padding(.trailing, 66)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: 31)
 
             RoundedRectangle(cornerRadius: 11, style: .circular)
@@ -172,9 +173,11 @@ struct FnBreadcrumb: View {
     var maxWidth: CGFloat = 220
     var onTap: (String) -> Void
 
+    @State private var contentW: CGFloat = 0
+
     var body: some View {
-        // 不做横向滚动：内容按需宽度铺开、整体靠右对齐到框的右边缘，
-        // 超出的部分从左边裁掉 —— 所以右侧永远正好是当前目录，不会被裁切
+        // 路径本身左对齐；只有当整条比框还长时，才整体往左推，
+        // 让「当前文件夹」那一段刚好贴住右边缘（左侧多出来的部分裁掉）
         HStack(spacing: 5) {
             ForEach(Array(segs.enumerated()), id: \.element.id) { pair in
                 let s = pair.element
@@ -201,7 +204,15 @@ struct FnBreadcrumb: View {
             }
         }
         .fixedSize(horizontal: true, vertical: false)
-        .frame(width: maxWidth, alignment: .trailing)
+        .background(
+            GeometryReader { g in
+                Color.clear
+                    .onAppear { contentW = g.size.width }
+                    .onChange(of: g.size.width) { _, w in contentW = w }
+            }
+        )
+        .offset(x: -max(0, contentW - maxWidth))
+        .frame(width: maxWidth, alignment: .leading)
         .clipped()
     }
 }
