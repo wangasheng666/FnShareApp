@@ -47,10 +47,10 @@ struct HomeView: View {
                         // 内容画到屏幕最底部，去掉底部白色区域
                         .ignoresSafeArea(edges: .bottom)
                         .safeAreaPadding(.bottom, 20)
-                        .contentMargins(.top, navH + (showFuncBar ? 34 : 10), for: .scrollContent)
-                        // 下拉栏先滑出来，间距等 1.5 秒才开始变大，并用 2.5 秒缓慢过渡；收起同样 2.5 秒缓慢复位
+                        .contentMargins(.top, navH + (showFuncBar ? 52 : 10), for: .scrollContent)
+                        // 下拉栏滑出与卡片间距同时开始、同时结束（都用 2.5 秒）；收起也用 2.5 秒同步复位
                         .animation(showFuncBar
-                                   ? .easeInOut(duration: 2.5).delay(1.5)
+                                   ? .easeInOut(duration: 2.5)
                                    : .easeInOut(duration: 2.5),
                                    value: showFuncBar)
                         .onChange(of: topTick) { _, _ in
@@ -111,7 +111,7 @@ struct HomeView: View {
                     .allowsHitTesting(false)
                 }
             }
-            .animation(.easeInOut(duration: 0.45), value: showFuncBar)
+            .animation(.easeInOut(duration: 2.5), value: showFuncBar)
             .animation(.easeOut(duration: 0.26), value: sidebarOpen)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 42)
@@ -184,7 +184,7 @@ struct HomeView: View {
             // 第一行：网页版搜索条整体贴右、左边留空 —— 这里放一个图标先占位
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.45)) { showFuncBar.toggle() }
+                    withAnimation(.easeInOut(duration: 2.5)) { showFuncBar.toggle() }
                 } label: {
                     Image(systemName: "internaldrive.fill")
                         .font(.system(size: 15))
@@ -215,7 +215,7 @@ struct HomeView: View {
                 Spacer(minLength: 0)
 
                 FnMoreChip {
-                    withAnimation(.easeInOut(duration: 0.45)) { showFuncBar.toggle() }
+                    withAnimation(.easeInOut(duration: 2.5)) { showFuncBar.toggle() }
                 }
             }
             .padding(.leading, 10)

@@ -135,10 +135,10 @@ struct BrowseView: View {
                         .background(FnColor.bg)
                         // 卡片与导航条之间是「距离」：留出导航条高度 + 一段间距，
                         // 下拉栏展开时间距再加大，有被顶下去的感觉
-                        .contentMargins(.top, navH + (menuOpen ? 34 : 10), for: .scrollContent)
-                        // 下拉栏先滑出来，间距等 1.5 秒才开始变大，并用 2.5 秒缓慢过渡；收起同样 2.5 秒缓慢复位
+                        .contentMargins(.top, navH + (menuOpen ? 52 : 10), for: .scrollContent)
+                        // 下拉栏滑出与卡片间距同时开始、同时结束（都用 2.5 秒）；收起也用 2.5 秒同步复位
                         .animation(menuOpen
-                                   ? .easeInOut(duration: 2.5).delay(1.5)
+                                   ? .easeInOut(duration: 2.5)
                                    : .easeInOut(duration: 2.5),
                                    value: menuOpen)
 
@@ -214,7 +214,7 @@ struct BrowseView: View {
                     .padding(12).background(.ultraThinMaterial, in: Capsule()).padding(.bottom, 80) }
             }
         }
-        .animation(.easeInOut(duration: 0.45), value: menuOpen)
+        .animation(.easeInOut(duration: 2.5), value: menuOpen)
         .animation(.easeOut(duration: 0.26), value: sidebarOpen)
         .simultaneousGesture(
             DragGesture(minimumDistance: 42)
@@ -296,7 +296,7 @@ struct BrowseView: View {
             // 第一行：搜索条整体贴右，左边图标占位（网页这里原本是空白）
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.45)) { menuOpen.toggle() }
+                    withAnimation(.easeInOut(duration: 2.5)) { menuOpen.toggle() }
                 } label: {
                     Image(systemName: "internaldrive.fill")
                         .font(.system(size: 15))
@@ -327,7 +327,7 @@ struct BrowseView: View {
                 Spacer(minLength: 0)
 
                 FnMoreChip {
-                    withAnimation(.easeInOut(duration: 0.45)) { menuOpen.toggle() }
+                    withAnimation(.easeInOut(duration: 2.5)) { menuOpen.toggle() }
                 }
             }
             .padding(.leading, 10)
