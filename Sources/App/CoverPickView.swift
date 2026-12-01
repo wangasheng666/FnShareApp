@@ -7,8 +7,10 @@ import MobileVLCKit
 /// 让播放器把当前画面存成 JPEG。
 /// 用运行时调用 `saveVideoSnapshotAt:withWidth:andHeight:`，不依赖具体版本的 Swift 签名，
 /// 这样不同版本的 MobileVLCKit 都不会编译不过。
+/// width/height 传 0 表示「按视频原始尺寸出图」，这样抽出来的图比例和视频完全一致
+/// （之前传 1600×1600 会被压成方图，卡片上再裁就变形了）。
 func fnSnapshotFrame(_ player: VLCMediaPlayer, to path: String,
-                     width: Int = 1600, height: Int = 1600) -> Bool {
+                     width: Int = 0, height: Int = 0) -> Bool {
     let sel = NSSelectorFromString("saveVideoSnapshotAt:withWidth:andHeight:")
     guard let cls = object_getClass(player),
           let m = class_getInstanceMethod(cls, sel) else { return false }
@@ -55,6 +57,8 @@ struct CoverPickView: View {
     @State private var ready = false
     @State private var busy = false
     @State private var note = "正在打开视频…"
+    /// 只用来触发重绘：视频尺寸解码出来以后靠它刷新预览比例
+    @State private var aspectTick = 0
 
     private var tmpPath: String {
         NSTemporaryDirectory() + "fn_cover_pick.jpg"
@@ -98,34 +102,45 @@ struct CoverPickView: View {
         .background(Color.white)
     }
 
-    /// 预览画面：铺满整个区域再裁掉溢出的部分（等于相册的「填充」）
+    /// 预览区的高度上限：横屏视频占满宽度也不会太扁，竖屏视频按比例缩小居中
+    private let previewMaxHeight: CGFloat = 300
+
+    /// 预览画面：预览区的比例 = 视频自己的比例（横屏横着、竖屏竖着，绝不裁切、绝不加黑边），
+    /// 这块预览区再按「填充」方式放进卡片封面（多出卡片的部分裁掉），和图片封面加载到卡片上一个道理
     private var preview: some View {
         GeometryReader { g in
+            let _ = aspectTick
             let vs = controller.player.videoSize
             let vw = vs.width > 1 ? vs.width : 16
             let vh = vs.height > 1 ? vs.height : 9
-            let scale = max(g.size.width / vw, g.size.height / vh)
+            // 等比缩放，取宽高能同时放下的那个比例：预览框比例恒等于视频比例
+            let scale = min(g.size.width / vw, g.size.height / vh)
+            let pw = max(1, vw * scale)
+            let ph = max(1, vh * scale)
             ZStack {
-                Color.black
-                VLCVideoView(player: controller.player)
-                    .frame(width: vw * scale, height: vh * scale)
-                if !ready {
-                    ProgressView().tint(.white)
+                FnColor.bg
+                ZStack {
+                    Color.black
+                    VLCVideoView(player: controller.player)
+                    if !ready {
+                        ProgressView().tint(.white)
+                    }
+                }
+                .frame(width: pw, height: ph)
+                .clipped()
+                .overlay(alignment: .bottomLeading) {
+                    Text(note)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 6))
+                        .padding(8)
                 }
             }
             .frame(width: g.size.width, height: g.size.height)
         }
-        .frame(height: 210)
-        .clipped()
-        .overlay(alignment: .bottomLeading) {
-            Text(note)
-                .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.9))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Color.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 6))
-                .padding(8)
-        }
+        .frame(height: previewMaxHeight)
     }
 
     private var timeline: some View {
@@ -190,6 +205,14 @@ struct CoverPickView: View {
             slider = 0
             ready = true
             note = "拖动时间轴选画面，点「提取」保存"
+            // 视频尺寸要等解码后才有值，这里补几次刷新，让预览框尽快变成视频自己的比例
+            bumpAspect()
+        }
+    }
+
+    private func bumpAspect() {
+        for t in [0.25, 0.6, 1.2, 2.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + t) { aspectTick += 1 }
         }
     }
 
