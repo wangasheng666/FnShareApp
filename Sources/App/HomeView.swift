@@ -15,6 +15,7 @@ struct HomeView: View {
     @State private var shareDates: [UUID: Date] = [:]
     @State private var topTick = 0
     @State private var sidebarOpen = false
+    @State private var highlightServer: UUID?
     @State private var navH: CGFloat = 96
 
     var body: some View {
@@ -30,6 +31,7 @@ struct HomeView: View {
                             LazyVGrid(columns: cols, spacing: 14) {
                                 ForEach(visibleServers) { server in
                                     shareCard(server)
+                                        .id(server.id)
                                 }
                             }
                             .padding(.horizontal, 10)
@@ -46,9 +48,25 @@ struct HomeView: View {
                         .ignoresSafeArea(edges: .bottom)
                         .safeAreaPadding(.bottom, 20)
                         .contentMargins(.top, navH + (showFuncBar ? 34 : 10), for: .scrollContent)
-                        .animation(.easeInOut(duration: 0.26), value: showFuncBar)
+                        .animation(.easeInOut(duration: 0.45), value: showFuncBar)
                         .onChange(of: topTick) { _, _ in
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
+                        }
+                        // 从共享目录返回首页：把那个共享卡片滚到视窗中间并亮一下（和子文件夹一样）
+                        .onChange(of: path.count) { _, newValue in
+                            guard newValue == 0,
+                                  let sid = model.homeForward.last?.serverID else { return }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                                withAnimation(.easeInOut(duration: 0.35)) {
+                                    proxy.scrollTo(sid, anchor: .center)
+                                }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                                    withAnimation(.easeOut(duration: 0.18)) { highlightServer = sid }
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                                        withAnimation(.easeOut(duration: 0.45)) { highlightServer = nil }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -93,7 +111,7 @@ struct HomeView: View {
                     .allowsHitTesting(false)
                 }
             }
-            .animation(.easeInOut(duration: 0.26), value: showFuncBar)
+            .animation(.easeInOut(duration: 0.45), value: showFuncBar)
             .animation(.easeOut(duration: 0.26), value: sidebarOpen)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 42)
@@ -164,7 +182,7 @@ struct HomeView: View {
             // 第一行：网页版搜索条整体贴右、左边留空 —— 这里放一个图标先占位
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.26)) { showFuncBar.toggle() }
+                    withAnimation(.easeInOut(duration: 0.45)) { showFuncBar.toggle() }
                 } label: {
                     Image(systemName: "internaldrive.fill")
                         .font(.system(size: 15))
@@ -195,7 +213,7 @@ struct HomeView: View {
                 Spacer(minLength: 0)
 
                 FnMoreChip {
-                    withAnimation(.easeInOut(duration: 0.26)) { showFuncBar.toggle() }
+                    withAnimation(.easeInOut(duration: 0.45)) { showFuncBar.toggle() }
                 }
             }
             .padding(.leading, 10)
@@ -262,6 +280,7 @@ struct HomeView: View {
                    password: model.password(for: server),
                    selected: selected.contains(server.id),
                    selectMode: selectMode,
+                   highlight: highlightServer == server.id,
                    onTitleTap: {
                        if selectMode { toggleSelect(server.id) } else { editTarget = server }
                    })

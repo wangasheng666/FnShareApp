@@ -100,7 +100,20 @@ struct FnSearchBar: View {
     /// 网页版实测：输入框 183×31（圆角 11、1px #A1A1A1 边框），蓝色「搜索」60×31，
     /// 只有右端 10px 圆角，两者紧贴成一整条，整条靠右贴边 7px。
     var body: some View {
-        HStack(spacing: 0) {
+        ZStack(alignment: .trailing) {
+            // 底板 + 一圈灰边框（只有整条两端圆角）
+            RoundedRectangle(cornerRadius: 11, style: .circular).fill(Color.white)
+
+            // 蓝色「搜索」：纯矩形，左边缘直上直下没有任何圆角
+            Rectangle()
+                .fill(FnColor.blueLight)
+                .frame(width: 60, height: 31)
+                .overlay(
+                    Text("搜索")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white)
+                )
+
             TextField(placeholder, text: $text)
                 .font(.system(size: 15))
                 .textInputAutocapitalization(.never)
@@ -108,26 +121,23 @@ struct FnSearchBar: View {
                 .submitLabel(.search)
                 .onSubmit(onSubmit)
                 .padding(.leading, 15)
-                .padding(.trailing, 6)
+                .padding(.trailing, 66)
                 .frame(height: 31)
 
+            RoundedRectangle(cornerRadius: 11, style: .circular)
+                .stroke(FnColor.border, lineWidth: 1)
+
+            // 点蓝块可搜索（蓝块在最上层会被先点到，这里补一个透明按钮盖住右段）
             Button(action: onSubmit) {
-                Text("搜索")
-                    .font(.system(size: 15))
-                    .foregroundStyle(.white)
+                Color.clear
                     .frame(width: 60, height: 31)
-                    .background(FnColor.blueLight)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
-        // 整条只留一圈外框（用输入框的灰色），输入框自己不再画边框
-        .background(Color.white, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .stroke(FnColor.border, lineWidth: 1)
-        )
-        .frame(width: 243)
+        .frame(width: 243, height: 31)
+        // 只按整条两端收圆角，蓝色块的左边缘不受影响
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .circular))
     }
 }
 
@@ -163,55 +173,36 @@ struct FnBreadcrumb: View {
     var onTap: (String) -> Void
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    ForEach(Array(segs.enumerated()), id: \.element.id) { pair in
-                        let s = pair.element
-                        if pair.offset > 0 {
-                            Text("/")
-                                .font(.system(size: 15))
-                                .foregroundStyle(Color(hex: 0x999999))
-                                .fixedSize()
-                        }
-                        if let p = s.path {
-                            Button { onTap(p) } label: {
-                                Text(s.title)
-                                    .font(.system(size: 15))
-                                    .foregroundStyle(FnColor.blueLight)
-                                    .fixedSize()
-                            }
-                            .buttonStyle(.plain)
-                            .id(s.id)
-                        } else {
-                            Text(s.title)
-                                .font(.system(size: 15))
-                                .foregroundStyle(FnColor.ink)
-                                .fixedSize()
-                                .id(s.id)
-                        }
-                    }
+        // 不做横向滚动：内容按需宽度铺开、整体靠右对齐到框的右边缘，
+        // 超出的部分从左边裁掉 —— 所以右侧永远正好是当前目录，不会被裁切
+        HStack(spacing: 5) {
+            ForEach(Array(segs.enumerated()), id: \.element.id) { pair in
+                let s = pair.element
+                if pair.offset > 0 {
+                    Text("/")
+                        .font(.system(size: 15))
+                        .foregroundStyle(Color(hex: 0x999999))
+                        .fixedSize()
                 }
-                .padding(.trailing, 2)
-            }
-            // 永远贴住末尾：当前目录那一段一定露在最右边
-            .defaultScrollAnchor(.trailing)
-            // 路径始终跟着当前目录：进入 / 返回后自动把当前这一段滚到可见处
-            .onAppear { scrollToEnd(proxy, animated: false) }
-            .onChange(of: segs.map(\.title)) { _, _ in scrollToEnd(proxy, animated: true) }
-        }
-        .frame(maxWidth: maxWidth, alignment: .leading)
-    }
-
-    private func scrollToEnd(_ proxy: ScrollViewProxy, animated: Bool) {
-        guard let last = segs.last else { return }
-        DispatchQueue.main.async {
-            if animated {
-                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last.id, anchor: .trailing) }
-            } else {
-                proxy.scrollTo(last.id, anchor: .trailing)
+                if let p = s.path {
+                    Button { onTap(p) } label: {
+                        Text(s.title)
+                            .font(.system(size: 15))
+                            .foregroundStyle(FnColor.blueLight)
+                            .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text(s.title)
+                        .font(.system(size: 15))
+                        .foregroundStyle(FnColor.ink)
+                        .fixedSize()
+                }
             }
         }
+        .fixedSize(horizontal: true, vertical: false)
+        .frame(width: maxWidth, alignment: .trailing)
+        .clipped()
     }
 }
 

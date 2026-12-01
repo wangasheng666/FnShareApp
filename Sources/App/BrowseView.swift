@@ -127,7 +127,7 @@ struct BrowseView: View {
                         // 卡片与导航条之间是「距离」：留出导航条高度 + 一段间距，
                         // 下拉栏展开时间距再加大，有被顶下去的感觉
                         .contentMargins(.top, navH + (menuOpen ? 34 : 10), for: .scrollContent)
-                        .animation(.easeInOut(duration: 0.26), value: menuOpen)
+                        .animation(.easeInOut(duration: 0.45), value: menuOpen)
 
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)
@@ -177,7 +177,7 @@ struct BrowseView: View {
                     .padding(12).background(.ultraThinMaterial, in: Capsule()).padding(.bottom, 80) }
             }
         }
-        .animation(.easeInOut(duration: 0.26), value: menuOpen)
+        .animation(.easeInOut(duration: 0.45), value: menuOpen)
         .animation(.easeOut(duration: 0.26), value: sidebarOpen)
         .simultaneousGesture(
             DragGesture(minimumDistance: 42)
@@ -253,7 +253,7 @@ struct BrowseView: View {
             // 第一行：搜索条整体贴右，左边图标占位（网页这里原本是空白）
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.26)) { menuOpen.toggle() }
+                    withAnimation(.easeInOut(duration: 0.45)) { menuOpen.toggle() }
                 } label: {
                     Image(systemName: "internaldrive.fill")
                         .font(.system(size: 15))
@@ -284,7 +284,7 @@ struct BrowseView: View {
                 Spacer(minLength: 0)
 
                 FnMoreChip {
-                    withAnimation(.easeInOut(duration: 0.26)) { menuOpen.toggle() }
+                    withAnimation(.easeInOut(duration: 0.45)) { menuOpen.toggle() }
                 }
             }
             .padding(.leading, 10)
