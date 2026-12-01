@@ -134,8 +134,8 @@ struct BrowseView: View {
                     content
                         .background(FnColor.bg)
                         // 顶部留白由 content 里的实体占位块负责（不管文件多少距离都一样），
-                        // 这里只负责让它跟下拉栏用同一个 1 秒过渡
-                        .animation(.easeInOut(duration: 1.0), value: menuOpen)
+                        // 这里只负责让它跟下拉栏用同一个 0.15 秒过渡
+                        .animation(.easeInOut(duration: 0.15), value: menuOpen)
 
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)
@@ -211,7 +211,7 @@ struct BrowseView: View {
                     .padding(12).background(.ultraThinMaterial, in: Capsule()).padding(.bottom, 80) }
             }
         }
-        .animation(.easeInOut(duration: 1.0), value: menuOpen)
+        .animation(.easeInOut(duration: 0.15), value: menuOpen)
         .animation(.easeOut(duration: 0.26), value: sidebarOpen)
         .simultaneousGesture(
             DragGesture(minimumDistance: 42)
@@ -293,7 +293,7 @@ struct BrowseView: View {
             // 第一行：搜索条整体贴右，左边图标占位（网页这里原本是空白）
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.easeInOut(duration: 1.0)) { menuOpen.toggle() }
+                    withAnimation(.easeInOut(duration: 0.15)) { menuOpen.toggle() }
                 } label: {
                     Image(systemName: "internaldrive.fill")
                         .font(.system(size: 15))
@@ -324,7 +324,7 @@ struct BrowseView: View {
                 Spacer(minLength: 0)
 
                 FnMoreChip {
-                    withAnimation(.easeInOut(duration: 1.0)) { menuOpen.toggle() }
+                    withAnimation(.easeInOut(duration: 0.15)) { menuOpen.toggle() }
                 }
             }
             .padding(.leading, 10)
