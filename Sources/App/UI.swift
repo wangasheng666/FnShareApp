@@ -386,15 +386,17 @@ struct FnFileCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(selected || highlight ? FnColor.blue : borderColor,
-                        lineWidth: selected || highlight ? 2 : 1)
+                // 高亮（前进/后退定位）不再画描边光环：线宽就是 0 的效果，
+                // 只保留原来 1px 的常规边框，视觉上等于没有
+                .stroke(selected ? FnColor.blue : borderColor,
+                        lineWidth: selected ? 2 : 1)
         )
-        // 平时没有投影（网页手机上也是干净的），只在选中 / 前进后退高亮时才有
-        .shadow(color: .black.opacity(highlight ? 0.34 : (selected ? 0.24 : 0)),
-                radius: highlight ? 13 : (selected ? 9 : 0),
-                x: 0, y: highlight ? 9 : (selected ? 7 : 0))
+        // 平时没有投影；只有「选中」才有轻微投影。
+        // 高亮不再加大投影（之前会瞬间放大再弹回，看着像被按了一下）
+        .shadow(color: .black.opacity(selected ? 0.24 : 0),
+                radius: selected ? 9 : 0,
+                x: 0, y: selected ? 7 : 0)
         .animation(.easeOut(duration: 0.22), value: selected)
-        .animation(.easeOut(duration: 0.22), value: highlight)
         .task(id: item.path) { await loadCover() }
     }
 

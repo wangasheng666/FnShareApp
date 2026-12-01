@@ -43,7 +43,9 @@ struct BrowseView: View {
     @State private var ascending = true
     @State private var menuOpen = false
     @State private var sidebarOpen = false
-    @State private var navH: CGFloat = 96
+    // 导航条高度写死（搜索行 31 + 上边距 14 + 路径行 40 + 10 + 6 = 101）：
+    // 不再靠测量，任何文件夹、任何文件数量，卡片到导航条的距离都完全一致
+    private let navH: CGFloat = 101
     @State private var highlightPath: String?
     @State private var pendingFocus: String?
 
@@ -143,7 +145,7 @@ struct BrowseView: View {
                     }
 
                     // 下拉栏常驻在导航条正下方：收起时整块藏在白色导航条后面，
-                    // 展开时用位移滑出来 —— 和卡片间距是同一个 1 秒过渡，一起开始一起停
+                    // 展开时用位移滑出来 —— 和卡片间距是同一个 0.15 秒过渡，一起开始一起停
                     FnMenuPanel(items: menuItems)
                         // 阴影只在展开时给，收起时不会有阴影从导航条下沿透出来
                         .shadow(color: .black.opacity(menuOpen ? 0.20 : 0), radius: 11, y: 8)
@@ -153,14 +155,8 @@ struct BrowseView: View {
                         .zIndex(2)
 
                     header
-                        .background(
-                            GeometryReader { g in
-                                Color.clear.preference(key: FnHeightKey.self, value: g.size.height)
-                            }
-                        )
                         .zIndex(3)
                 }
-                .onPreferenceChange(FnHeightKey.self) { navH = $0 }
             }
 
             if sidebarOpen {
@@ -473,7 +469,7 @@ struct BrowseView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     // 顶部留白用实体占位块：不管这页有几个文件，距离都完全一致；
-                    // 展开下拉栏时它和面板位移在同一个 1 秒动画里一起变、一起停
+                    // 展开下拉栏时它和面板位移在同一个 0.15 秒动画里一起变、一起停
                     Color.clear
                         .frame(height: navH + (menuOpen ? 52 : 10))
                         .id("top")
@@ -511,6 +507,8 @@ struct BrowseView: View {
                 }
                 .refreshable { await load() }
                 .scrollIndicators(.hidden)
+                // 进文件夹永远从顶部开始，不会带着上一页残留的滚动位置（那样距离就会变）
+                .defaultScrollAnchor(.top)
                 // 选择模式下禁止页面跟着手指滚，否则滑动框选时会漏掉下面的文件
                 .scrollDisabled(selectMode)
                 // 内容一直画到屏幕最底下，底部不会再露出一条白色区域

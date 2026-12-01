@@ -16,7 +16,9 @@ struct HomeView: View {
     @State private var topTick = 0
     @State private var sidebarOpen = false
     @State private var highlightServer: UUID?
-    @State private var navH: CGFloat = 96
+    // 导航条高度写死（搜索行 31 + 上边距 14 + 路径行 40 + 10 + 6 = 101）：
+    // 不再靠测量，避免不同页面测量值不同导致卡片到导航条的距离忽大忽小
+    private let navH: CGFloat = 101
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -49,6 +51,8 @@ struct HomeView: View {
                         }
                         .background(FnColor.bg)
                         .scrollIndicators(.hidden)
+                        // 永远从顶部开始，不带残留滚动位置
+                        .defaultScrollAnchor(.top)
                         // 内容画到屏幕最底部，去掉底部白色区域
                         .ignoresSafeArea(edges: .bottom)
                         .safeAreaPadding(.bottom, 20)
@@ -71,7 +75,7 @@ struct HomeView: View {
                     }
 
                     // 下拉栏常驻在导航条正下方：收起时整块藏在白色导航条后面，
-                    // 展开时用位移滑出来 —— 和下面卡片间距是同一个 1 秒过渡，一起开始一起停
+                    // 展开时用位移滑出来 —— 和下面卡片间距是同一个 0.15 秒过渡，一起开始一起停
                     FnMenuPanel(items: funcItems)
                         // 阴影只在展开时给：收起时面板藏在导航条后面，
                         // 如果还带阴影会在导航条下沿透出来，看起来像导航条投影变大了
@@ -82,14 +86,8 @@ struct HomeView: View {
                         .zIndex(2)
 
                     header
-                        .background(
-                            GeometryReader { g in
-                                Color.clear.preference(key: FnHeightKey.self, value: g.size.height)
-                            }
-                        )
                         .zIndex(3)
                 }
-                .onPreferenceChange(FnHeightKey.self) { navH = $0 }
 
                 // 侧边栏：默认藏在右边，从右边缘往左滑才出来（网页 .sidebar 同一套）
                 if sidebarOpen {
