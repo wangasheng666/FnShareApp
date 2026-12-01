@@ -317,6 +317,8 @@ struct FnFileCard: View {
 
     @State private var cover: UIImage?
     @State private var loaded = false
+    /// 「被按一下」的触发效果：高亮时缩到 93.5% + 阴影瞬间放大，0.5 秒后弹回
+    @State private var pressDown = false
 
     /// 网页版实测（截图按 3 倍像素反算）：卡片高 195、封面高 145、边框 1px。
     /// 网页真值：普通卡片 195 高、封面 145；视频卡（.video-special）124 高、封面 80。
@@ -391,12 +393,24 @@ struct FnFileCard: View {
                 .stroke(selected ? FnColor.blue : borderColor,
                         lineWidth: selected ? 2 : 1)
         )
-        // 平时没有投影；只有「选中」才有轻微投影。
-        // 高亮不再加大投影（之前会瞬间放大再弹回，看着像被按了一下）
-        .shadow(color: .black.opacity(selected ? 0.24 : 0),
-                radius: selected ? 9 : 0,
-                x: 0, y: selected ? 7 : 0)
+        // 平时没有投影；「选中」轻微投影；「高亮」瞬间放大投影（配合下面的缩放）
+        .shadow(color: .black.opacity(pressDown ? 0.34 : (selected ? 0.24 : 0)),
+                radius: pressDown ? 13 : (selected ? 9 : 0),
+                x: 0, y: pressDown ? 9 : (selected ? 7 : 0))
+        // 高亮时的「按一下」效果：缩到 93.5%，0.5 秒后用弹簧弹回。
+        // 描边光环已经取消（就是 1px 常规边框，视觉上等于没有）
+        .scaleEffect(pressDown ? 0.935 : 1.0)
         .animation(.easeOut(duration: 0.22), value: selected)
+        .onChange(of: highlight) { _, new in
+            if new {
+                withAnimation(.easeOut(duration: 0.15)) { pressDown = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.55)) { pressDown = false }
+                }
+            } else {
+                pressDown = false
+            }
+        }
         .task(id: item.path) { await loadCover() }
     }
 
