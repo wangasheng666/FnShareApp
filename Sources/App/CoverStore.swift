@@ -51,6 +51,12 @@ final class CoverStore {
         try? data.write(to: url, options: .atomic)
     }
 
+    /// 在本地备份镜像里建一个文件夹（封面存放目录用）
+    func ensureFolder(share: String, path: String) {
+        let url = localURL(share: share, path: path)
+        try? fm.createDirectory(at: url, withIntermediateDirectories: true)
+    }
+
     func remove(share: String, path: String) {
         let url = localURL(share: share, path: path)
         try? fm.removeItem(at: url)

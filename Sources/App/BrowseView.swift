@@ -932,6 +932,17 @@ struct BrowseView: View {
 
         let extractor = BatchCoverExtractor()
         Task {
+            // 先检查每个视频所在目录里有没有「图片」文件夹（封面存放目录），没有就新建
+            let dirs = Set(videos.map { FnUtils.parentPath($0.path) })
+            for dir in dirs {
+                let framesDir = dir.contains("/图片") ? dir : FnUtils.join(dir, "图片")
+                self.syncLabel = "检查封面目录：\(framesDir)"
+                if !(await SMBStore.shared.exists(server: server, password: pwd, path: framesDir)) {
+                    try? await SMBStore.shared.createFolder(server: server, password: pwd, path: framesDir)
+                }
+                CoverStore.shared.ensureFolder(share: server.share, path: framesDir)
+            }
+
             let out = await extractor.run(server: server, password: pwd, videos: videos, second: sec) { i, total, name in
                 DispatchQueue.main.async {
                     self.syncValue = Double(i) / Double(max(1, total))
@@ -947,6 +958,8 @@ struct BrowseView: View {
                 self.batchRunning = false
                 self.model.toast("封面提取完成：成功 \(out.ok)，失败 \(out.failed)")
             }
+            // 新建的「图片」文件夹要出现在列表里
+            await load()
         }
     }
 
