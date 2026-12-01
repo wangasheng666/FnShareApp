@@ -82,6 +82,8 @@ struct BrowseView: View {
     @State private var showUpload = false
     @State private var showPhotoPicker = false
     @State private var photoItem: PhotosPickerItem?
+    /// 「手动提取封面」模式里正在抽帧的那个视频
+    @State private var pickTarget: FileItem?
 
     @State private var conflict: ConflictCtx?
     @State private var decision: ConflictDecision?
@@ -245,6 +247,20 @@ struct BrowseView: View {
         .sheet(isPresented: $showPlan) { planSheet }
         .sheet(isPresented: $showPageSize) { pageSizeSheet }
         .sheet(isPresented: $showBatchCover) { batchCoverSheet }
+        .sheet(item: $pickTarget) { target in
+            CoverPickView(server: server!, password: pwd, item: target,
+                          onPreview: { img in
+                              model.coverPickPreviewPath = target.path
+                              model.coverPickPreview = img
+                          },
+                          onSaved: { img in
+                              model.coverPickPreviewPath = target.path
+                              model.coverPickPreview = img
+                              model.toast("封面已提取并备份")
+                          })
+            .presentationDetents([.height(470), .large])
+            .presentationDragIndicator(.visible)
+        }
         .fileImporter(isPresented: $showUpload, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             Task { await handleImport(result) }
         }
@@ -393,9 +409,6 @@ struct BrowseView: View {
         items.append(FnMenuItem(title: "倒序", style: ascending ? .white : .blue, disabled: false) {
             ascending = false; resort()
         })
-        items.append(FnMenuItem(title: "提取封面", style: .white, disabled: false) {
-            model.toast("iOS 端暂不支持自动抽帧，请用「手动提取封面」")
-        })
         items.append(FnMenuItem(title: "显示数量", style: .white, disabled: false) {
             pageSizeDraft = pageSize
             showPageSize = true
@@ -443,6 +456,17 @@ struct BrowseView: View {
         })
         items.append(FnMenuItem(title: "上传文件", style: .white, disabled: false) {
             showUpload = true
+        })
+        // 开关型：打开后点视频 = 弹时间轴手动抽帧；关闭后点视频 = 正常全屏播放
+        items.append(FnMenuItem(title: model.coverPickMode ? "手动提取封面 ✓" : "手动提取封面",
+                                style: model.coverPickMode ? .blue : .white,
+                                disabled: false) {
+            model.coverPickMode.toggle()
+            if !model.coverPickMode {
+                model.coverPickPreview = nil
+                model.coverPickPreviewPath = nil
+            }
+            model.toast(model.coverPickMode ? "已进入提取封面模式：点视频拖时间轴" : "已退出提取封面模式")
         })
         // 批量提取封面：设一个时间点（秒），给当前页所有视频抽这一帧
         items.append(FnMenuItem(title: "批量提取封面", style: .white, disabled: false) {
@@ -587,6 +611,7 @@ struct BrowseView: View {
                    selectMode: selectMode,
                    actionsOpen: actionsOpenPath == item.path,
                    highlight: highlightPath == item.path,
+                   previewCover: model.coverPickPreviewPath == item.path ? model.coverPickPreview : nil,
                    refreshTick: coverTick,
                    onTitleTap: {
                        if selectMode {
@@ -1046,6 +1071,12 @@ struct BrowseView: View {
             return
         }
         if item.isVideo {
+            // 手动提取封面模式：点视频不进全屏播放，而是弹时间轴抽帧面板
+            if model.coverPickMode {
+                actionsOpenPath = nil
+                pickTarget = item
+                return
+            }
             let videos = shownList.filter { $0.isVideo }
             let idx = videos.firstIndex(where: { $0.path == item.path }) ?? 0
             lastOpenedPath = item.path
