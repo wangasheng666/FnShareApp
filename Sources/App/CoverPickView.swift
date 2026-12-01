@@ -2,6 +2,72 @@ import SwiftUI
 import ObjectiveC
 import MobileVLCKit
 
+// MARK: - 自绘时间轴滑条
+
+/// 比系统 Slider 更适合「抠帧」的滑条：
+/// - 热区高（30pt）、按下即定位，不会因为手指偏一点就没反应；
+/// - 只有手指左右移动才算拖动（上下滑不会被当成拖时间轴），离开手指才提交，误触率低；
+/// - 画面跟手靠外部节流，本身不做任何耗时的事情。
+struct FnScrubber: View {
+    var value: Double
+    var enabled: Bool
+    var onScrub: (Double) -> Void
+    var onEnd: (Double) -> Void
+
+    @State private var dragging = false
+    @State private var lastFrac: Double = 0
+
+    var body: some View {
+        GeometryReader { g in
+            let w = max(1, g.size.width)
+            let frac = min(max(value, 0), 1)
+            let x = CGFloat(frac) * w
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color(hex: 0xDDE3EC))
+                    .frame(height: 4)
+                Capsule()
+                    .fill(FnColor.blue)
+                    .frame(width: x, height: 4)
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: dragging ? 22 : 18, height: dragging ? 22 : 18)
+                    .overlay(Circle().stroke(FnColor.blue, lineWidth: 2))
+                    .shadow(color: .black.opacity(0.16), radius: 2, y: 1)
+                    .offset(x: min(max(x - (dragging ? 11 : 9), 0), w - (dragging ? 22 : 18)))
+            }
+            .frame(width: w, height: g.size.height)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { v in
+                        guard enabled else { return }
+                        // 上下位移明显比左右大时，认为不是想拖时间轴（防误触）
+                        if !dragging {
+                            if abs(v.translation.height) > 14 && abs(v.translation.height) > abs(v.translation.width) {
+                                return
+                            }
+                            dragging = true
+                        }
+                        let f = min(max(v.location.x / w, 0), 1)
+                        lastFrac = Double(f)
+                        onScrub(lastFrac)
+                    }
+                    .onEnded { v in
+                        guard enabled else { return }
+                        if dragging {
+                            let f = min(max(v.location.x / w, 0), 1)
+                            lastFrac = Double(f)
+                        }
+                        dragging = false
+                        onEnd(lastFrac)
+                    }
+            )
+            .animation(.easeOut(duration: 0.12), value: dragging)
+        }
+    }
+}
+
 // MARK: - 抽帧工具
 
 /// 让播放器把当前画面存成 JPEG。
@@ -59,6 +125,22 @@ struct CoverPickView: View {
     @State private var note = "正在打开视频…"
     /// 只用来触发重绘：视频尺寸解码出来以后靠它刷新预览比例
     @State private var aspectTick = 0
+    /// 拖动过程中「最新想要的时间点」，由定时器节流后喂给播放器，滑太快也不会把播放器喂死
+    @State private var queuedTarget: Double?
+    /// 上一次真正下发的 seek 是否还在生效，避免连续 seek 叠在一起导致画面卡住
+    @State private var seekBusy = false
+
+    /// 每「一帧」按 1/25 秒算（大部分剧集都是 25fps）
+    private static let frameStep = 1.0 / 25.0
+
+    /// 12.5 次/秒的节流：够跟手，又不会把解码器压死
+    private let timer = Timer.publish(every: 0.08, on: .main, in: .common).autoconnect()
+
+    /// 视频总时长（秒）
+    private var durationSeconds: Double {
+        guard let ms = controller.player.media?.length.intValue, ms > 0 else { return 0 }
+        return Double(ms) / 1000.0
+    }
 
     private var tmpPath: String {
         NSTemporaryDirectory() + "fn_cover_pick.jpg"
@@ -144,50 +226,74 @@ struct CoverPickView: View {
     }
 
     private var timeline: some View {
-        HStack(spacing: 8) {
-            Text(controller.currentText)
-                .font(.system(size: 12).monospacedDigit())
-                .foregroundStyle(FnColor.meta)
-                .frame(width: 46, alignment: .leading)
+        VStack(spacing: 12) {
+            // 第一行：当前时间 + 自绘滑条 + 总时长
+            HStack(spacing: 8) {
+                Text(controller.currentText)
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(FnColor.meta)
+                    .frame(width: 46, alignment: .leading)
 
-            Slider(value: Binding(get: { slider }, set: { v in
-                slider = v
-                dragging = true
-                controller.isUserSeeking = true
-                // 拖动时直接把播放器钉到那个时间点：画面停在哪就是哪一帧
-                controller.player.position = Float(v)
-            }), in: 0...1, onEditingChanged: { editing in
-                if !editing {
-                    dragging = false
-                    controller.player.position = Float(slider)
-                    // 松手后等一下让解码器把这一帧画出来，再抓图给卡片当临时封面
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-                        controller.isUserSeeking = false
-                        capturePreview()
-                    }
-                }
-            })
-            .tint(FnColor.blue)
-            .disabled(!ready)
+                FnScrubber(value: slider,
+                           enabled: ready,
+                           onScrub: { v in
+                               // 只在手指拖动过程中记录目标值，由定时器统一喂给播放器（避免刷屏卡死）
+                               slider = v
+                               if !dragging {
+                                   dragging = true
+                                   controller.isUserSeeking = true
+                               }
+                               queuedTarget = v
+                           },
+                           onEnd: { v in
+                               slider = v
+                               dragging = false
+                               queuedTarget = nil
+                               seek(to: v, settle: true)
+                           })
+                    .frame(height: 30)
 
-            Text(controller.totalText)
-                .font(.system(size: 12).monospacedDigit())
-                .foregroundStyle(FnColor.meta)
-                .frame(width: 46, alignment: .trailing)
-
-            Button { extract() } label: {
-                Text("提取")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 60, height: 32)
-                    .background(FnColor.blue, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Text(controller.totalText)
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(FnColor.meta)
+                    .frame(width: 46, alignment: .trailing)
             }
-            .buttonStyle(.plain)
-            .disabled(!ready || busy)
-            .opacity((!ready || busy) ? 0.45 : 1)
+
+            // 第二行：微调按钮 + 提取
+            HStack(spacing: 8) {
+                stepButton("−1秒") { step(-1) }
+                stepButton("−1帧") { step(-Self.frameStep) }
+                stepButton("+1帧") { step(Self.frameStep) }
+                stepButton("+1秒") { step(1) }
+                Spacer(minLength: 0)
+                Button { extract() } label: {
+                    Text("提取")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 66, height: 32)
+                        .background(FnColor.blue, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!ready || busy)
+                .opacity((!ready || busy) ? 0.45 : 1)
+            }
         }
         .padding(.horizontal, 12)
-        .padding(.top, 14)
+        .padding(.top, 12)
+        .onReceive(timer) { _ in flushSeek() }
+    }
+
+    private func stepButton(_ title: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(ready ? FnColor.ink : FnColor.meta)
+                .frame(width: 52, height: 28)
+                .background(Color(hex: 0xEFF3F9), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(!ready)
+        .opacity(ready ? 1 : 0.5)
     }
 
     // MARK: - 动作
@@ -214,6 +320,52 @@ struct CoverPickView: View {
         for t in [0.25, 0.6, 1.2, 2.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + t) { aspectTick += 1 }
         }
+    }
+
+    // MARK: - 定位（拖动 / 微调）
+
+    /// 把播放器定位到 0…1 的某个位置。
+    /// settle = true 时会「播一小下再暂停」，保证解码器真的把这一帧画出来（暂停状态直接 seek 经常不刷新画面）。
+    private func seek(to pos: Double, settle: Bool) {
+        guard ready else { return }
+        let p = Float(min(max(pos, 0), 1))
+        controller.isUserSeeking = true
+        controller.player.position = p
+        seekBusy = true
+        guard settle else { return }
+        // settle：短暂播放 → 暂停 → 抓图
+        controller.player.play()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
+            controller.player.pause()
+            seekBusy = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                controller.isUserSeeking = false
+                capturePreview()
+            }
+        }
+    }
+
+    /// 定时器调用：把拖动中最新记录的目标值下发一次（节流），不会堆积请求
+    private func flushSeek() {
+        guard let t = queuedTarget, ready else { return }
+        guard !seekBusy else { return }
+        guard abs(t - controller.position) > 0.0015 else { return }
+        queuedTarget = nil
+        seekBusy = true
+        controller.player.position = Float(t)
+        // 给解码器一点时间响应，再允许下一次下发
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { seekBusy = false }
+    }
+
+    /// 微调：±1 秒 / ±1 帧
+    private func step(_ seconds: Double) {
+        let d = durationSeconds
+        guard ready, d > 0 else { return }
+        let cur = Double(controller.player.position) * d
+        let next = min(max(cur + seconds, 0), max(0, d - 0.04))
+        let pos = next / d
+        slider = pos
+        seek(to: pos, settle: true)
     }
 
     private func capturePreview() {

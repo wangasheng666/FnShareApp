@@ -48,6 +48,12 @@ struct BrowseView: View {
     private let navH: CGFloat = 101
     @State private var highlightPath: String?
     @State private var pendingFocus: String?
+    /// 从文件夹退回来时：先按这个文件所在位置把页码切过去，再高亮 + 滚到中间
+    @State private var keepFocusPage = false
+    /// 页码不变（同一页内）时，也用它强行触发一次「高亮 + 滚动居中」
+    @State private var focusTick = 0
+    /// 刚刚打开的视频 / 图片，退出时用来把卡片高亮并滚回来
+    @State private var lastOpenedPath: String?
 
     @State private var query = ""
     @State private var searching = false
@@ -222,11 +228,11 @@ struct BrowseView: View {
         )
         .navigationBarBackButtonHidden(true)
         .task(id: currentPath) { await load() }
-        .sheet(item: $playTarget) { t in
+        .sheet(item: $playTarget, onDismiss: { refocusLastOpened() }) { t in
             PlayerView(server: t.server, episodes: t.episodes, startIndex: t.start)
                 .environmentObject(model)
         }
-        .sheet(item: $previewItem) { item in
+        .sheet(item: $previewItem, onDismiss: { refocusLastOpened() }) { item in
             ImagePreview(server: server!, item: item, password: pwd)
         }
         .sheet(isPresented: conflictBinding) { conflictSheet }
@@ -551,24 +557,39 @@ struct BrowseView: View {
                 .onChange(of: topTick) { _, _ in
                     withAnimation { proxy.scrollTo("top", anchor: .top) }
                 }
-                // 前进 / 后退：立刻亮起来，同时滚到视窗中间；亮的时间稍短一点
-                .onChange(of: pageItems.map(\.path)) { _, _ in
-                    guard let p = pendingFocus else { return }
-                    guard pageItems.contains(where: { $0.path == p }) else { return }
-                    pendingFocus = nil
-                    withAnimation(.easeOut(duration: 0.12)) { highlightPath = p }
-                    withAnimation(.easeInOut(duration: 0.32)) {
-                        proxy.scrollTo(p, anchor: .center)
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                        withAnimation(.easeOut(duration: 0.25)) { highlightPath = nil }
-                    }
-                }
+                // 前进 / 后退 / 退出播放器、图片：立刻亮起来，同时滚到视窗中间；亮的时间稍短一点
+                .onChange(of: pageItems.map(\.path)) { _, _ in applyFocus(proxy) }
+                .onChange(of: focusTick) { _, _ in applyFocus(proxy) }
             }
         }
     }
 
     // MARK: 卡片
+
+    /// 高亮 + 滚动居中：从文件夹返回、从播放器/图片退出、翻页回来后都用这一套
+    private func applyFocus(_ proxy: ScrollViewProxy) {
+        guard let p = pendingFocus else { return }
+        guard pageItems.contains(where: { $0.path == p }) else { return }
+        pendingFocus = nil
+        withAnimation(.easeOut(duration: 0.12)) { highlightPath = p }
+        // 等这一帧布局完成再滚，避免刚切页时滚不到位
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            withAnimation(.easeInOut(duration: 0.32)) {
+                proxy.scrollTo(p, anchor: .center)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.95) {
+            withAnimation(.easeOut(duration: 0.25)) { highlightPath = nil }
+        }
+    }
+
+    /// 退出播放器 / 图片预览后：回到列表把这个文件高亮并滚到中间
+    private func refocusLastOpened() {
+        guard let p = lastOpenedPath else { return }
+        guard pageItems.contains(where: { $0.path == p }) else { return }
+        pendingFocus = p
+        focusTick &+= 1
+    }
 
     @ViewBuilder
     private func cell(_ item: FileItem) -> some View {
@@ -893,6 +914,12 @@ struct BrowseView: View {
             let list = try await SMBStore.shared.list(server: server, password: pwd, path: currentPath)
             all = FnUtils.sorted(list)
             all = ascending ? all : Array(all.reversed())
+            // 从子文件夹退回来：先算出那个文件夹在第几页，切过去再高亮，绝不跳回第一页
+            if keepFocusPage, let p = pendingFocus,
+               let idx = all.firstIndex(where: { $0.path == p }) {
+                page = idx / max(1, pageSize) + 1
+            }
+            keepFocusPage = false
             if page > totalPages { page = max(1, totalPages) }
         } catch {
             err = error.localizedDescription
@@ -916,18 +943,18 @@ struct BrowseView: View {
             dismiss()
             return
         }
-        // 记住"刚刚离开的那个文件夹"，回到上一层后把它滚到视窗中间并高亮
+        // 记住"刚刚离开的那个文件夹"，回到上一层后先切到它所在的页，再滚到视窗中间并高亮
         pendingFocus = currentPath
+        keepFocusPage = true
         forward.append(currentPath)
         stack.removeLast()
-        page = 1
     }
 
     private func goForward() {
         guard let next = forward.popLast() else { return }
         pendingFocus = next
+        keepFocusPage = true
         stack.append(next)
-        page = 1
     }
 
     private func open(_ item: FileItem) {
@@ -946,8 +973,10 @@ struct BrowseView: View {
             }
             let videos = shownList.filter { $0.isVideo }
             let idx = videos.firstIndex(where: { $0.path == item.path }) ?? 0
+            lastOpenedPath = item.path
             playTarget = PlayTarget(server: server!, episodes: videos, start: idx)
         } else if item.isImage {
+            lastOpenedPath = item.path
             previewItem = item
         }
     }
