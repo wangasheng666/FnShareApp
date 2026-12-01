@@ -186,6 +186,8 @@ struct PlayerView: View {
     @State private var started = false
     @State private var locked = false
     @State private var showControls = true
+    /// 锁屏后：整层控制条隐藏，只留一颗锁按钮；点画面再让锁按钮出现 / 消失
+    @State private var lockButtonVisible = true
     @State private var panel: PlayerPanel = .none
     @State private var subtitleOn = false
     @State private var subIndex = -1
@@ -199,7 +201,7 @@ struct PlayerView: View {
     @State private var bgAudio = true
     @State private var superDecode = true
     @State private var boostRate: Float?
-    /// 下拉退出 / 左右切集时画面的跟手位移
+    /// 上下滑动切集时画面的跟手位移
     @State private var dragOffset: CGSize = .zero
 
     init(server: ServerConfig, episodes: [FileItem], startIndex: Int) {
@@ -218,7 +220,11 @@ struct PlayerView: View {
                 .ignoresSafeArea()
                 .scaleEffect(videoScale)
                 .onTapGesture {
-                    guard !locked else { return }
+                    if locked {
+                        // 锁屏时不弹控制条，只让锁按钮出现 / 消失
+                        withAnimation(.easeInOut(duration: 0.18)) { lockButtonVisible.toggle() }
+                        return
+                    }
                     withAnimation(.easeInOut(duration: 0.18)) {
                         showControls.toggle()
                         panel = .none
@@ -238,19 +244,19 @@ struct PlayerView: View {
             if showControls && !locked {
                 leftRail
                 VStack(spacing: 0) {
-                    // 控制条显示时，只有顶部这条区域能下拉退出，避免误触
-                    topBar.simultaneousGesture(swipeGesture)
+                    topBar
                     if panel != .none { panelArea }
                     Spacer()
                     bottomBar
                 }
             }
 
-            if locked {
+            if locked && lockButtonVisible {
                 VStack {
                     Spacer()
                     Button {
                         locked = false
+                        lockButtonVisible = false
                         showControls = true
                     } label: {
                         Image(systemName: "lock.fill")
@@ -267,11 +273,11 @@ struct PlayerView: View {
                 ProgressView().tint(.white).scaleEffect(1.3)
             }
 
-            // 手势层（控制条隐藏 / 锁屏关闭时整屏生效）：下拉退出、左右滑切上一集下一集
+            // 手势层：只有「控制层隐藏、未锁屏」时整屏生效，上下滑动切换上一集 / 下一集
             if !showControls && !locked && panel == .none {
                 Color.clear
                     .contentShape(Rectangle())
-                    .gesture(swipeGesture)
+                    .gesture(switchGesture)
                     .onTapGesture {
                         withAnimation(.easeInOut(duration: 0.18)) { showControls = true }
                     }
@@ -288,10 +294,8 @@ struct PlayerView: View {
                     }, perform: {})
             }
         }
-        // 跟手：下拉时整页往下走并变暗，横滑时轻微跟随
-        .offset(x: dragOffset.width, y: max(0, dragOffset.height))
-        .scaleEffect(dragOffset.height > 0 ? max(0.92, 1 - dragOffset.height / 2600) : 1)
-        .opacity(dragOffset.height > 0 ? max(0.35, 1 - dragOffset.height / 900) : 1)
+        // 跟手：上下拖动时整页轻微跟随
+        .offset(y: dragOffset.height)
         .statusBarHidden(true)
         .task { startIfNeeded() }
         .onChange(of: controller.position) { _, newValue in
@@ -303,29 +307,28 @@ struct PlayerView: View {
         .onAppear { controller.setRate(rate) }
     }
 
-    // MARK: 手势（下拉退出 / 左右切集）
+    // MARK: 手势（上下滑动切换上一集 / 下一集，像短视频那样）
 
-    private var swipeGesture: some Gesture {
-        DragGesture(minimumDistance: 10)
+    private var switchGesture: some Gesture {
+        DragGesture(minimumDistance: 12)
             .onChanged { v in
-                let w = v.translation.width, h = v.translation.height
-                if abs(w) > abs(h) {
-                    dragOffset = CGSize(width: w * 0.32, height: 0)
-                } else {
-                    dragOffset = CGSize(width: 0, height: max(0, h))
-                }
+                let h = v.translation.height
+                // 只取纵向，拖动时整页跟着走一点点，手感更顺
+                dragOffset = CGSize(width: 0, height: h * 0.35)
             }
             .onEnded { v in
-                let w = v.translation.width, h = v.translation.height
-                let fastDown = v.predictedEndTranslation.height > 220
-                if abs(w) > abs(h) && abs(w) > 70 {
-                    if w < 0 { playNext() } else { playPrevious() }
-                    withAnimation(.easeOut(duration: 0.18)) { dragOffset = .zero }
-                } else if h > 120 || fastDown {
-                    controller.stop()
-                    dismiss()
+                let h = v.translation.height
+                let predicted = v.predictedEndTranslation.height
+                if h < -80 || predicted < -220 {
+                    // 上滑：下一集
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { dragOffset = .zero }
+                    playNext()
+                } else if h > 80 || predicted > 220 {
+                    // 下滑：上一集
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { dragOffset = .zero }
+                    playPrevious()
                 } else {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { dragOffset = .zero }
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) { dragOffset = .zero }
                 }
             }
     }
@@ -386,8 +389,12 @@ struct PlayerView: View {
                 model.toast("已切到流畅模式，重新进入播放器生效")
             }
             railButton(icon: "lock.fill", title: "锁屏") {
-                locked = true
-                showControls = false
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    locked = true
+                    showControls = false
+                    // 锁上后锁按钮一起隐藏，点画面才会再出现
+                    lockButtonVisible = false
+                }
             }
             railButton(icon: "arrow.down.circle", title: "下载") {
                 model.toast("iOS 端暂不支持离线缓存")
