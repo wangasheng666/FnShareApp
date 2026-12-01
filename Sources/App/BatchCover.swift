@@ -24,7 +24,6 @@ final class BatchCoverExtractor {
         canvas.isHidden = true
         // drawable 在调用线程（主线程）挂上，避免后台线程碰 UIKit
         player.drawable = canvas
-        player.volume = 0
 
         return await withCheckedContinuation { (cont: CheckedContinuation<Outcome, Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -70,7 +69,7 @@ final class BatchCoverExtractor {
         var lengthMs = 0
         let parseDeadline = Date().addingTimeInterval(8)
         while Date() < parseDeadline {
-            lengthMs = player.media?.length.intValue ?? 0
+            lengthMs = Int(player.media?.length.intValue ?? 0)
             if lengthMs > 0 { break }
             usleep(80_000)
         }
@@ -87,7 +86,7 @@ final class BatchCoverExtractor {
         var landed = false
         let seekDeadline = Date().addingTimeInterval(1.5)
         while Date() < seekDeadline {
-            let cur = player.time.intValue
+            let cur = Int(player.time.intValue)
             if cur > 0, abs(cur - wantMs) < 900 { landed = true; break }
             usleep(50_000)
         }
