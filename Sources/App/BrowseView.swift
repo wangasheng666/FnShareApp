@@ -84,8 +84,17 @@ struct BrowseView: View {
 
     @State private var frames: [String: CGRect] = [:]
     @State private var dragVisited: Set<String> = []
+    @State private var dragLastPoint: CGPoint?
     @State private var lastSwipe: CGFloat = 0
     @State private var topTick = 0
+
+    /// 更新 / 执行时的进度提示
+    @State private var syncVisible = false
+    @State private var syncValue: Double = 0
+    @State private var syncLabel = ""
+
+    /// 选中后长按空白区域的「复制 / 移动 / 删除」小弹窗
+    @State private var showBlankActions = false
 
     private var server: ServerConfig? { model.servers.first { $0.id == serverID } }
     private var pwd: String { server.map { model.password(for: $0) } ?? "" }
@@ -127,10 +136,10 @@ struct BrowseView: View {
                         // 卡片与导航条之间是「距离」：留出导航条高度 + 一段间距，
                         // 下拉栏展开时间距再加大，有被顶下去的感觉
                         .contentMargins(.top, navH + (menuOpen ? 34 : 10), for: .scrollContent)
-                        // 下拉栏先滑出来，间距晚 1.5 秒再开始变大
+                        // 下拉栏先滑出来，间距等 1.5 秒才开始变大，并用 2.5 秒缓慢过渡；收起同样 2.5 秒缓慢复位
                         .animation(menuOpen
-                                   ? .easeInOut(duration: 0.45).delay(1.5)
-                                   : .easeInOut(duration: 0.28),
+                                   ? .easeInOut(duration: 2.5).delay(1.5)
+                                   : .easeInOut(duration: 2.5),
                                    value: menuOpen)
 
                     VStack(spacing: 0) {
@@ -172,6 +181,30 @@ struct BrowseView: View {
                 EmptyView()
             }
 
+            if syncVisible {
+                VStack(spacing: 10) {
+                    Text(syncLabel)
+                        .font(.system(size: 13))
+                        .foregroundStyle(FnColor.ink)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .frame(width: 220)
+                    ProgressView(value: min(1, max(0, syncValue)))
+                        .progressViewStyle(.linear)
+                        .tint(FnColor.blueLight)
+                        .frame(width: 220)
+                    Text("\(Int(min(1, max(0, syncValue)) * 100))%")
+                        .font(.system(size: 12))
+                        .foregroundStyle(FnColor.meta)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 18)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: .black.opacity(0.18), radius: 16, y: 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .zIndex(20)
+            }
+
             if let t = model.toastText {
                 VStack { Spacer(); FnToast(text: t).padding(.bottom, 80) }
                     .allowsHitTesting(false)
@@ -211,6 +244,12 @@ struct BrowseView: View {
         .onChange(of: photoItem) { _, newValue in
             guard let newValue else { return }
             Task { await applyManualCover(newValue) }
+        }
+        .confirmationDialog("已选 \(selected.count) 项", isPresented: $showBlankActions, titleVisibility: .visible) {
+            Button("复制") { setClipboard(move: false) }
+            Button("移动") { setClipboard(move: true) }
+            Button("删除", role: .destructive) { showDeleteAllConfirm = true }
+            Button("取消", role: .cancel) {}
         }
         .confirmationDialog("全部删除选中的 \(selected.count) 项？删除后不可恢复",
                             isPresented: $showDeleteAllConfirm, titleVisibility: .visible) {
@@ -437,30 +476,42 @@ struct BrowseView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     Color.clear.frame(height: 0).id("top")
-                    LazyVGrid(columns: cols, spacing: 14) {
-                        ForEach(pageItems) { item in
-                            cell(item)
-                                .id(item.path)
-                                .background(
-                                    GeometryReader { g in
-                                        Color.clear
-                                            .onAppear { frames[item.path] = g.frame(in: .named("grid")) }
-                                            .onChange(of: g.frame(in: .named("grid"))) { _, new in
-                                                frames[item.path] = new
-                                            }
-                                    }
-                                )
+                    // 空白区域：已经选了文件时长按，弹出「复制 / 移动 / 删除」
+                    // 用 ZStack 垫在卡片下面，卡片自己的手势照旧优先
+                    ZStack {
+                        Color.clear
+                            .frame(maxWidth: .infinity, minHeight: 320)
+                            .contentShape(Rectangle())
+                            .onLongPressGesture(minimumDuration: 0.35) {
+                                if selectMode && !selected.isEmpty { showBlankActions = true }
+                            }
+                        LazyVGrid(columns: cols, spacing: 14) {
+                            ForEach(pageItems) { item in
+                                cell(item)
+                                    .id(item.path)
+                                    .background(
+                                        GeometryReader { g in
+                                            Color.clear
+                                                .onAppear { frames[item.path] = g.frame(in: .named("grid")) }
+                                                .onChange(of: g.frame(in: .named("grid"))) { _, new in
+                                                    frames[item.path] = new
+                                                }
+                                        }
+                                    )
+                            }
                         }
+                        .padding(.horizontal, 10)
+                        .padding(.top, 0)
+                        .coordinateSpace(name: "grid")
+                        .simultaneousGesture(dragSelectGesture)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.top, 0)
-                    .coordinateSpace(name: "grid")
-                    .simultaneousGesture(dragSelectGesture)
 
                     if !searchOpen { pager.padding(.bottom, 44) }
                 }
                 .refreshable { await load() }
                 .scrollIndicators(.hidden)
+                // 选择模式下禁止页面跟着手指滚，否则滑动框选时会漏掉下面的文件
+                .scrollDisabled(selectMode)
                 // 内容一直画到屏幕最底下，底部不会再露出一条白色区域
                 .ignoresSafeArea(edges: .bottom)
                 .safeAreaPadding(.bottom, 30)
@@ -471,21 +522,17 @@ struct BrowseView: View {
                 .onChange(of: topTick) { _, _ in
                     withAnimation { proxy.scrollTo("top", anchor: .top) }
                 }
-                // 前进 / 后退：先把那个文件夹滚到视窗中间，再亮一下（网页的卡片高亮效果）
+                // 前进 / 后退：立刻亮起来，同时滚到视窗中间；亮的时间稍短一点
                 .onChange(of: pageItems.map(\.path)) { _, _ in
                     guard let p = pendingFocus else { return }
                     guard pageItems.contains(where: { $0.path == p }) else { return }
                     pendingFocus = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        withAnimation(.easeInOut(duration: 0.35)) {
-                            proxy.scrollTo(p, anchor: .center)
-                        }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                            withAnimation(.easeOut(duration: 0.18)) { highlightPath = p }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                                withAnimation(.easeOut(duration: 0.45)) { highlightPath = nil }
-                            }
-                        }
+                    withAnimation(.easeOut(duration: 0.12)) { highlightPath = p }
+                    withAnimation(.easeInOut(duration: 0.32)) {
+                        proxy.scrollTo(p, anchor: .center)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                        withAnimation(.easeOut(duration: 0.25)) { highlightPath = nil }
                     }
                 }
             }
@@ -538,18 +585,31 @@ struct BrowseView: View {
     }
 
     private var dragSelectGesture: some Gesture {
-        DragGesture(minimumDistance: 4)
+        // 像相册那样：手指划过的每一格都选中；沿轨迹插值取点，划得再快也不漏
+        DragGesture(minimumDistance: 2)
             .onChanged { v in
                 guard selectMode else { return }
-                let p = v.location
-                if let hit = frames.first(where: { $0.value.contains(p) })?.key {
-                    if !dragVisited.contains(hit) {
-                        dragVisited.insert(hit)
-                        if selected.contains(hit) { selected.remove(hit) } else { selected.insert(hit) }
+                let from = dragLastPoint ?? v.location
+                let to = v.location
+                let dist = hypot(to.x - from.x, to.y - from.y)
+                let steps = max(1, Int(dist / 12) + 1)
+                for i in 1...steps {
+                    let t = CGFloat(i) / CGFloat(steps)
+                    let p = CGPoint(x: from.x + (to.x - from.x) * t,
+                                    y: from.y + (to.y - from.y) * t)
+                    if let hit = frames.first(where: { $0.value.contains(p) })?.key {
+                        if !dragVisited.contains(hit) {
+                            dragVisited.insert(hit)
+                            selected.insert(hit)
+                        }
                     }
                 }
+                dragLastPoint = to
             }
-            .onEnded { _ in dragVisited.removeAll() }
+            .onEnded { _ in
+                dragLastPoint = nil
+                dragVisited.removeAll()
+            }
     }
 
     private var swipeGesture: some Gesture {
@@ -570,30 +630,40 @@ struct BrowseView: View {
 
     // MARK: 分页（首页 / 上一页 / 页码 / 下一页 / 末页）
 
+    private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+
+    /// 手机端一排太长会顶到屏幕两边，所以只放 3 个页码（当前页居中，两端用 … 补）；
+    /// 平板屏幕宽，保留原来多页码的排法
     private var pageNumbers: [Int] {
         let tp = totalPages
-        if tp <= 7 { return Array(1...tp) }
-        var out: [Int] = []
-        let lo = max(1, page - 2)
-        let hi = min(tp, page + 2)
-        for i in lo...hi { out.append(i) }
-        return out
+        if isPad {
+            if tp <= 7 { return Array(1...tp) }
+            var out: [Int] = []
+            let lo = max(1, page - 2)
+            let hi = min(tp, page + 2)
+            for i in lo...hi { out.append(i) }
+            return out
+        }
+        if tp <= 3 { return Array(1...tp) }
+        let cur = min(max(page, 2), tp - 1)
+        return [cur - 1, cur, cur + 1]
     }
 
     private var pager: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: isPad ? 6 : 4) {
             pageBtn("首页", enabled: page > 1) { page = 1 }
             pageBtn("上一页", enabled: page > 1) { page = max(1, page - 1) }
 
-            if totalPages > 7 && pageNumbers.first! > 2 {
+            if let f = pageNumbers.first, f > 1 {
                 Text("…").font(.system(size: 13)).foregroundStyle(FnColor.meta)
             }
             ForEach(pageNumbers, id: \.self) { n in
                 Button { page = n } label: {
                     Text("\(n)")
                         .font(.system(size: 13))
+                        .lineLimit(1)
                         .foregroundStyle(n == page ? .white : FnColor.ink)
-                        .frame(minWidth: 30, minHeight: 30)
+                        .frame(minWidth: isPad ? 30 : 26, minHeight: isPad ? 30 : 28)
                         .background(n == page ? FnColor.blueLight : Color.white,
                                     in: RoundedRectangle(cornerRadius: 6))
                         .overlay(RoundedRectangle(cornerRadius: 6)
@@ -601,14 +671,14 @@ struct BrowseView: View {
                 }
                 .buttonStyle(.plain)
             }
-            if totalPages > 7 && pageNumbers.last! < totalPages - 1 {
+            if let l = pageNumbers.last, l < totalPages {
                 Text("…").font(.system(size: 13)).foregroundStyle(FnColor.meta)
             }
 
             pageBtn("下一页", enabled: page < totalPages) { page = min(totalPages, page + 1) }
             pageBtn("末页", enabled: page < totalPages) { page = totalPages }
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, isPad ? 6 : 2)
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity)
     }
@@ -616,10 +686,12 @@ struct BrowseView: View {
     private func pageBtn(_ title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 13))
+                .font(.system(size: isPad ? 13 : 12))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
                 .foregroundStyle(enabled ? FnColor.blueLight : Color(hex: 0xB9C0CC))
-                .padding(.horizontal, 8)
-                .frame(minHeight: 30)
+                .padding(.horizontal, isPad ? 8 : 5)
+                .frame(minHeight: isPad ? 30 : 28)
                 .background(Color.white, in: RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6)
                     .stroke(enabled ? FnColor.blueLight : Color(hex: 0xDDE1E7), lineWidth: 1))
@@ -1020,8 +1092,16 @@ struct BrowseView: View {
     private func preparePlan() async {
         guard let server else { return }
         syncing = true
-        model.toast("正在统计备份差异…")
-        let p = await CoverStore.shared.makePlan(server: server, password: pwd, subPath: currentPath)
+        syncValue = 0
+        syncLabel = "正在统计备份差异…"
+        syncVisible = true
+        let p = await CoverStore.shared.makePlan(server: server, password: pwd, subPath: currentPath) { v, s in
+            DispatchQueue.main.async {
+                self.syncValue = v
+                self.syncLabel = s
+            }
+        }
+        syncVisible = false
         plan = p
         showPlan = true
         syncing = false
@@ -1031,7 +1111,16 @@ struct BrowseView: View {
         guard let server, let plan else { return }
         showPlan = false
         syncing = true
-        let r = await CoverStore.shared.applyPlan(server: server, password: pwd, plan: plan)
+        syncValue = 0
+        syncLabel = "正在执行…"
+        syncVisible = true
+        let r = await CoverStore.shared.applyPlan(server: server, password: pwd, plan: plan) { v, s in
+            DispatchQueue.main.async {
+                self.syncValue = v
+                self.syncLabel = s
+            }
+        }
+        syncVisible = false
         syncing = false
         model.toast("更新完成：删 \(r.deleted)，补 \(r.added)，杂图 \(plan.junk.count)")
         self.plan = nil

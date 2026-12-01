@@ -425,10 +425,18 @@ struct FnFileCard: View {
                     Image(systemName: "folder.fill")
                         .font(.system(size: 46))
                         .foregroundStyle(FnColor.orange)
-                } else if item.isVideo && loaded {
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 30))
-                        .foregroundStyle(Color(hex: 0xC6CCD8))
+                } else if item.isVideo {
+                    // 没有封面（或还在加载）时给一张默认占位图，不再是空白灰块
+                    VStack(spacing: 6) {
+                        Image(systemName: "play.rectangle.fill")
+                            .font(.system(size: compactVideo ? 26 : 34))
+                            .foregroundStyle(Color(hex: 0xC6CCD8))
+                        if !compactVideo {
+                            Text("暂无封面")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color(hex: 0xB9C0CC))
+                        }
+                    }
                 } else {
                     EmptyView()
                 }
@@ -543,24 +551,29 @@ struct FnMenuPanel: View {
     }
 
     private func panelButton(_ item: FnMenuItem) -> some View {
-        Button(action: item.action) {
+        let isBlue = item.style == .blue && !item.disabled
+        let off = item.disabled
+        return Button(action: item.action) {
             Text(item.title)
                 .font(.system(size: 11))
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
-                .foregroundStyle(item.style == .blue ? Color.white : FnColor.blueLight)
+                // 禁用态：灰字 + 灰底 + 灰边，一眼能看出「暂时不能点」
+                .foregroundStyle(off ? Color(hex: 0x9AA3AE) : (isBlue ? Color.white : FnColor.blueLight))
                 .frame(maxWidth: .infinity)
                 .frame(height: 28)
-                .background(item.style == .blue ? FnColor.blueLight : Color.white,
+                .background(off ? Color(hex: 0xE6E8EC)
+                                : (isBlue ? FnColor.blueLight : Color.white),
                             in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .stroke(item.style == .blue ? Color.clear : FnColor.blueLight, lineWidth: 1)
+                        .stroke(off ? Color(hex: 0xC7CCD4) : (isBlue ? Color.clear : FnColor.blueLight),
+                                lineWidth: 1)
                 )
         }
         .buttonStyle(.plain)
-        .disabled(item.disabled)
-        .opacity(item.disabled ? 0.45 : 1)
+        .disabled(off)
+        .opacity(off ? 1 : 1)
     }
 }
 

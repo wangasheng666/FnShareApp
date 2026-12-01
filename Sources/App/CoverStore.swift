@@ -169,13 +169,19 @@ final class CoverStore {
     }
 
     /// 扫描 SMB 一棵子树（限制深度/数量），收集需要备份的文件名 -> 大小
-    func scanRemote(server: ServerConfig, password: String, subPath: String) async -> [String: Int64] {
+    /// progress：0…1 的进度 + 当前正在做的动作文字
+    func scanRemote(server: ServerConfig, password: String, subPath: String,
+                    progress: ((Double, String) -> Void)? = nil) async -> [String: Int64] {
         var out: [String: Int64] = [:]
         var queue: [(String, Int)] = [(subPath, 0)]
         var visited = 0
-        while !queue.isEmpty && visited < 200 {
+        let cap = 200
+        progress?(0.02, "开始扫描共享目录…")
+        while !queue.isEmpty && visited < cap {
             let (cur, depth) = queue.removeFirst()
             visited += 1
+            progress?(min(0.9, Double(visited) / Double(cap)),
+                      "正在扫描：\(FnUtils.fileName(cur).isEmpty ? cur : FnUtils.fileName(cur))（第 \(visited) 个目录）")
             guard let list = try? await SMBStore.shared.list(server: server, password: password, path: cur) else { continue }
             for it in list {
                 if it.isDirectory {
@@ -185,12 +191,14 @@ final class CoverStore {
                 }
             }
         }
+        progress?(0.92, "正在比对本地备份…")
         return out
     }
 
-    func makePlan(server: ServerConfig, password: String, subPath: String) async -> SyncPlan {
+    func makePlan(server: ServerConfig, password: String, subPath: String,
+                  progress: ((Double, String) -> Void)? = nil) async -> SyncPlan {
         var plan = SyncPlan()
-        let remote = await scanRemote(server: server, password: password, subPath: subPath)
+        let remote = await scanRemote(server: server, password: password, subPath: subPath, progress: progress)
         let local = listLocalFiles(share: server.share, subPath: subPath)
         for (p, size) in remote {
             if local.isEmpty || !local.contains(p) {
@@ -228,6 +236,7 @@ final class CoverStore {
         plan.extra.sort()
         plan.mismatch.sort()
         plan.junk.sort()
+        progress?(1.0, "统计完成")
         return plan
     }
 
@@ -238,20 +247,29 @@ final class CoverStore {
     private func namespace(_ name: String) -> Bool { MediaKind.isCoverName(name) }
 
     /// 执行同步
-    func applyPlan(server: ServerConfig, password: String, plan: SyncPlan) async -> (deleted: Int, added: Int) {
+    func applyPlan(server: ServerConfig, password: String, plan: SyncPlan,
+                   progress: ((Double, String) -> Void)? = nil) async -> (deleted: Int, added: Int) {
         var deleted = 0
         var added = 0
+        let total = max(1, plan.extra.count + plan.junk.count + plan.mismatch.count + plan.missing.count)
+        var done = 0
+        progress?(0.0, "开始执行…")
         for p in plan.extra + plan.junk {
             remove(share: server.share, path: p)
             deleted += 1
+            done += 1
+            progress?(Double(done) / Double(total), "正在删除多余文件 \(done)/\(total)")
         }
         for p in plan.mismatch + plan.missing {
             if let data = try? await SMBStore.shared.readData(server: server, password: password, path: p, maxSize: 12 * 1024 * 1024) {
                 save(data, share: server.share, path: p)
                 added += 1
             }
+            done += 1
+            progress?(Double(done) / Double(total), "正在补齐文件 \(done)/\(total)")
         }
         pruneEmptyDirs()
+        progress?(1.0, "执行完成")
         return (deleted, added)
     }
 

@@ -48,28 +48,24 @@ struct HomeView: View {
                         .ignoresSafeArea(edges: .bottom)
                         .safeAreaPadding(.bottom, 20)
                         .contentMargins(.top, navH + (showFuncBar ? 34 : 10), for: .scrollContent)
-                        // 下拉栏先滑出来，间距晚 1.5 秒再开始变大，不会一上来就弹开
+                        // 下拉栏先滑出来，间距等 1.5 秒才开始变大，并用 2.5 秒缓慢过渡；收起同样 2.5 秒缓慢复位
                         .animation(showFuncBar
-                                   ? .easeInOut(duration: 0.45).delay(1.5)
-                                   : .easeInOut(duration: 0.28),
+                                   ? .easeInOut(duration: 2.5).delay(1.5)
+                                   : .easeInOut(duration: 2.5),
                                    value: showFuncBar)
                         .onChange(of: topTick) { _, _ in
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         }
-                        // 从共享目录返回首页：把那个共享卡片滚到视窗中间并亮一下（和子文件夹一样）
+                        // 从共享目录返回首页：立刻亮起来，同时把那个共享卡片滚到视窗中间
                         .onChange(of: path.count) { _, newValue in
                             guard newValue == 0,
                                   let sid = model.homeForward.last?.serverID else { return }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                                withAnimation(.easeInOut(duration: 0.35)) {
-                                    proxy.scrollTo(sid, anchor: .center)
-                                }
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                                    withAnimation(.easeOut(duration: 0.18)) { highlightServer = sid }
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
-                                        withAnimation(.easeOut(duration: 0.45)) { highlightServer = nil }
-                                    }
-                                }
+                            withAnimation(.easeOut(duration: 0.12)) { highlightServer = sid }
+                            withAnimation(.easeInOut(duration: 0.32)) {
+                                proxy.scrollTo(sid, anchor: .center)
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                                withAnimation(.easeOut(duration: 0.25)) { highlightServer = nil }
                             }
                         }
                     }
