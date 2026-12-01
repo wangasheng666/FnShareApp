@@ -13,17 +13,20 @@ final class BatchCoverExtractor {
         var failedNames: [String] = []
     }
 
-    /// VLC 抽帧必须有 video output 才能出图，这里用一个 1×1 的隐形画布挂着
-    private let canvas = UIView(frame: CGRect(x: 0, y: 0, width: 2, height: 2))
-    private let player = VLCMediaPlayer()
+    /// VLC 抽帧必须有 video output 才能出图，这里用一个隐形画布挂着
+    private let canvas = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
 
-    /// 进度回调：已处理数 / 总数 / 当前视频名
+    /// 抽帧失败 / 抽完都统一停掉，避免多个媒体对象堆着把内存吃爆
+    private var player: VLCMediaPlayer?
+
     func run(server: ServerConfig, password: String, videos: [FileItem], second: Int,
              progress: @escaping (Int, Int, String) -> Void) async -> Outcome {
+        // drawable 在主线程挂上，避免后台线程碰 UIKit
+        let p = VLCMediaPlayer()
         canvas.backgroundColor = .black
         canvas.isHidden = true
-        // drawable 在调用线程（主线程）挂上，避免后台线程碰 UIKit
-        player.drawable = canvas
+        p.drawable = canvas
+        player = p
 
         return await withCheckedContinuation { (cont: CheckedContinuation<Outcome, Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -33,15 +36,25 @@ final class BatchCoverExtractor {
 
                 for (i, video) in videos.enumerated() {
                     progress(i, total, video.name)
-                    if self.grab(server: server, password: password, video: video,
-                                 second: second, tmp: tmp) {
+                    // 每个视频单独一个自动释放池：大图处理完立刻回收，防止连着抽几张就闪退
+                    let ok: Bool = autoreleasepool {
+                        self.grab(server: server, password: password, video: video,
+                                  second: second, tmp: tmp)
+                    }
+                    if ok {
                         out.ok += 1
                     } else {
                         out.failed += 1
                         out.failedNames.append(video.name)
                     }
+                    // 给 VLC 一点时间彻底释放上一个文件句柄
+                    Thread.sleep(forTimeInterval: 0.15)
                 }
-                self.player.stop()
+
+                self.player?.stop()
+                self.player?.media = nil
+                self.player?.drawable = nil
+                self.player = nil
                 cont.resume(returning: out)
             }
         }
@@ -50,68 +63,76 @@ final class BatchCoverExtractor {
     /// 抽一个视频的某一秒，成功返回 true（图片已写进本地备份镜像）
     private func grab(server: ServerConfig, password: String, video: FileItem,
                       second: Int, tmp: String) -> Bool {
-        guard let url = FnUtils.smbURL(server: server, path: video.path, password: password) else {
+        guard let p = player,
+              let url = FnUtils.smbURL(server: server, path: video.path, password: password) else {
             return false
         }
-        // 每个视频开始前清掉上一次的临时图，避免抽帧失败时读到上一个视频的画面
         try? FileManager.default.removeItem(atPath: tmp)
-        player.stop()
+        p.stop()
+        p.media = nil
+
         let media = VLCMedia(url: url)
-        // 只抽一帧，缓存给小、关音频，定位才快
         media.addOption(":network-caching=320")
         media.addOption(":file-caching=320")
         media.addOption(":no-audio")
         media.addOption(":no-video-title-show")
-        player.media = media
-        player.play()
+        p.media = media
+        p.play()
 
-        // 等时长解析出来（最多 8 秒）
+        // 等时长解析出来（最多 6 秒）
         var lengthMs = 0
-        let parseDeadline = Date().addingTimeInterval(8)
+        let parseDeadline = Date().addingTimeInterval(6)
         while Date() < parseDeadline {
-            lengthMs = Int(player.media?.length.intValue ?? 0)
+            lengthMs = Int(p.media?.length.intValue ?? 0)
             if lengthMs > 0 { break }
-            usleep(80_000)
+            usleep(100_000)
         }
         guard lengthMs > 0 else {
-            player.stop()
+            p.stop()
+            p.media = nil
             return false
         }
 
         // 目标时间点：精确到秒；视频太短就退到结束前 0.3 秒
         let wantMs = min(max(0, second * 1000), max(0, lengthMs - 300))
-        player.position = Float(Double(wantMs) / Double(lengthMs))
+        p.position = Float(Double(wantMs) / Double(lengthMs))
 
-        // 让解码器真的把这一帧解出来
-        var landed = false
-        let seekDeadline = Date().addingTimeInterval(1.5)
+        // 等画面落到目标附近，最多 1.2 秒
+        let seekDeadline = Date().addingTimeInterval(1.2)
         while Date() < seekDeadline {
-            let cur = Int(player.time.intValue)
-            if cur > 0, abs(cur - wantMs) < 900 { landed = true; break }
-            usleep(50_000)
+            let cur = Int(p.time.intValue)
+            if cur > 0, abs(cur - wantMs) < 900 { break }
+            usleep(40_000)
         }
-        player.play()
-        usleep(landed ? 260_000 : 420_000)
-        player.pause()
-        usleep(60_000)
+        p.play()
+        usleep(280_000)
+        p.pause()
+        usleep(80_000)
 
         // 原始尺寸出图（width/height 传 0 = 视频自己的比例和分辨率）
-        var imgData: Data?
+        var finalData: Data?
         for attempt in 0..<2 {
-            if fnSnapshotFrame(player, to: tmp), let data = fnWaitImageData(tmp) {
-                imgData = data
-                break
+            try? FileManager.default.removeItem(atPath: tmp)
+            if fnSnapshotFrame(p, to: tmp), let raw = fnReadStableImage(tmp) {
+                // 关键：VLC 写 JPG 是异步的，可能只写了一半就被读到，
+                // 那样存进「文件」里就是打不开的残缺图 / 占位图。
+                // 这里统一解码成 UIImage 再重新编码一遍，保证落盘的是完整文件。
+                if let img = UIImage(data: raw), img.size.width > 1, img.size.height > 1,
+                   let good = img.jpegData(compressionQuality: 0.92) {
+                    finalData = good
+                    break
+                }
             }
             if attempt == 0 {
-                try? FileManager.default.removeItem(atPath: tmp)
-                player.play()
+                p.play()
                 usleep(320_000)
-                player.pause()
+                p.pause()
                 usleep(80_000)
             }
         }
-        defer { player.stop() }
-        guard let data = imgData, UIImage(data: data) != nil else { return false }
+        p.stop()
+        p.media = nil
+        guard let data = finalData else { return false }
 
         // 存到 备份/共享名/<原目录>/图片/<视频同名>.jpg（同名直接覆盖）
         let dir = FnUtils.parentPath(video.path)
@@ -123,17 +144,25 @@ final class BatchCoverExtractor {
     }
 }
 
-/// 等快照文件写出并读到原始数据（最多 2.5 秒）
-func fnWaitImageData(_ path: String, timeout: Double = 2.5) -> Data? {
+/// 等图片文件写完：连续两次读到的文件大小一致才算稳定（最多 3 秒）
+func fnReadStableImage(_ path: String, timeout: Double = 3.0) -> Data? {
     let fm = FileManager.default
     let end = Date().addingTimeInterval(timeout)
+    var lastSize = -1
     while Date() < end {
-        if fm.fileExists(atPath: path),
-           let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-           data.count > 1024 {
-            return data
+        let attrs = try? fm.attributesOfItem(atPath: path)
+        let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        if size > 1024 {
+            if size == lastSize {
+                // 大小稳定了，再给 60ms 收尾，然后读一次
+                Thread.sleep(forTimeInterval: 0.06)
+                if let data = try? Data(contentsOf: URL(fileURLWithPath: path)), data.count == size {
+                    return data
+                }
+            }
+            lastSize = size
         }
-        Thread.sleep(forTimeInterval: 0.05)
+        Thread.sleep(forTimeInterval: 0.12)
     }
     return nil
 }
