@@ -48,10 +48,10 @@ struct HomeView: View {
                         .ignoresSafeArea(edges: .bottom)
                         .safeAreaPadding(.bottom, 20)
                         .contentMargins(.top, navH + (showFuncBar ? 52 : 10), for: .scrollContent)
-                        // 下拉栏滑出与卡片间距同时开始、同时结束（都用 2.5 秒）；收起也用 2.5 秒同步复位
+                        // 下拉栏滑动与卡片间距是同一个 1 秒过渡：点按钮就开始，一起开始一起停，收起也 1 秒
                         .animation(showFuncBar
-                                   ? .easeInOut(duration: 2.5)
-                                   : .easeInOut(duration: 2.5),
+                                   ? .easeInOut(duration: 1.0)
+                                   : .easeInOut(duration: 1.0),
                                    value: showFuncBar)
                         .onChange(of: topTick) { _, _ in
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
@@ -70,12 +70,13 @@ struct HomeView: View {
                         }
                     }
 
-                    if showFuncBar {
-                        FnMenuPanel(items: funcItems)
-                            .padding(.top, navH)
-                            .transition(.move(edge: .top))
-                            .zIndex(2)
-                    }
+                    // 下拉栏常驻在导航条正下方：收起时整块藏在白色导航条后面，
+                    // 展开时用位移滑出来 —— 和下面卡片间距是同一个 1 秒过渡，一起开始一起停
+                    FnMenuPanel(items: funcItems)
+                        .padding(.top, navH)
+                        .offset(y: showFuncBar ? 0 : -menuPanelHeight)
+                        .allowsHitTesting(showFuncBar)
+                        .zIndex(2)
 
                     header
                         .background(
@@ -111,7 +112,7 @@ struct HomeView: View {
                     .allowsHitTesting(false)
                 }
             }
-            .animation(.easeInOut(duration: 2.5), value: showFuncBar)
+            .animation(.easeInOut(duration: 1.0), value: showFuncBar)
             .animation(.easeOut(duration: 0.26), value: sidebarOpen)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 42)
@@ -149,6 +150,12 @@ struct HomeView: View {
     private func openSidebar() { sidebarOpen = true }
     private func closeSidebar() { sidebarOpen = false }
 
+    /// 下拉栏整块高度（收起时靠它把面板整块藏到白色导航条后面）
+    private var menuPanelHeight: CGFloat {
+        let rows = max(1, (funcItems.count + 3) / 4)
+        return CGFloat(rows) * 28 + CGFloat(max(0, rows - 1)) * 6 + 16
+    }
+
     /// 首页「前进」：回到刚刚退出来的那个 SMB 目录
     private func goForwardFromHome() {
         guard let r = model.homeForward.popLast() else { return }
@@ -184,7 +191,7 @@ struct HomeView: View {
             // 第一行：网页版搜索条整体贴右、左边留空 —— 这里放一个图标先占位
             HStack(spacing: 8) {
                 Button {
-                    withAnimation(.easeInOut(duration: 2.5)) { showFuncBar.toggle() }
+                    withAnimation(.easeInOut(duration: 1.0)) { showFuncBar.toggle() }
                 } label: {
                     Image(systemName: "internaldrive.fill")
                         .font(.system(size: 15))
@@ -215,7 +222,7 @@ struct HomeView: View {
                 Spacer(minLength: 0)
 
                 FnMoreChip {
-                    withAnimation(.easeInOut(duration: 2.5)) { showFuncBar.toggle() }
+                    withAnimation(.easeInOut(duration: 1.0)) { showFuncBar.toggle() }
                 }
             }
             .padding(.leading, 10)

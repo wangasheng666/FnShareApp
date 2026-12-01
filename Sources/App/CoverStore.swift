@@ -130,8 +130,9 @@ final class CoverStore {
                 return img
             }
         }
-        // 最后退回本目录的 封面.jpg
-        return await folderCover(server: server, password: password, folderPath: dir, nameKey: nameKey + "@dir")
+        // 严格只认「同目录 图片/ 里与视频同名的图」：找不到就返回 nil，
+        // 让卡片显示灰色播放框占位图（不再拿本目录 封面.jpg 或别的图顶替）
+        return nil
     }
 
     /// 普通图片：优先本地
