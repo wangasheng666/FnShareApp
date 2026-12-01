@@ -219,27 +219,13 @@ struct PlayerView: View {
             VLCVideoView(player: controller.player)
                 .ignoresSafeArea()
                 .scaleEffect(videoScale)
-                .onTapGesture {
-                    if locked {
-                        // 锁屏时不弹控制条，只让锁按钮出现 / 消失
-                        withAnimation(.easeInOut(duration: 0.18)) { lockButtonVisible.toggle() }
-                        return
-                    }
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        showControls.toggle()
-                        panel = .none
-                    }
-                }
-                .onLongPressGesture(minimumDuration: 0.4, pressing: { pressing in
-                    guard longPressBoost else { return }
-                    if pressing {
-                        boostRate = rate
-                        controller.setRate(2)
-                    } else if let old = boostRate {
-                        controller.setRate(old)
-                        boostRate = nil
-                    }
-                }, perform: {})
+
+            // 交互层：整屏铺满，永远压在画面之上、控制条之下
+            // 单击 = 显隐控制层（锁屏时显隐锁按钮）；控制层隐藏时上下滑动 = 切上一集 / 下一集
+            Color.clear
+                .contentShape(Rectangle())
+                .gesture(playGesture)
+                .simultaneousGesture(boostGesture)
 
             if showControls && !locked {
                 leftRail
@@ -272,27 +258,6 @@ struct PlayerView: View {
             if controller.stateText == "缓冲中" || controller.stateText == "正在打开" {
                 ProgressView().tint(.white).scaleEffect(1.3)
             }
-
-            // 手势层：只有「控制层隐藏、未锁屏」时整屏生效，上下滑动切换上一集 / 下一集
-            if !showControls && !locked && panel == .none {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .gesture(switchGesture)
-                    .onTapGesture {
-                        withAnimation(.easeInOut(duration: 0.18)) { showControls = true }
-                    }
-                    // 隐藏控制条时也保留「长按倍速」，不让手势层吃掉它
-                    .onLongPressGesture(minimumDuration: 0.4, pressing: { pressing in
-                        guard longPressBoost else { return }
-                        if pressing {
-                            boostRate = rate
-                            controller.setRate(2)
-                        } else if let old = boostRate {
-                            controller.setRate(old)
-                            boostRate = nil
-                        }
-                    }, perform: {})
-            }
         }
         // 跟手：上下拖动时整页轻微跟随
         .offset(y: dragOffset.height)
@@ -307,30 +272,65 @@ struct PlayerView: View {
         .onAppear { controller.setRate(rate) }
     }
 
-    // MARK: 手势（上下滑动切换上一集 / 下一集，像短视频那样）
+    // MARK: 手势（单击显隐控制层 / 上下滑动切换上一集下一集，像短视频那样）
 
-    private var switchGesture: some Gesture {
-        DragGesture(minimumDistance: 12)
+    /// 一个手势同时管「单击」和「上下滑」：
+    /// minimumDistance 用 0，位移小于 12 就当单击，避免两套手势互相抢导致点击没反应
+    private var playGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
             .onChanged { v in
-                let h = v.translation.height
-                // 只取纵向，拖动时整页跟着走一点点，手感更顺
-                dragOffset = CGSize(width: 0, height: h * 0.35)
+                guard !showControls, !locked else { return }
+                dragOffset = CGSize(width: 0, height: v.translation.height * 0.35)
             }
             .onEnded { v in
                 let h = v.translation.height
+                let w = v.translation.width
+                let moved = max(abs(h), abs(w)) > 12
+
+                if !moved {
+                    // 单击画面
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        if locked {
+                            lockButtonVisible.toggle()
+                        } else {
+                            showControls.toggle()
+                            panel = .none
+                        }
+                    }
+                    dragOffset = .zero
+                    return
+                }
+
+                // 拖动：只有「控制层隐藏且未锁屏」才允许上下切换
+                guard !showControls, !locked else {
+                    withAnimation(.easeOut(duration: 0.15)) { dragOffset = .zero }
+                    return
+                }
+
                 let predicted = v.predictedEndTranslation.height
                 if h < -80 || predicted < -220 {
-                    // 上滑：下一集
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { dragOffset = .zero }
                     playNext()
                 } else if h > 80 || predicted > 220 {
-                    // 下滑：上一集
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { dragOffset = .zero }
                     playPrevious()
-                } else {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) { dragOffset = .zero }
                 }
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { dragOffset = .zero }
             }
+    }
+
+    /// 长按倍速（与上滑手势并行识别）
+    private var boostGesture: some Gesture {
+        LongPressGesture(minimumDuration: 0.4, maximumDistance: 20, pressing: { pressing in
+            guard longPressBoost else { return }
+            if pressing {
+                if boostRate == nil {
+                    boostRate = rate
+                    controller.setRate(2)
+                }
+            } else if let old = boostRate {
+                controller.setRate(old)
+                boostRate = nil
+            }
+        })
     }
 
     private func playPrevious() {
