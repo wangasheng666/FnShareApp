@@ -317,20 +317,20 @@ struct PlayerView: View {
             }
     }
 
-    /// 长按倍速（与上滑手势并行识别）
+    /// 长按倍速（与上滑手势并行识别，按住 0.4 秒切 2 倍速，松手还原）
     private var boostGesture: some Gesture {
-        LongPressGesture(minimumDuration: 0.4, maximumDistance: 20, pressing: { pressing in
-            guard longPressBoost else { return }
-            if pressing {
-                if boostRate == nil {
-                    boostRate = rate
-                    controller.setRate(2)
+        LongPressGesture(minimumDuration: 0.4, maximumDistance: 20)
+            .onEnded { _ in
+                guard longPressBoost else { return }
+                boostRate = rate
+                controller.setRate(2)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                    if let old = boostRate {
+                        controller.setRate(old)
+                        boostRate = nil
+                    }
                 }
-            } else if let old = boostRate {
-                controller.setRate(old)
-                boostRate = nil
             }
-        })
     }
 
     private func playPrevious() {
