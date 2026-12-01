@@ -133,14 +133,9 @@ struct BrowseView: View {
                 ZStack(alignment: .top) {
                     content
                         .background(FnColor.bg)
-                        // 卡片与导航条之间是「距离」：留出导航条高度 + 一段间距，
-                        // 下拉栏展开时间距再加大，有被顶下去的感觉
-                        .contentMargins(.top, navH + (menuOpen ? 52 : 10), for: .scrollContent)
-                        // 下拉栏滑动与卡片间距是同一个 1 秒过渡：点按钮就开始，一起开始一起停，收起也 1 秒
-                        .animation(menuOpen
-                                   ? .easeInOut(duration: 1.0)
-                                   : .easeInOut(duration: 1.0),
-                                   value: menuOpen)
+                        // 顶部留白由 content 里的实体占位块负责（不管文件多少距离都一样），
+                        // 这里只负责让它跟下拉栏用同一个 1 秒过渡
+                        .animation(.easeInOut(duration: 1.0), value: menuOpen)
 
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)
@@ -150,6 +145,8 @@ struct BrowseView: View {
                     // 下拉栏常驻在导航条正下方：收起时整块藏在白色导航条后面，
                     // 展开时用位移滑出来 —— 和卡片间距是同一个 1 秒过渡，一起开始一起停
                     FnMenuPanel(items: menuItems)
+                        // 阴影只在展开时给，收起时不会有阴影从导航条下沿透出来
+                        .shadow(color: .black.opacity(menuOpen ? 0.20 : 0), radius: 11, y: 8)
                         .padding(.top, navH)
                         .offset(y: menuOpen ? 0 : -menuPanelHeight)
                         .allowsHitTesting(menuOpen)
@@ -475,7 +472,11 @@ struct BrowseView: View {
         } else {
             ScrollViewReader { proxy in
                 ScrollView {
-                    Color.clear.frame(height: 0).id("top")
+                    // 顶部留白用实体占位块：不管这页有几个文件，距离都完全一致；
+                    // 展开下拉栏时它和面板位移在同一个 1 秒动画里一起变、一起停
+                    Color.clear
+                        .frame(height: navH + (menuOpen ? 52 : 10))
+                        .id("top")
                     // 空白区域：已经选了文件时长按，弹出「复制 / 移动 / 删除」
                     // 用 ZStack 垫在卡片下面，卡片自己的手势照旧优先
                     ZStack {

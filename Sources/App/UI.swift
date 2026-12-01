@@ -547,7 +547,8 @@ struct FnMenuPanel: View {
                                    style: .continuous)
                 .stroke(Color.white.opacity(0.18), lineWidth: 0.5)
         )
-        .shadow(color: .black.opacity(0.20), radius: 11, y: 8)
+        // 阴影不写在这里：面板收起时是藏在导航条后面的，阴影会在导航条下沿透出来，
+        // 所以由调用方按「展开/收起」决定要不要加阴影
     }
 
     private func panelButton(_ item: FnMenuItem) -> some View {

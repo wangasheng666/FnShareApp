@@ -27,7 +27,12 @@ struct HomeView: View {
                 ZStack(alignment: .top) {
                     ScrollViewReader { proxy in
                         ScrollView {
-                            Color.clear.frame(height: 0).id("top")
+                            // 顶部留白用一个「实体占位块」，不用 contentMargins：
+                            // 这样不管有多少个文件夹，卡片到导航条的距离都完全一样；
+                            // 展开下拉栏时它的高度和面板位移在同一个 1 秒动画里一起变，一起停
+                            Color.clear
+                                .frame(height: navH + (showFuncBar ? 52 : 10))
+                                .id("top")
                             LazyVGrid(columns: cols, spacing: 14) {
                                 ForEach(visibleServers) { server in
                                     shareCard(server)
@@ -47,12 +52,7 @@ struct HomeView: View {
                         // 内容画到屏幕最底部，去掉底部白色区域
                         .ignoresSafeArea(edges: .bottom)
                         .safeAreaPadding(.bottom, 20)
-                        .contentMargins(.top, navH + (showFuncBar ? 52 : 10), for: .scrollContent)
-                        // 下拉栏滑动与卡片间距是同一个 1 秒过渡：点按钮就开始，一起开始一起停，收起也 1 秒
-                        .animation(showFuncBar
-                                   ? .easeInOut(duration: 1.0)
-                                   : .easeInOut(duration: 1.0),
-                                   value: showFuncBar)
+                        .animation(.easeInOut(duration: 1.0), value: showFuncBar)
                         .onChange(of: topTick) { _, _ in
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         }
@@ -73,6 +73,9 @@ struct HomeView: View {
                     // 下拉栏常驻在导航条正下方：收起时整块藏在白色导航条后面，
                     // 展开时用位移滑出来 —— 和下面卡片间距是同一个 1 秒过渡，一起开始一起停
                     FnMenuPanel(items: funcItems)
+                        // 阴影只在展开时给：收起时面板藏在导航条后面，
+                        // 如果还带阴影会在导航条下沿透出来，看起来像导航条投影变大了
+                        .shadow(color: .black.opacity(showFuncBar ? 0.20 : 0), radius: 11, y: 8)
                         .padding(.top, navH)
                         .offset(y: showFuncBar ? 0 : -menuPanelHeight)
                         .allowsHitTesting(showFuncBar)
