@@ -48,9 +48,9 @@ struct HomeView: View {
                         .ignoresSafeArea(edges: .bottom)
                         .safeAreaPadding(.bottom, 20)
                         .contentMargins(.top, navH + (showFuncBar ? 34 : 10), for: .scrollContent)
-                        // 下拉栏先滑出来，间距晚 0.5 秒再开始变大，不会一上来就弹开
+                        // 下拉栏先滑出来，间距晚 1.5 秒再开始变大，不会一上来就弹开
                         .animation(showFuncBar
-                                   ? .easeInOut(duration: 0.45).delay(0.5)
+                                   ? .easeInOut(duration: 0.45).delay(1.5)
                                    : .easeInOut(duration: 0.28),
                                    value: showFuncBar)
                         .onChange(of: topTick) { _, _ in

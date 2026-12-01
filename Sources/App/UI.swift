@@ -162,7 +162,8 @@ struct FnMoreChip: View {
 // MARK: - 路径面包屑（可横向滑动、每一段可点）
 
 struct FnCrumbSeg: Identifiable {
-    let id = UUID()
+    /// 用标题 + 目标路径当身份，路径不变就不会被当成新视图（避免每帧重建、点击丢失）
+    var id: String { title + "|" + (path ?? "") }
     let title: String
     /// nil = 当前目录（不可点，深色）
     let path: String?
@@ -178,6 +179,10 @@ struct FnBreadcrumb: View {
     @State private var offsetX: CGFloat = 0
     /// 手指按下那一刻的位移，拖动时以它为基准
     @State private var dragStart: CGFloat?
+    /// 这一次触摸到底是「拖动」还是「点击」——只看松手时的位移量
+    @State private var dragging = false
+    /// 每一段可点文字的位置（用来判断点击落在哪一段）
+    @State private var segFrames: [String: CGRect] = [:]
 
     /// 内容比框长时，能把末尾（当前文件夹）贴到右边缘的最小位移
     private var minX: CGFloat { -max(0, contentW - maxWidth) }
@@ -185,7 +190,8 @@ struct FnBreadcrumb: View {
     var body: some View {
         // 路径本身左对齐；只有当整条比框还长时，才整体往左推，
         // 让「当前文件夹」那一段刚好贴住右边缘（左侧多出来的部分裁掉）
-        // 并且可以手指左右拖着看前面的目录，松手不会拖出边界
+        // 手指左右拖 = 平移看前面的目录；拖动松手不会再误触发进入目录，
+        // 只有真正「按一下再松开」（位移很小）才算点击
         HStack(spacing: 5) {
             ForEach(Array(segs.enumerated()), id: \.element.id) { pair in
                 let s = pair.element
@@ -195,14 +201,20 @@ struct FnBreadcrumb: View {
                         .foregroundStyle(Color(hex: 0x999999))
                         .fixedSize()
                 }
-                if let p = s.path {
-                    Button { onTap(p) } label: {
-                        Text(s.title)
-                            .font(.system(size: 15))
-                            .foregroundStyle(FnColor.blueLight)
-                            .fixedSize()
-                    }
-                    .buttonStyle(.plain)
+                if s.path != nil {
+                    Text(s.title)
+                        .font(.system(size: 15))
+                        .foregroundStyle(FnColor.blueLight)
+                        .fixedSize()
+                        .background(
+                            GeometryReader { g in
+                                Color.clear
+                                    .onAppear { segFrames[s.id] = g.frame(in: .named("crumb")) }
+                                    .onChange(of: g.frame(in: .named("crumb"))) { _, f in
+                                        segFrames[s.id] = f
+                                    }
+                            }
+                        )
                 } else {
                     Text(s.title)
                         .font(.system(size: 15))
@@ -227,17 +239,38 @@ struct FnBreadcrumb: View {
         .frame(width: maxWidth, alignment: .leading)
         .clipped()
         .contentShape(Rectangle())
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 3)
+        .coordinateSpace(name: "crumb")
+        .gesture(
+            DragGesture(minimumDistance: 0)
                 .onChanged { v in
-                    if dragStart == nil { dragStart = offsetX }
-                    let base = dragStart ?? offsetX
-                    offsetX = min(0, max(minX, base + v.translation.width))
+                    if dragStart == nil {
+                        dragStart = offsetX
+                        dragging = false
+                    }
+                    let dx = v.translation.width
+                    // 位移超过 4pt 就算拖动，之后这次触摸不再当点击
+                    if abs(dx) > 4 || abs(v.translation.height) > 4 { dragging = true }
+                    if dragging {
+                        let base = dragStart ?? offsetX
+                        offsetX = min(0, max(minX, base + dx))
+                    }
                 }
-                .onEnded { _ in
+                .onEnded { v in
+                    let wasDrag = dragging || abs(v.translation.width) > 4
                     dragStart = nil
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        offsetX = min(0, max(minX, offsetX))
+                    dragging = false
+                    if wasDrag {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            offsetX = min(0, max(minX, offsetX))
+                        }
+                    } else {
+                        // 只是按了一下：看落点在哪一段，才进入那个目录
+                        let p = v.startLocation
+                        if let hit = segFrames.first(where: { $0.value.contains(p) })?.key,
+                           let seg = segs.first(where: { $0.id == hit }),
+                           let path = seg.path {
+                            onTap(path)
+                        }
                     }
                 }
         )
