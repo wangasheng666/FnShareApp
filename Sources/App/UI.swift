@@ -174,10 +174,18 @@ struct FnBreadcrumb: View {
     var onTap: (String) -> Void
 
     @State private var contentW: CGFloat = 0
+    /// 内容自己的横向位移：0 = 左端起始；负值 = 往左推（看更右边的内容）
+    @State private var offsetX: CGFloat = 0
+    /// 手指按下那一刻的位移，拖动时以它为基准
+    @State private var dragStart: CGFloat?
+
+    /// 内容比框长时，能把末尾（当前文件夹）贴到右边缘的最小位移
+    private var minX: CGFloat { -max(0, contentW - maxWidth) }
 
     var body: some View {
         // 路径本身左对齐；只有当整条比框还长时，才整体往左推，
         // 让「当前文件夹」那一段刚好贴住右边缘（左侧多出来的部分裁掉）
+        // 并且可以手指左右拖着看前面的目录，松手不会拖出边界
         HStack(spacing: 5) {
             ForEach(Array(segs.enumerated()), id: \.element.id) { pair in
                 let s = pair.element
@@ -207,13 +215,32 @@ struct FnBreadcrumb: View {
         .background(
             GeometryReader { g in
                 Color.clear
-                    .onAppear { contentW = g.size.width }
-                    .onChange(of: g.size.width) { _, w in contentW = w }
+                    .onAppear { contentW = g.size.width; offsetX = -max(0, g.size.width - maxWidth) }
+                    .onChange(of: g.size.width) { _, w in
+                        contentW = w
+                        // 路径变了，默认还是把末尾（当前文件夹）贴到右边缘
+                        offsetX = -max(0, w - maxWidth)
+                    }
             }
         )
-        .offset(x: -max(0, contentW - maxWidth))
+        .offset(x: offsetX)
         .frame(width: maxWidth, alignment: .leading)
         .clipped()
+        .contentShape(Rectangle())
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 3)
+                .onChanged { v in
+                    if dragStart == nil { dragStart = offsetX }
+                    let base = dragStart ?? offsetX
+                    offsetX = min(0, max(minX, base + v.translation.width))
+                }
+                .onEnded { _ in
+                    dragStart = nil
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        offsetX = min(0, max(minX, offsetX))
+                    }
+                }
+        )
     }
 }
 

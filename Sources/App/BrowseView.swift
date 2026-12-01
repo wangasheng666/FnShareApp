@@ -127,7 +127,11 @@ struct BrowseView: View {
                         // 卡片与导航条之间是「距离」：留出导航条高度 + 一段间距，
                         // 下拉栏展开时间距再加大，有被顶下去的感觉
                         .contentMargins(.top, navH + (menuOpen ? 34 : 10), for: .scrollContent)
-                        .animation(.easeInOut(duration: 0.45), value: menuOpen)
+                        // 下拉栏先滑出来，间距晚 0.5 秒再开始变大
+                        .animation(menuOpen
+                                   ? .easeInOut(duration: 0.45).delay(0.5)
+                                   : .easeInOut(duration: 0.28),
+                                   value: menuOpen)
 
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)

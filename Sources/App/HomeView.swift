@@ -48,7 +48,11 @@ struct HomeView: View {
                         .ignoresSafeArea(edges: .bottom)
                         .safeAreaPadding(.bottom, 20)
                         .contentMargins(.top, navH + (showFuncBar ? 34 : 10), for: .scrollContent)
-                        .animation(.easeInOut(duration: 0.45), value: showFuncBar)
+                        // 下拉栏先滑出来，间距晚 0.5 秒再开始变大，不会一上来就弹开
+                        .animation(showFuncBar
+                                   ? .easeInOut(duration: 0.45).delay(0.5)
+                                   : .easeInOut(duration: 0.28),
+                                   value: showFuncBar)
                         .onChange(of: topTick) { _, _ in
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
                         }
@@ -120,6 +124,8 @@ struct HomeView: View {
                         guard abs(dx) > 70, abs(v.translation.height) < 55 else { return }
                         if v.startLocation.x > UIScreen.main.bounds.width - 40, dx < 0 { openSidebar() }
                         else if sidebarOpen, dx > 0 { closeSidebar() }
+                        // 首页往左滑 = 前进（回到刚刚退出来的那个共享目录），和「前进」按钮一致
+                        else if dx < 0, !sidebarOpen, !model.homeForward.isEmpty { goForwardFromHome() }
                     }
             )
             .navigationBarHidden(true)
