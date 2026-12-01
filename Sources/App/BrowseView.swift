@@ -228,12 +228,14 @@ struct BrowseView: View {
         )
         .navigationBarBackButtonHidden(true)
         .task(id: currentPath) { await load() }
-        .sheet(item: $playTarget, onDismiss: { refocusLastOpened() }) { t in
+        .fullScreenCover(item: $playTarget, onDismiss: { refocusLastOpened() }) { t in
             PlayerView(server: t.server, episodes: t.episodes, startIndex: t.start)
                 .environmentObject(model)
         }
-        .sheet(item: $previewItem, onDismiss: { refocusLastOpened() }) { item in
-            ImagePreview(server: server!, item: item, password: pwd)
+        .fullScreenCover(item: $previewItem, onDismiss: { refocusLastOpened() }) { item in
+            ImagePreview(server: server!, password: pwd,
+                         images: shownList.filter { $0.isImage },
+                         startPath: item.path)
         }
         .sheet(isPresented: conflictBinding) { conflictSheet }
         .sheet(isPresented: $showPlan) { planSheet }
@@ -1297,18 +1299,45 @@ struct BrowseView: View {
 struct ImagePreview: View {
     @Environment(\.dismiss) private var dismiss
     let server: ServerConfig
-    let item: FileItem
     let password: String
+    /// 同目录下所有图片：支持左右滑切换上一张 / 下一张
+    var images: [FileItem] = []
+    let startPath: String
+
+    @State private var index: Int = 0
     @State private var image: UIImage?
+    /// 缩放 / 平移
+    @State private var zoom: CGFloat = 1
+    @State private var baseZoom: CGFloat = 1
+    @State private var pan: CGSize = .zero
+    @State private var basePan: CGSize = .zero
+    /// 下拉 / 横滑的跟手位移
+    @State private var drag: CGSize = .zero
+
+    private var list: [FileItem] {
+        images.isEmpty ? [] : images
+    }
+
+    private var current: FileItem? {
+        guard !list.isEmpty else { return nil }
+        return list.indices.contains(index) ? list[index] : list.first
+    }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
+
             if let image {
-                Image(uiImage: image).resizable().scaledToFit()
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .scaleEffect(zoom)
+                    .offset(x: pan.width + (zoom > 1 ? 0 : drag.width),
+                            y: pan.height + (zoom > 1 ? 0 : max(0, drag.height)))
             } else {
                 ProgressView().tint(.white)
             }
+
             VStack {
                 HStack {
                     Button { dismiss() } label: {
@@ -1318,7 +1347,15 @@ struct ImagePreview: View {
                             .padding(12)
                     }
                     Spacer()
-                    Text(item.name).font(.system(size: 14)).foregroundStyle(.white.opacity(0.9)).lineLimit(1)
+                    VStack(spacing: 1) {
+                        Text(current?.name ?? "")
+                            .font(.system(size: 14)).foregroundStyle(.white.opacity(0.9)).lineLimit(1)
+                        if list.count > 1 {
+                            Text("\(index + 1) / \(list.count)")
+                                .font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.55))
+                        }
+                    }
                     Spacer()
                     Color.clear.frame(width: 42, height: 42)
                 }
@@ -1327,9 +1364,70 @@ struct ImagePreview: View {
             }
         }
         .statusBarHidden()
-        .task {
-            image = await CoverStore.shared.imageCover(server: server, password: password,
-                                                       imagePath: item.path, nameKey: "cover:" + server.share + ":" + item.path)
+        // 缩放状态下拖 = 平移图片；1 倍时拖 = 下拉退出 / 左右切图
+        .gesture(
+            DragGesture(minimumDistance: 8)
+                .onChanged { v in
+                    if zoom > 1.01 {
+                        pan = CGSize(width: basePan.width + v.translation.width,
+                                     height: basePan.height + v.translation.height)
+                    } else {
+                        drag = v.translation
+                    }
+                }
+                .onEnded { v in
+                    guard zoom <= 1.01 else {
+                        basePan = pan
+                        return
+                    }
+                    let w = v.translation.width, h = v.translation.height
+                    if abs(w) > abs(h) && abs(w) > 60 && list.count > 1 {
+                        let forward = w < 0
+                        if forward, index + 1 < list.count { index += 1; load() }
+                        if !forward, index > 0 { index -= 1; load() }
+                        withAnimation(.easeOut(duration: 0.18)) { drag = .zero }
+                    } else if h > 120 || v.predictedEndTranslation.height > 220 {
+                        dismiss()
+                    } else {
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { drag = .zero }
+                    }
+                }
+        )
+        .simultaneousGesture(
+            MagnificationGesture()
+                .onChanged { v in zoom = min(4, max(1, baseZoom * v)) }
+                .onEnded { _ in
+                    baseZoom = zoom
+                    if zoom <= 1.01 {
+                        withAnimation(.easeOut(duration: 0.2)) { pan = .zero; basePan = .zero }
+                    }
+                }
+        )
+        .onTapGesture(count: 2) {
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                if zoom > 1.01 {
+                    zoom = 1; baseZoom = 1; pan = .zero; basePan = .zero
+                } else {
+                    zoom = 2.4; baseZoom = 2.4
+                }
+            }
+        }
+        .onAppear {
+            index = list.firstIndex { $0.path == startPath } ?? 0
+            load()
+        }
+        .onDisappear { image = nil }
+    }
+
+    private func load() {
+        guard let it = current else { return }
+        image = nil
+        zoom = 1; baseZoom = 1; pan = .zero; basePan = .zero; drag = .zero
+        Task {
+            let img = await CoverStore.shared.imageCover(server: server, password: password,
+                                                         imagePath: it.path,
+                                                         nameKey: "cover:" + server.share + ":" + it.path)
+            await MainActor.run { image = img }
         }
     }
 }

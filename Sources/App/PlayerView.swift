@@ -199,6 +199,8 @@ struct PlayerView: View {
     @State private var bgAudio = true
     @State private var superDecode = true
     @State private var boostRate: Float?
+    /// 下拉退出 / 左右切集时画面的跟手位移
+    @State private var dragOffset: CGSize = .zero
 
     init(server: ServerConfig, episodes: [FileItem], startIndex: Int) {
         self.server = server
@@ -236,7 +238,8 @@ struct PlayerView: View {
             if showControls && !locked {
                 leftRail
                 VStack(spacing: 0) {
-                    topBar
+                    // 控制条显示时，只有顶部这条区域能下拉退出，避免误触
+                    topBar.simultaneousGesture(swipeGesture)
                     if panel != .none { panelArea }
                     Spacer()
                     bottomBar
@@ -263,7 +266,32 @@ struct PlayerView: View {
             if controller.stateText == "缓冲中" || controller.stateText == "正在打开" {
                 ProgressView().tint(.white).scaleEffect(1.3)
             }
+
+            // 手势层（控制条隐藏 / 锁屏关闭时整屏生效）：下拉退出、左右滑切上一集下一集
+            if !showControls && !locked && panel == .none {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(swipeGesture)
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.18)) { showControls = true }
+                    }
+                    // 隐藏控制条时也保留「长按倍速」，不让手势层吃掉它
+                    .onLongPressGesture(minimumDuration: 0.4, pressing: { pressing in
+                        guard longPressBoost else { return }
+                        if pressing {
+                            boostRate = rate
+                            controller.setRate(2)
+                        } else if let old = boostRate {
+                            controller.setRate(old)
+                            boostRate = nil
+                        }
+                    }, perform: {})
+            }
         }
+        // 跟手：下拉时整页往下走并变暗，横滑时轻微跟随
+        .offset(x: dragOffset.width, y: max(0, dragOffset.height))
+        .scaleEffect(dragOffset.height > 0 ? max(0.92, 1 - dragOffset.height / 2600) : 1)
+        .opacity(dragOffset.height > 0 ? max(0.35, 1 - dragOffset.height / 900) : 1)
         .statusBarHidden(true)
         .task { startIfNeeded() }
         .onChange(of: controller.position) { _, newValue in
@@ -273,6 +301,41 @@ struct PlayerView: View {
             if finished { playNext() }
         }
         .onAppear { controller.setRate(rate) }
+    }
+
+    // MARK: 手势（下拉退出 / 左右切集）
+
+    private var swipeGesture: some Gesture {
+        DragGesture(minimumDistance: 10)
+            .onChanged { v in
+                let w = v.translation.width, h = v.translation.height
+                if abs(w) > abs(h) {
+                    dragOffset = CGSize(width: w * 0.32, height: 0)
+                } else {
+                    dragOffset = CGSize(width: 0, height: max(0, h))
+                }
+            }
+            .onEnded { v in
+                let w = v.translation.width, h = v.translation.height
+                let fastDown = v.predictedEndTranslation.height > 220
+                if abs(w) > abs(h) && abs(w) > 70 {
+                    if w < 0 { playNext() } else { playPrevious() }
+                    withAnimation(.easeOut(duration: 0.18)) { dragOffset = .zero }
+                } else if h > 120 || fastDown {
+                    controller.stop()
+                    dismiss()
+                } else {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) { dragOffset = .zero }
+                }
+            }
+    }
+
+    private func playPrevious() {
+        if index > 0 {
+            play(at: index - 1)
+        } else {
+            controller.stateText = "第一集"
+        }
     }
 
     // MARK: 顶栏
