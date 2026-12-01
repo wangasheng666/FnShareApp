@@ -311,6 +311,8 @@ struct FnFileCard: View {
     var actionsOpen: Bool = false
     /// 前进 / 后退回到某个文件夹时的高亮（网页 .picked：蓝色光圈 + 大阴影 + 缩一点）
     var highlight: Bool = false
+    /// 「手动提取封面」拖动时间轴时的临时预览图：优先于真实封面显示，用来即时看效果
+    var previewCover: UIImage? = nil
     var onTitleTap: () -> Void = {}
     var onDelete: () -> Void = {}
     var onRename: () -> Void = {}
@@ -433,8 +435,8 @@ struct FnFileCard: View {
         // 绝不会撑大卡片（网页 .file-cover img 就是 object-fit:cover）
         Color.clear
             .overlay {
-                if let cover {
-                    Image(uiImage: cover)
+                if let shown = previewCover ?? cover {
+                    Image(uiImage: shown)
                         .resizable()
                         .scaledToFill()
                 } else if item.isDirectory {

@@ -13,6 +13,11 @@ final class AppModel: ObservableObject {
     @Published var clipboardDir: String = "/"
     /// 从 SMB 目录退回首页时记下刚离开的目录，首页就能「前进」回到它
     @Published var homeForward: [FolderRoute] = []
+    /// 「手动提取封面」模式开关：打开后点视频不再全屏播放，而是弹时间轴抽帧
+    @Published var coverPickMode: Bool = false
+    /// 抽帧时的临时预览图（只用于卡片封面预览，不写盘）
+    @Published var coverPickPreview: UIImage? = nil
+    @Published var coverPickPreviewPath: String? = nil
 
     private var toastTask: Task<Void, Never>?
 
