@@ -89,6 +89,7 @@ struct BrowseView: View {
     @State private var decision: ConflictDecision?
 
     @State private var frames: [String: CGRect] = [:]
+    @State private var deleting = false
     @State private var dragVisited: Set<String> = []
     @State private var dragLastPoint: CGPoint?
     @State private var lastSwipe: CGFloat = 0
@@ -1106,31 +1107,82 @@ struct BrowseView: View {
     // MARK: 删除
 
     private func deleteSelected() async {
-        guard let server else { return }
+        guard let server, !deleting else { return }
         let targets = all.filter { selected.contains($0.path) }
-        var failed = 0
-        for it in targets {
+        guard !targets.isEmpty else { return }
+        deleting = true
+        syncVisible = true
+        syncValue = 0
+        let total = max(1, targets.count)
+        var okNames: [String] = []
+        var failNames: [String] = []
+
+        for (i, it) in targets.enumerated() {
+            DispatchQueue.main.async {
+                self.syncValue = Double(i) / Double(total)
+                self.syncLabel = "正在删除 \(i + 1)/\(targets.count)：\(it.name)"
+            }
             do {
-                if it.isDirectory { try await SMBStore.shared.removeTree(server: server, password: pwd, path: it.path) }
-                else { try await SMBStore.shared.remove(server: server, password: pwd, path: it.path) }
-            } catch { failed += 1 }
+                if it.isDirectory {
+                    try await SMBStore.shared.removeTree(server: server, password: pwd, path: it.path)
+                } else {
+                    try await SMBStore.shared.removeRobust(server: server, password: pwd, path: it.path)
+                    CoverStore.shared.remove(share: server.share, path: it.path)
+                }
+                okNames.append(it.name)
+            } catch {
+                failNames.append(it.name)
+            }
         }
-        selected.removeAll()
-        selectMode = false
-        model.toast(failed == 0 ? "删除成功" : "有 \(failed) 项删除失败")
+
+        DispatchQueue.main.async {
+            self.syncValue = 1
+            self.syncVisible = false
+            self.deleting = false
+            self.selected.removeAll()
+            self.selectMode = false
+            if failNames.isEmpty {
+                self.model.toast("删除成功：\(okNames.count) 项")
+            } else {
+                let head = failNames.prefix(3).joined(separator: "、")
+                self.model.toast("已删 \(okNames.count) 项，\(failNames.count) 项失败：\(head)\(failNames.count > 3 ? " 等" : "")")
+            }
+        }
         await load()
     }
 
     private func deleteSingle(_ item: FileItem) async {
-        guard let server else { return }
+        guard let server, !deleting else { return }
         deleteTarget = nil
+        deleting = true
         do {
-            if item.isDirectory { try await SMBStore.shared.removeTree(server: server, password: pwd, path: item.path) }
-            else { try await SMBStore.shared.remove(server: server, password: pwd, path: item.path) }
-            CoverStore.shared.remove(share: server.share, path: item.path)
+            if item.isDirectory {
+                try await SMBStore.shared.removeTree(server: server, password: pwd, path: item.path)
+            } else {
+                try await SMBStore.shared.removeRobust(server: server, password: pwd, path: item.path)
+                CoverStore.shared.remove(share: server.share, path: item.path)
+            }
+            deleting = false
             model.toast("删除成功")
             await load()
-        } catch { model.toast("删除失败：\(error.localizedDescription)") }
+        } catch {
+            deleting = false
+            model.toast("删除失败：\(deleteFailText(error))")
+            // 失败也刷一次，万一其实已经删掉了，界面能立刻对上
+            await load()
+        }
+    }
+
+    /// 把 SMB 原始报错翻译成人话
+    private func deleteFailText(_ error: Error) -> String {
+        let ns = error as NSError
+        let s = ns.localizedDescription.lowercased()
+        if s.contains("0xc0000034") || s.contains("object_name_not_found") { return "文件已经不存在" }
+        if s.contains("0xc0000022") || s.contains("access_denied") || s.contains("permission") { return "没有删除权限" }
+        if s.contains("0xc0000043") || s.contains("sharing_violation") || s.contains("in use") { return "文件正在被占用，稍后再试" }
+        if s.contains("0xc0000103") || s.contains("not_empty") || s.contains("directory not empty") { return "文件夹里还有内容没删干净" }
+        if s.contains("timeout") || s.contains("timed out") { return "连接超时，检查一下网络" }
+        return ns.localizedDescription
     }
 
     // MARK: 重命名

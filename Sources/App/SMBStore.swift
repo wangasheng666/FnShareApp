@@ -136,13 +136,73 @@ actor SMBStore {
     }
 
     /// 递归删除目录（先删里面，再删自己）
+    /// 子项删失败不立刻中断，最后以「目录本身确实消失」为准
     func removeTree(server: ServerConfig, password: String, path: String) async throws {
-        if let list = try? await self.list(server: server, password: password, path: path) {
+        let p = normalize(path)
+        if let list = try? await self.list(server: server, password: password, path: p) {
             for it in list where it.isDirectory {
-                try await removeTree(server: server, password: password, path: it.path)
+                try? await removeTree(server: server, password: password, path: it.path)
+            }
+            for it in list where !it.isDirectory {
+                try? await removeRobust(server: server, password: password, path: it.path)
             }
         }
-        try await remove(server: server, password: password, path: path)
+        try await removeRobust(server: server, password: password, path: p)
+    }
+
+    /// 是否是「对象本来就不存在」的错误（SMB: STATUS_OBJECT_NAME_NOT_FOUND 0xC0000034 / POSIX ENOENT）
+    nonisolated static func isNotFound(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSCocoaErrorDomain, ns.code == NSFileNoSuchFileError { return true }
+        if ns.domain != NSCocoaErrorDomain, ns.code == 2 { return true }
+        let s = ns.localizedDescription.lowercased()
+        return s.contains("0xc0000034") || s.contains("object_name_not_found")
+            || s.contains("no such file") || s.contains("not found") || s.contains("notfound")
+    }
+
+    /// 目标在服务器上是否还存在：列父目录比对名字最可靠，查属性做兜底
+    /// 返回 nil 表示「问不到」（连不上），不等于不存在
+    func pathExists(server: ServerConfig, password: String, path: String) async -> Bool? {
+        guard let c = try? await client(server, password: password) else { return nil }
+        let p = normalize(path)
+        let parent = FnUtils.parentPath(p)
+        let base = (p as NSString).lastPathComponent
+        if let raw = try? await c.contentsOfDirectory(atPath: parent) {
+            let names = raw.compactMap { $0[.nameKey] as? String }
+            return names.contains { $0.compare(base, options: .caseInsensitive) == .orderedSame }
+        }
+        if (try? await c.attributesOfItem(atPath: p)) != nil { return true }
+        return nil
+    }
+
+    /// 稳妥删除：本来就不存在算成功；遇到「名字找不到」算成功；删完必须确认真的没了
+    /// 避免「其实删掉了却报 0xC0000034」这种误报
+    func removeRobust(server: ServerConfig, password: String, path: String) async throws {
+        let p = normalize(path)
+        if await pathExists(server: server, password: password, path: p) == false { return }
+
+        var lastError: Error?
+        for _ in 0..<2 {
+            do {
+                try await remove(server: server, password: password, path: p)
+                lastError = nil
+                break
+            } catch {
+                // 删的瞬间目标已经没了，也算成功
+                if Self.isNotFound(error) { lastError = nil; break }
+                lastError = error
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+        }
+
+        // 确认：查不到才算真正删掉
+        for _ in 0..<3 {
+            if await pathExists(server: server, password: password, path: p) == false { return }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+
+        if let lastError, !Self.isNotFound(lastError) { throw lastError }
+        throw SMBError.notFound(p)
     }
 
     func rename(server: ServerConfig, password: String, from: String, to: String) async throws {
