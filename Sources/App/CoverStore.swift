@@ -62,6 +62,27 @@ final class CoverStore {
         try? fm.removeItem(at: url)
     }
 
+    /// 清理某个视频目录下「图片」文件夹里、名字对不上任何视频的图（只保留与视频同名的封面）
+    /// - Returns: 删掉了几张
+    @discardableResult
+    func pruneFrames(share: String, videoDir: String, videoNames: [String]) -> Int {
+        let framesDir = videoDir.contains("/图片") ? videoDir : FnUtils.join(videoDir, "图片")
+        let bases = Set(videoNames.map { ($0 as NSString).deletingPathExtension.lowercased() })
+        guard !bases.isEmpty else { return 0 }
+        var removed = 0
+        for p in listLocalFiles(share: share, subPath: framesDir) {
+            let name = FnUtils.fileName(p)
+            if name.hasPrefix(".") { continue }
+            let base = (name as NSString).deletingPathExtension.lowercased()
+            if base == "封面" || base == "cover" || base == "folder" { continue }
+            if !bases.contains(base) {
+                remove(share: share, path: p)
+                removed += 1
+            }
+        }
+        return removed
+    }
+
     func localSize(share: String, path: String) -> Int64 {
         let url = localURL(share: share, path: path)
         let attrs = try? fm.attributesOfItem(atPath: url.path)

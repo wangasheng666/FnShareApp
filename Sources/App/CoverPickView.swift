@@ -626,11 +626,19 @@ struct CoverPickView: View {
         let base = (FnUtils.fileName(item.path) as NSString).deletingPathExtension
         let target = FnUtils.join(framesDir, base + ".jpg")
 
-        let msg = "已保存：图片/\(base).jpg"
+        var msg = "已保存：图片/\(base).jpg"
 
         // 只写手机本地：备份/<共享名>/<原目录>/图片/<视频同名>.jpg（父目录自动建，同名覆盖）
         CoverStore.shared.save(data, share: server.share, path: target)
         ImageCache.shared.store(img, for: "cover:" + server.share + ":" + item.path)
+
+        // 存好后扫一遍当前视频目录，把「图片」里对不上任何视频的图清掉
+        note = "正在清理多余封面图…"
+        if let list = try? await SMBStore.shared.list(server: server, password: password, path: dir) {
+            let names = list.filter { !$0.isDirectory && $0.isVideo }.map { $0.name }
+            let pruned = CoverStore.shared.pruneFrames(share: server.share, videoDir: dir, videoNames: names)
+            if pruned > 0 { msg += "，清理多余图 \(pruned) 张" }
+        }
 
         note = msg
         busy = false

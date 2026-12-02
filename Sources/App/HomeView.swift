@@ -254,7 +254,6 @@ struct HomeView: View {
         items.append(FnMenuItem(title: "正序", style: ascending ? .blue : .white, disabled: false) { ascending = true; showFuncBar = true })
         items.append(FnMenuItem(title: "倒序", style: ascending ? .white : .blue, disabled: false) { ascending = false; showFuncBar = true })
         items.append(FnMenuItem(title: "显示数量", style: .white, disabled: true) {})
-        items.append(FnMenuItem(title: "更新", style: .orange, disabled: false) { model.toast("共享列表已是最新") })
         items.append(FnMenuItem(title: "添加共享", style: .green, disabled: false) { showAdd = true })
         items.append(FnMenuItem(title: allSelected ? "取消全选" : "全选", style: allSelected ? .blue : .white,
                                 disabled: visibleServers.isEmpty) {
