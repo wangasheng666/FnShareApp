@@ -53,16 +53,18 @@ final class BatchCoverExtractor {
         }
         try? FileManager.default.removeItem(atPath: tmp)
 
-        // 和手动面板一样：必须有一个真正挂在窗口上的 VLCVideoView，VLC 才会渲染、快照才有画面
-        var host: VLCVideoView?
+        // 和手动面板一样：必须有一个真正挂在窗口上的画布视图，VLC 才会渲染、快照才有画面
+        var host: UIView?
         var player: VLCMediaPlayer?
         DispatchQueue.main.sync {
             let p = VLCMediaPlayer()
-            let v = VLCVideoView(player: p)
+            let v = UIView()
             v.frame = CGRect(x: -900, y: -900, width: 320, height: 180)
             v.backgroundColor = .black
+            v.clipsToBounds = true
             v.isUserInteractionEnabled = false
             fnKeyWindow()?.addSubview(v)
+            p.drawable = v
             host = v
             player = p
         }
