@@ -508,6 +508,16 @@ struct FnFileCard: View {
                                 .foregroundStyle(Color(hex: 0xB9C0CC))
                         }
                     }
+                } else if item.isText || item.isShortcut {
+                    // txt / url / lnk 还没有同名封面时，给对应的默认占位图
+                    VStack(spacing: 6) {
+                        Image(systemName: item.isShortcut ? "link" : "doc.text.fill")
+                            .font(.system(size: 34))
+                            .foregroundStyle(Color(hex: 0xC6CCD8))
+                        Text("暂无封面")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(hex: 0xB9C0CC))
+                    }
                 } else {
                     EmptyView()
                 }
@@ -552,7 +562,8 @@ struct FnFileCard: View {
         if item.isDirectory {
             img = await CoverStore.shared.folderCover(server: server, password: password,
                                                       folderPath: item.path, nameKey: key)
-        } else if item.isVideo {
+        } else if item.usesVideoCover {
+            // txt / url / lnk 与视频用同一套封面逻辑：去找「图片/<同名图>」
             img = await CoverStore.shared.videoCover(server: server, password: password,
                                                      videoPath: item.path, nameKey: key)
         } else if item.isImage {

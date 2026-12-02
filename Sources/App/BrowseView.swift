@@ -69,6 +69,11 @@ struct BrowseView: View {
 
     @State private var showNewFolder = false
     @State private var newFolderName = ""
+    /// 添加快捷文件（.url 卡片）
+    @State private var showAddShortcut = false
+    @State private var shortcutName = ""
+    @State private var shortcutContent = ""
+    @State private var creatingShortcut = false
     @State private var showRemoveText = false
     @State private var removeText = ""
     @State private var showBracketConfirm = false
@@ -251,6 +256,11 @@ struct BrowseView: View {
         .sheet(isPresented: conflictBinding) { conflictSheet }
         .sheet(isPresented: $showPageSize) { pageSizeSheet }
         .sheet(isPresented: $showBatchCover) { batchCoverSheet }
+        .sheet(isPresented: $showAddShortcut) {
+            addShortcutSheet
+                .presentationDetents([.height(360), .large])
+                .presentationDragIndicator(.visible)
+        }
         .sheet(item: $pickTarget) { target in
             CoverPickView(server: server!, password: pwd, item: target,
                           siblingVideos: pageItems.filter { $0.isVideo }.map { $0.name },
@@ -481,6 +491,12 @@ struct BrowseView: View {
         items.append(FnMenuItem(title: "新建文件夹", style: .white, disabled: false) {
             newFolderName = ""
             showNewFolder = true
+        })
+        // 添加快捷文件：输入名称 + 链接，在当前目录生成一张 .url 卡片
+        items.append(FnMenuItem(title: "添加快捷文件", style: .white, disabled: false) {
+            shortcutName = ""
+            shortcutContent = ""
+            showAddShortcut = true
         })
         return items
     }
@@ -1154,6 +1170,18 @@ struct BrowseView: View {
             page = 1
             return
         }
+        // 快捷方式卡片：点一下复制里面的链接
+        if item.isShortcut {
+            actionsOpenPath = nil
+            Task { await copyFileContent(item) }
+            return
+        }
+        // 文本卡片：点一下复制里面的内容
+        if item.isText {
+            actionsOpenPath = nil
+            Task { await copyFileContent(item) }
+            return
+        }
         if item.isVideo {
             // 手动提取封面模式：点视频不进全屏播放，而是弹时间轴抽帧面板
             if model.coverPickMode {
@@ -1203,8 +1231,128 @@ struct BrowseView: View {
         if searchResults.isEmpty { model.toast("没有找到「\(q)」") }
     }
 
-    private func createFolder() async {
+    // MARK: - 快捷文件（url 卡片） / 复制内容
+
+    /// 把 SMB 上的文本读出来：先按 UTF-8，失败再按 GB18030（Windows 记事本存的 txt 常是这种）
+    private func decodeText(_ data: Data) -> String? {
+        if let s = String(data: data, encoding: .utf8) { return s }
+        let gb = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+        if let s = String(data: data, encoding: String.Encoding(rawValue: gb)) { return s }
+        return nil
+    }
+
+    /// 从 .url / .lnk 内容里揪出第一个 http(s) 链接
+    private func firstLink(in text: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: "https?://[^\\s\"'<>\\]\\)]+") else { return nil }
+        let ns = text as NSString
+        guard let m = re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        return ns.substring(with: m.range)
+    }
+
+    /// 点 txt / url / lnk 卡片：读文件 → 写进剪贴板
+    private func copyFileContent(_ item: FileItem) async {
         guard let server else { return }
+        do {
+            let data = try await SMBStore.shared.readData(server: server, password: pwd,
+                                                          path: item.path, maxSize: 2 * 1024 * 1024)
+            guard let text = decodeText(data) else {
+                model.toast("复制失败：不是文本文件")
+                return
+            }
+            if item.isShortcut {
+                let link = firstLink(in: text) ?? text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !link.isEmpty else {
+                    model.toast("这个快捷文件里没有链接")
+                    return
+                }
+                UIPasteboard.general.string = link
+                model.toast("已复制链接：\(link.count > 40 ? String(link.prefix(40)) + "…" : link)")
+            } else {
+                let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !body.isEmpty else {
+                    model.toast("这个文件是空的")
+                    return
+                }
+                UIPasteboard.general.string = body
+                model.toast("已复制内容（\(body.count) 字）")
+            }
+        } catch {
+            model.toast("复制失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 在当前目录生成一张 .url 卡片
+    private func createShortcut() async {
+        guard let server, !creatingShortcut else { return }
+        var name = shortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = shortcutContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            model.toast("请填写文件名称")
+            return
+        }
+        guard !body.isEmpty else {
+            model.toast("请填写文件内容（链接）")
+            return
+        }
+        // 没写扩展名就补 .url，写成别的扩展名也允许（txt / lnk）
+        let ext = (name as NSString).pathExtension.lowercased()
+        if ext.isEmpty { name += ".url" }
+        creatingShortcut = true
+        let path = FnUtils.join(currentPath, name)
+        do {
+            try await SMBStore.shared.write(server: server, password: pwd,
+                                            data: Data(body.utf8), to: path)
+            await load()
+            model.toast("新建卡片完成：\(name)")
+            // 提示停留 0.7 秒再关面板
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            showAddShortcut = false
+        } catch {
+            model.toast("新建失败：\(error.localizedDescription)")
+        }
+        creatingShortcut = false
+    }
+
+    private var addShortcutSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("添加快捷文件")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(FnColor.ink)
+            Text("会在这个文件夹里生成一张 .url 卡片，点卡片即可复制链接")
+                .font(.system(size: 12))
+                .foregroundStyle(FnColor.meta)
+            TextField("文件名称，例如 我的网盘", text: $shortcutName)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(10)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(FnColor.border, lineWidth: 1))
+            TextEditor(text: $shortcutContent)
+                .font(.system(size: 13))
+                .scrollContentBackground(.hidden)
+                .padding(6)
+                .frame(height: 110)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(FnColor.border, lineWidth: 1))
+            HStack(spacing: 12) {
+                Button("取消") { showAddShortcut = false }
+                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .background(Color(hex: 0xF2F4F7), in: RoundedRectangle(cornerRadius: 8))
+                    .foregroundStyle(FnColor.ink)
+                Button(creatingShortcut ? "创建中…" : "创建") {
+                    Task { await createShortcut() }
+                }
+                .disabled(creatingShortcut)
+                .frame(maxWidth: .infinity, minHeight: 40)
+                .background(FnColor.blue, in: RoundedRectangle(cornerRadius: 8))
+                .foregroundStyle(.white)
+            }
+        }
+        .padding(18)
+        .background(FnColor.bg.ignoresSafeArea())
+    }
+
+    private func createFolder() async {        guard let server else { return }
         let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
         do {

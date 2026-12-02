@@ -30,6 +30,12 @@ struct FileItem: Identifiable, Hashable {
     var fileExtension: String { (name as NSString).pathExtension.lowercased() }
     var isVideo: Bool { MediaKind.isVideo(fileExtension) }
     var isImage: Bool { MediaKind.isImage(fileExtension) }
+    /// 纯文本类（txt）：点卡片复制内容，封面按视频同一套逻辑找「图片/同名图」
+    var isText: Bool { MediaKind.isText(fileExtension) }
+    /// 快捷方式类（url / lnk）：点卡片复制链接
+    var isShortcut: Bool { MediaKind.isShortcut(fileExtension) }
+    /// 需要像视频那样加载封面（视频 / txt / url / lnk）
+    var usesVideoCover: Bool { isVideo || isText || isShortcut }
     var isFolderCover: Bool { MediaKind.isCoverName(name) }
     var sizeText: String { ByteCountFormatter.string(fromByteCount: size, countStyle: .file) }
 }
@@ -47,9 +53,15 @@ enum MediaKind {
         "folder.jpg", "folder.jpeg", "folder.png", "folder.webp",
         "cover.jpg", "cover.png", "poster.jpg", "poster.png"
     ]
+    /// 纯文本
+    static let textExtensions: Set<String> = ["txt"]
+    /// 快捷方式（url 链接文件 / Windows 快捷方式）
+    static let shortcutExtensions: Set<String> = ["url", "lnk"]
 
     static func isVideo(_ ext: String) -> Bool { videoExtensions.contains(ext.lowercased()) }
     static func isImage(_ ext: String) -> Bool { imageExtensions.contains(ext.lowercased()) }
+    static func isText(_ ext: String) -> Bool { textExtensions.contains(ext.lowercased()) }
+    static func isShortcut(_ ext: String) -> Bool { shortcutExtensions.contains(ext.lowercased()) }
     static func isCoverName(_ name: String) -> Bool { coverNames.contains(name.lowercased()) }
 }
 
