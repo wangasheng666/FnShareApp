@@ -92,8 +92,14 @@ struct BrowseView: View {
     @State private var deleting = false
     @State private var dragVisited: Set<String> = []
     @State private var dragLastPoint: CGPoint?
-    /// 正在按住拖拽框选（此时临时关掉页面滚动，保证框选不被打断）
+    /// 正在按住拖拽框选
     @State private var marquee = false
+    /// 框选起点（窗口坐标）
+    @State private var marqueeAnchor: CGPoint?
+    /// 框选矩形（窗口坐标，用来画虚线和做区域命中）
+    @State private var marqueeRect: CGRect?
+    /// 按下时已经选中的那批（框选时在它基础上叠加，不会误清掉之前选的）
+    @State private var selectionBase: Set<String> = []
     @State private var lastSwipe: CGFloat = 0
     @State private var topTick = 0
 
@@ -543,7 +549,20 @@ struct BrowseView: View {
                         .padding(.horizontal, 10)
                         .padding(.top, 0)
                         .coordinateSpace(name: "grid")
-                        // 选择模式铺一层 UIKit 手势层：横向拖=框选，竖向拖=滚动，点=单选
+                        // 框选时显示一个虚线框（仅用于确认框选范围，不影响命中）
+                        if let r = marqueeRect, r.width > 1 || r.height > 1 {
+                            GeometryReader { g in
+                                let o = g.frame(in: .global).origin
+                                Path { p in
+                                    p.addRect(CGRect(x: r.minX - o.x, y: r.minY - o.y,
+                                                     width: r.width, height: r.height))
+                                }
+                                .stroke(Color(hex: 0x2F6BFF),
+                                        style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                            }
+                            .allowsHitTesting(false)
+                        }
+                        // 选择模式铺一层 UIKit 手势层：点=单选，按下滑动=框选
                         if selectMode { selectionLayer }
                     }
 
@@ -636,6 +655,9 @@ struct BrowseView: View {
                     open(item)
                 }
             }
+            // 选择模式下所有点击/长按都交给上面的 UIKit 手势层统一处理，
+            // 否则卡片自己的手势和手势层会各自触发一次，点一下等于选两次 = 看起来没反应
+            .allowsHitTesting(!selectMode)
     }
 
     /// 长按标题栏：没进选择模式就进入，已进入就退出并清空选中
@@ -644,6 +666,9 @@ struct BrowseView: View {
             selectMode = false
             selected.removeAll()
             marquee = false
+            marqueeAnchor = nil
+            marqueeRect = nil
+            selectionBase = []
             dragVisited.removeAll()
             dragLastPoint = nil
         } else {
@@ -666,38 +691,39 @@ struct BrowseView: View {
             },
             onBegin: { pt in
                 marquee = true
-                dragLastPoint = pt
-                dragVisited.removeAll()
-                if let hit = hitPath(pt) {
-                    selected.insert(hit)
-                    dragVisited.insert(hit)
-                }
+                marqueeAnchor = pt
+                selectionBase = selected
+                marqueeRect = CGRect(origin: pt, size: .zero)
+                applyMarquee(to: pt)
             },
             onMove: { pt in
                 guard marquee else { return }
-                let from = dragLastPoint ?? pt
-                let dist = hypot(pt.x - from.x, pt.y - from.y)
-                let steps = max(1, Int(dist / 5) + 1)
-                for i in 1...steps {
-                    let t = CGFloat(i) / CGFloat(steps)
-                    let p = CGPoint(x: from.x + (pt.x - from.x) * t,
-                                    y: from.y + (pt.y - from.y) * t)
-                    if let hit = hitPath(p), !dragVisited.contains(hit) {
-                        dragVisited.insert(hit)
-                        selected.insert(hit)
-                    }
-                }
-                dragLastPoint = pt
+                applyMarquee(to: pt)
             },
             onEnd: {
                 marquee = false
-                dragLastPoint = nil
-                dragVisited.removeAll()
+                marqueeAnchor = nil
+                marqueeRect = nil
+                selectionBase = []
             },
             onTitleLongPress: { _ in toggleSelectMode() },
             isTitlePoint: { pt in isTitlePoint(pt) }
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// 用「起点→当前点」围成的矩形去命中卡片：区域内（哪怕只是压到一角）全部选中，
+    /// 和电脑上鼠标拉框选文件是一个意思，不再只看手指划过的那条线
+    private func applyMarquee(to pt: CGPoint) {
+        guard let a = marqueeAnchor else { return }
+        let r = CGRect(x: min(a.x, pt.x), y: min(a.y, pt.y),
+                       width: abs(pt.x - a.x), height: abs(pt.y - a.y))
+        marqueeRect = r
+        var next = selectionBase
+        for (k, f) in frames where f.intersects(r) {
+            next.insert(k)
+        }
+        selected = next
     }
 
     /// 标题栏高度：普通卡封面 145、视频卡封面 80（与 FnFileCard 的 coverHeight 一致）
@@ -721,7 +747,7 @@ struct BrowseView: View {
             let dx = max(r.minX - p.x, 0, p.x - r.maxX)
             let dy = max(r.minY - p.y, 0, p.y - r.maxY)
             let d = hypot(dx, dy)
-            if d <= 6, best == nil || d < best!.1 { best = (k, d) }
+            if d <= 12, best == nil || d < best!.1 { best = (k, d) }
         }
         return best?.0
     }
