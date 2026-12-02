@@ -63,31 +63,38 @@ final class CoverStore {
     }
 
     /// 清理某个视频目录下「图片」文件夹里、名字对不上任何视频的图（只保留与视频同名的封面）
-    /// - Returns: 扫到几张、删掉几张
+    /// 直接对本地目录做列举 / 删除，不绕相对路径，删完再列一次确认
+    /// - Returns: 扫到几张、删掉几张、剩几张
     @discardableResult
     func pruneFrames(share: String, videoDir: String, videoNames: [String]) -> (scanned: Int, removed: Int, left: Int) {
         let framesDir = videoDir.contains("/图片") ? videoDir : FnUtils.join(videoDir, "图片")
-        // 统一 Unicode 归一化 + 忽略大小写：中文文件名常出现 NFD/NFC 不一致，直接比会全部对不上
+        let dirURL = localURL(share: share, path: framesDir)
+        guard fm.fileExists(atPath: dirURL.path) else { return (0, 0, 0) }
+
         func norm(_ s: String) -> String {
             ((s as NSString).deletingPathExtension).precomposedStringWithCanonicalMapping.lowercased()
         }
         let bases = Set(videoNames.filter { !$0.isEmpty }.map(norm))
         guard !bases.isEmpty else { return (0, 0, 0) }
+
+        let keep: Set<String> = ["封面", "cover", "folder", "poster"]
         var scanned = 0
         var removed = 0
-        for p in listLocalFiles(share: share, subPath: framesDir) {
-            let name = FnUtils.fileName(p)
-            if name.hasPrefix(".") { continue }
+        let files = (try? fm.contentsOfDirectory(at: dirURL,
+                                                includingPropertiesForKeys: [.isRegularFileKey],
+                                                options: [.skipsHiddenFiles])) ?? []
+        for f in files {
+            let isFile = (try? f.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile ?? false
+            if !isFile { continue }
             scanned += 1
-            let base = norm(name)
-            if base == "封面" || base == "cover" || base == "folder" || base == "poster" { continue }
-            if !bases.contains(base) {
-                // 删完确认真的不存在了才算数（之前只发指令不看结果，才会出现「说删了其实还在」）
-                remove(share: share, path: p)
-                if !localExists(share: share, path: p) { removed += 1 }
-            }
+            let base = norm(f.lastPathComponent)
+            if keep.contains(base) { continue }
+            if bases.contains(base) { continue }
+            // 同名视频存在就算对上，删掉这一张
+            try? fm.removeItem(at: f)
+            if !fm.fileExists(atPath: f.path) { removed += 1 }
         }
-        let left = listLocalFiles(share: share, subPath: framesDir).count
+        let left = ((try? fm.contentsOfDirectory(atPath: dirURL.path)) ?? []).count
         return (scanned, removed, left)
     }
 

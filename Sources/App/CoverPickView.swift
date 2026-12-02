@@ -301,6 +301,8 @@ struct CoverPickView: View {
     let server: ServerConfig
     let password: String
     let item: FileItem
+    /// 同一目录里的视频名（列表页直接给，清理杂图用，不依赖再连一次 SMB）
+    var siblingVideos: [String] = []
     /// 拖动松手后的临时预览（卡片封面实时看效果）
     var onPreview: (UIImage?) -> Void = { _ in }
     /// 提取完成（保存到共享盘 + 手机备份）
@@ -314,7 +316,6 @@ struct CoverPickView: View {
     @State private var slider: Double = 0
     @State private var dragging = false
     @State private var ready = false
-    /// 看门狗正在硬恢复：这期间不接收播放器的位置回报，滑条不会被拉回 0
     @State private var busy = false
     /// 定位刚结束的这段时间里忽略播放器回报的旧位置（避免滑条往回跳、画面抖）
     @State private var ignorePosUntil = Date.distantPast
@@ -652,13 +653,14 @@ struct CoverPickView: View {
 
         // 存好后扫一遍当前视频目录，把「图片」里对不上任何视频的图清掉
         note = "正在清理多余封面图…"
-        if let list = try? await SMBStore.shared.list(server: server, password: password, path: dir) {
-            let names = list.filter { !$0.isDirectory && $0.isVideo }.map { $0.name }
-            let r = CoverStore.shared.pruneFrames(share: server.share, videoDir: dir, videoNames: names)
-            msg += "，清理 \(r.removed) 张（扫 \(r.scanned) 剩 \(r.left)）"
-        } else {
-            msg += "（清理未执行：读不到视频列表）"
+        var names = siblingVideos
+        if names.isEmpty,
+           let list = try? await SMBStore.shared.list(server: server, password: password, path: dir) {
+            names = list.filter { !$0.isDirectory && $0.isVideo }.map { $0.name }
         }
+        if names.isEmpty { names = [item.name] }
+        let r = CoverStore.shared.pruneFrames(share: server.share, videoDir: dir, videoNames: names)
+        msg += "，清理 \(r.removed) 张（扫 \(r.scanned) 剩 \(r.left)）"
 
         note = msg
         busy = false

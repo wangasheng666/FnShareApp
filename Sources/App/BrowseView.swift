@@ -247,6 +247,7 @@ struct BrowseView: View {
         .sheet(isPresented: $showBatchCover) { batchCoverSheet }
         .sheet(item: $pickTarget) { target in
             CoverPickView(server: server!, password: pwd, item: target,
+                          siblingVideos: pageItems.filter { $0.isVideo }.map { $0.name },
                           onPreview: { img in
                               model.coverPickPreviewPath = target.path
                               model.coverPickPreview = img
@@ -552,8 +553,8 @@ struct BrowseView: View {
                 .scrollIndicators(.hidden)
                 // 进文件夹永远从顶部开始，不会带着上一页残留的滚动位置（那样距离就会变）
                 .defaultScrollAnchor(.top)
-                // 平时可以正常滚动；只有「按住拖拽框选」那一下临时锁住滚动
-                .scrollDisabled(selectMode && marquee)
+                // 滚动始终可用；选择模式下的拖动由 UIKit 手势层自己接管并做边缘自动滚动
+                .scrollDisabled(false)
                 // 内容一直画到屏幕最底下，底部不会再露出一条白色区域
                 .ignoresSafeArea(edges: .bottom)
                 .safeAreaPadding(.bottom, 30)
@@ -675,7 +676,8 @@ struct BrowseView: View {
                 marquee = false
                 dragLastPoint = nil
                 dragVisited.removeAll()
-            }
+            },
+            canBeginAt: { pt in hitPath(pt) != nil }
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
