@@ -939,10 +939,9 @@ struct BrowseView: View {
                 self.syncLabel = "检查封面目录：\(framesDir)"
                 // 本地镜像目录 + NAS 上的真实目录都要有
                 CoverStore.shared.ensureFolder(share: server.share, path: framesDir)
-                let ok = await SMBStore.shared.ensureFolder(server: server, password: pwd, path: framesDir)
-                if !ok {
+                if let reason = await SMBStore.shared.ensureFolderDetailed(server: server, password: pwd, path: framesDir) {
                     await MainActor.run {
-                        self.model.toast("「图片」文件夹没建成功：\(framesDir)")
+                        self.model.toast("「图片」文件夹没建成功：\(reason)")
                     }
                 }
             }

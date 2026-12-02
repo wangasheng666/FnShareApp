@@ -167,19 +167,43 @@ actor SMBStore {
 
     /// 确保某个目录存在：存在就返回 true，不存在就新建；建完还会再确认一次
     func ensureFolder(server: ServerConfig, password: String, path: String) async -> Bool {
-        guard let c = try? await client(server, password: password) else { return false }
+        await ensureFolderDetailed(server: server, password: password, path: path) == nil
+    }
+
+    /// 确保目录存在；返回 nil 表示成功，否则返回失败原因（用于界面提示）
+    /// 判断存在与否不用 attributesOfItem（对刚建的目录常常查不到），改成列父目录看名字
+    func ensureFolderDetailed(server: ServerConfig, password: String, path: String) async -> String? {
+        guard let c = try? await client(server, password: password) else { return "连接共享失败" }
         let p = normalize(path)
-        if (try? await c.attributesOfItem(atPath: p)) != nil { return true }
-        do {
-            try await c.createDirectory(atPath: p)
-        } catch {
-            // 常见报错是「已存在」，所以不看报错，改成再确认一次
+        let parent = FnUtils.parentPath(p)
+        let base = (p as NSString).lastPathComponent
+
+        func names() async -> [String]? {
+            guard let raw = try? await c.contentsOfDirectory(atPath: parent) else { return nil }
+            return raw.compactMap { $0[.nameKey] as? String }
         }
-        if (try? await c.attributesOfItem(atPath: p)) != nil { return true }
-        // 再试一次（偶发连接抖动）
-        Thread.sleep(forTimeInterval: 0.15)
-        try? await c.createDirectory(atPath: p)
-        return (try? await c.attributesOfItem(atPath: p)) != nil
+        func found(_ list: [String]) -> Bool {
+            list.contains { $0.compare(base, options: .caseInsensitive) == .orderedSame }
+        }
+
+        if let list = await names(), found(list) { return nil }
+
+        var lastErr: String?
+        for _ in 0..<2 {
+            do {
+                try await c.createDirectory(atPath: p)
+            } catch {
+                lastErr = error.localizedDescription
+            }
+            if let list = await names(), found(list) { return nil }
+            if (try? await c.attributesOfItem(atPath: p)) != nil { return nil }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+
+        if let list = await names() {
+            return "建目录失败（父目录 \(parent) 里有 \(list.count) 项，没有「\(base)」）：\(lastErr ?? "未知原因")"
+        }
+        return "父目录打不开：\(parent)"
     }
 
     func write(server: ServerConfig, password: String, data: Data, to path: String) async throws {
