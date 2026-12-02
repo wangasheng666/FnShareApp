@@ -129,6 +129,18 @@ actor SMBStore {
         return try await c.contents(atPath: path)
     }
 
+    // MARK: 下载到本地（带进度，不限大小）
+    /// progress: (已下载字节, 总字节)，在 SMB 读取线程里回调，调用方自己切主线程
+    func download(server: ServerConfig, password: String, path: String, to dest: URL,
+                  progress: @escaping (Int64, Int64) -> Void) async throws {
+        let c = try await client(server, password: password)
+        let data = try await c.contents(atPath: path, progress: { received, total in
+            progress(received, total)
+        })
+        try data.write(to: dest, options: .atomic)
+        progress(Int64(data.count), Int64(data.count))
+    }
+
     // MARK: 文件操作
     func remove(server: ServerConfig, password: String, path: String) async throws {
         let c = try await client(server, password: password)

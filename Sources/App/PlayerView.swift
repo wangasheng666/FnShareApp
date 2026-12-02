@@ -12,6 +12,8 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published var totalText: String = "00:00"
     @Published var finished = false
     @Published var stateText: String = "准备中"
+    /// 已缓存百分比（时间条上那条灰色）
+    @Published var buffered: Double = 0
 
     var isUserSeeking = false
 
@@ -22,13 +24,17 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     func open(_ url: URL, autoplay: Bool = true) {
         let media = VLCMedia(url: url)
-        media.addOption(":network-caching=4000")
-        media.addOption(":file-caching=4000")
-        media.addOption(":clock-jitter=0")
-        media.addOption(":clock-synchro=0")
+        // SMB 直连播放：给够缓存才不卡；clock-jitter/synchro=0 在 SMB 上反而更容易抖
+        media.addOption(":network-caching=2000")
+        media.addOption(":file-caching=2000")
+        // 开硬件解码（GPU），软解 4K/H.265 会明显卡顿
+        media.addOption(":avcodec-hw=any")
         media.addOption(":no-video-title-show")
+        // 内嵌字幕用系统字体，避免中文变成一串方块
+        media.addOption(":freetype-font=PingFang SC")
         player.media = media
         finished = false
+        buffered = 0
         if autoplay { player.play() }
     }
 
@@ -86,10 +92,17 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let pos = Double(player.position)
         let cur = player.time.stringValue
         let len = player.media?.length.stringValue ?? "00:00"
+        var buf: Double = 0
+        if player.responds(to: NSSelectorFromString("bufferingLevel")) {
+            buf = Double((player.value(forKey: "bufferingLevel") as? NSNumber)?.floatValue ?? 0)
+        }
         DispatchQueue.main.async {
             if !self.isUserSeeking { self.position = pos }
             self.currentText = cur
             self.totalText = len
+            // VLC 的 bufferingLevel 是 0–100 的百分比，有少数版本给 0–1
+            let b = buf > 1.0 ? buf / 100.0 : buf
+            self.buffered = max(self.buffered, min(1, max(0, b)))
         }
     }
 
@@ -127,20 +140,54 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         return raw.map { $0.intValue }
     }
 
+    /// 可切换的音轨（过滤掉 id = -1 的「Disable」项，那一项就是没声音）
+    func audioTrackList() -> [(id: Int, name: String)] {
+        let ids = audioTrackIDs()
+        let names = audioTitles()
+        var out: [(Int, String)] = []
+        for (i, id) in ids.enumerated() where id >= 0 {
+            let nm = names.indices.contains(i) ? names[i] : ""
+            out.append((id, nm))
+        }
+        return out
+    }
+
     func subtitleTrackIDs() -> [Int] {
         guard player.responds(to: NSSelectorFromString("videoSubTitlesIndexes")) else { return [] }
         let raw = player.value(forKey: "videoSubTitlesIndexes") as? [NSNumber] ?? []
         return raw.map { $0.intValue }
     }
 
+    /// 可切换的字幕（同样过滤 -1 = 关闭）
+    func subtitleTrackList() -> [(id: Int, name: String)] {
+        let ids = subtitleTrackIDs()
+        let names = subtitleTitles()
+        var out: [(Int, String)] = []
+        for (i, id) in ids.enumerated() where id >= 0 {
+            let nm = names.indices.contains(i) ? names[i] : ""
+            out.append((id, nm))
+        }
+        return out
+    }
+
     func setAudioTrackID(_ id: Int) {
         guard player.responds(to: NSSelectorFromString("setCurrentAudioTrackIndex:")) else { return }
         player.perform(NSSelectorFromString("setCurrentAudioTrackIndex:"), with: NSNumber(value: id))
+        // VLC 切音轨要等下一个关键帧才生效，重新定位一下立刻刷新
+        nudgeAfterTrackSwitch()
     }
 
     func setSubtitleTrackID(_ id: Int) {
         guard player.responds(to: NSSelectorFromString("setCurrentVideoSubTitlesIndex:")) else { return }
         player.perform(NSSelectorFromString("setCurrentVideoSubTitlesIndex:"), with: NSNumber(value: id))
+        nudgeAfterTrackSwitch()
+    }
+
+    private func nudgeAfterTrackSwitch() {
+        let t = player.currentTime
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            self.player.currentTime = t
+        }
     }
 
     /// 当前片源时长（秒）
@@ -221,7 +268,7 @@ struct PlayerView: View {
     @State private var subtitleOn = false
     @State private var subIndex = -1
     @State private var audioIndex = -1
-    @State private var quality = "超清 1080P"
+    @State private var quality = "无损 原片"
     @State private var sound = "标准音效"
     @State private var aspect = "原始比例"
     @State private var videoScale: Double = 1.0
@@ -240,6 +287,8 @@ struct PlayerView: View {
     @State private var boosting = false
     @State private var longPressTimer: Timer?
     @State private var downloading = false
+    @State private var dlProgress: Double = 0
+    @State private var dlSpeed: String = ""
     /// 上下滑动切集时画面的跟手位移
     @State private var dragOffset: CGSize = .zero
 
@@ -315,6 +364,37 @@ struct PlayerView: View {
                 }
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .allowsHitTesting(false)
+            }
+
+            // 下载进度
+            if downloading {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("正在下载 \(current?.name ?? "")")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.22))
+                            Capsule().fill(FnColor.blue)
+                                .frame(width: max(0, g.size.width * dlProgress))
+                        }
+                    }
+                    .frame(height: 6)
+                    HStack {
+                        Text("\(Int(dlProgress * 100))%")
+                        Spacer()
+                        Text(dlSpeed)
+                    }
+                    .font(.system(size: 11)).monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.75))
+                }
+                .padding(12)
+                .frame(width: 270)
+                .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .padding(.top, 90)
                 .allowsHitTesting(false)
             }
         }
@@ -532,11 +612,24 @@ struct PlayerView: View {
                 Text(controller.currentText)
                     .font(.system(size: 11)).monospacedDigit()
                     .foregroundStyle(.white.opacity(0.85))
-                Slider(value: $seekValue, in: 0...1, onEditingChanged: { editing in
-                    controller.isUserSeeking = editing
-                    if !editing { controller.seek(seekValue) }
-                })
-                .tint(.white)
+                VStack(spacing: 2) {
+                    // 已缓存进度（灰色那条）
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.16))
+                            Capsule().fill(Color.white.opacity(0.45))
+                                .frame(width: max(0, g.size.width * controller.buffered))
+                        }
+                    }
+                    .frame(height: 3)
+                    .padding(.horizontal, 14)
+
+                    Slider(value: $seekValue, in: 0...1, onEditingChanged: { editing in
+                        controller.isUserSeeking = editing
+                        if !editing { controller.seek(seekValue) }
+                    })
+                    .tint(.white)
+                }
                 Text(controller.totalText)
                     .font(.system(size: 11)).monospacedDigit()
                     .foregroundStyle(.white.opacity(0.85))
@@ -569,7 +662,7 @@ struct PlayerView: View {
                 textItem("语言") { panel = .audio }
                 textItem(rate == 1 ? "倍速" : "\(fmtRate(rate))x") { cycleRate() }
                 textItem("字幕") { panel = .subtitle }
-                textItem(quality.contains("1080") ? "超清" : quality) { panel = .quality }
+                textItem(quality) { panel = .quality }
                 Button { panel = .settings } label: {
                     Image(systemName: "gearshape")
                         .font(.system(size: 16))
@@ -663,17 +756,18 @@ struct PlayerView: View {
 
     private var audioPanel: some View {
         VStack(spacing: 0) {
-            let titles = controller.audioTitles()
-            let ids = controller.audioTrackIDs()
-            let names = titles.isEmpty ? ["音轨 1"] : titles
-            ForEach(Array(names.enumerated()), id: \.offset) { i, name in
-                let id = ids.indices.contains(i) ? ids[i] : i
-                panelRow(text: name.isEmpty ? "音轨 \(i + 1)" : cleanName(name),
-                         active: audioIndex == id || (audioIndex < 0 && i == 0)) {
-                    controller.setAudioTrackID(id)
-                    audioIndex = id
-                    panel = .none
-                    model.toast("已切换音轨：\(name.isEmpty ? "音轨 \(i + 1)" : cleanName(name))")
+            let list = controller.audioTrackList()
+            if list.isEmpty {
+                panelRow(text: "暂无可切换音轨", active: false) { panel = .none }
+            } else {
+                ForEach(Array(list.enumerated()), id: \.offset) { i, tr in
+                    panelRow(text: tr.name.isEmpty ? "音轨 \(i + 1)" : cleanName(tr.name),
+                             active: audioIndex == tr.id) {
+                        controller.setAudioTrackID(tr.id)
+                        audioIndex = tr.id
+                        panel = .none
+                        model.toast("已切换音轨：\(tr.name.isEmpty ? "音轨 \(i + 1)" : cleanName(tr.name))")
+                    }
                 }
             }
         }
@@ -688,22 +782,14 @@ struct PlayerView: View {
                 subtitleOn = false
                 panel = .none
             }
-            let titles = controller.subtitleTitles()
-            let ids = controller.subtitleTrackIDs()
-            if titles.isEmpty {
-                panelRow(text: "内嵌字幕", active: subIndex >= 0) {
-                    let id = ids.first ?? 0
-                    controller.setSubtitleTrackID(id)
-                    subIndex = id
-                    subtitleOn = true
-                    panel = .none
-                }
+            let list = controller.subtitleTrackList()
+            if list.isEmpty {
+                panelRow(text: "暂无字幕（同名字幕文件会自动加载）", active: false) { panel = .none }
             } else {
-                ForEach(Array(titles.enumerated()), id: \.offset) { i, name in
-                    let id = ids.indices.contains(i) ? ids[i] : i
-                    panelRow(text: name.isEmpty ? "字幕 \(i + 1)" : cleanName(name), active: subIndex == id) {
-                        controller.setSubtitleTrackID(id)
-                        subIndex = id
+                ForEach(Array(list.enumerated()), id: \.offset) { i, tr in
+                    panelRow(text: tr.name.isEmpty ? "字幕 \(i + 1)" : cleanName(tr.name), active: subIndex == tr.id) {
+                        controller.setSubtitleTrackID(tr.id)
+                        subIndex = tr.id
                         subtitleOn = true
                         panel = .none
                     }
@@ -716,16 +802,17 @@ struct PlayerView: View {
     private var qualityPanel: some View {
         VStack(spacing: 0) {
             ForEach(qualityOptions, id: \.self) { q in
-                let has = variantIndex(for: q) != nil
-                panelRow(text: has ? q : "\(q)（无此片源）", active: quality == q) {
-                    switchQuality(q)
+                panelRow(text: q, active: quality == q) {
+                    quality = q
+                    panel = .none
+                    model.toast("原片无损直连播放，不切换片源")
                 }
             }
             Divider().background(Color.white.opacity(0.1)).padding(.vertical, 4)
             ForEach(["标准音效", "至臻影音", "清晰人声", "超重低音", "立体环绕"], id: \.self) { s in
                 panelRow(text: s, active: sound == s) { sound = s }
             }
-            Text("画质切换 = 切换到同文件夹里同名不同清晰度的片源；只有一个文件时会提示没有其它清晰度")
+            Text("始终按原始文件直链播放，清晰度就是片源本身的清晰度")
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.45))
                 .padding(.horizontal, 14)
@@ -734,62 +821,7 @@ struct PlayerView: View {
         .padding(.bottom, 10)
     }
 
-    private let qualityOptions = ["无损", "超清 1080P", "高清 720P", "流畅 480P"]
-
-    /// 清晰度关键字（按顺序匹配文件名）
-    private func qualityKeywords(_ q: String) -> [String] {
-        switch q {
-        case "无损": return ["2160", "4k", "uhd", "原盘", "remux"]
-        case "超清 1080P": return ["1080"]
-        case "高清 720P": return ["720"]
-        default: return ["480", "360", "480p"]
-        }
-    }
-
-    /// 在同一个列表里找「同剧集、同集数」的另一个清晰度文件
-    private func variantIndex(for q: String) -> Int? {
-        guard let cur = current else { return nil }
-        let keys = qualityKeywords(q)
-        let curEp = episodeTag(cur.name)
-        for (i, it) in episodes.enumerated() where it.path != cur.path {
-            let n = it.name.lowercased()
-            guard keys.contains(where: { n.contains($0) }) else { continue }
-            if let a = curEp, let b = episodeTag(it.name) {
-                if a == b { return i }
-            } else if commonPrefix(cur.name.lowercased(), it.name.lowercased()) >= 6 {
-                return i
-            }
-        }
-        return nil
-    }
-
-    private func episodeTag(_ name: String) -> String? {
-        guard let re = try? NSRegularExpression(pattern: "[sS](\\d{1,2})[eE](\\d{1,3})") else { return nil }
-        let ns = name as NSString
-        guard let m = re.firstMatch(in: name, range: NSRange(location: 0, length: ns.length)) else { return nil }
-        return ns.substring(with: m.range).lowercased()
-    }
-
-    private func commonPrefix(_ a: String, _ b: String) -> Int {
-        var n = 0
-        for (x, y) in zip(a, b) {
-            if x == y { n += 1 } else { break }
-        }
-        return n
-    }
-
-    private func switchQuality(_ q: String) {
-        quality = q
-        guard let idx = variantIndex(for: q) else {
-            model.toast("当前文件夹里没有「\(q)」的其它片源")
-            panel = .none
-            return
-        }
-        let keep = Double(controller.player.position)
-        model.toast("已切换到 \(q)")
-        panel = .none
-        play(at: idx, resume: keep)
-    }
+    private let qualityOptions = ["无损 原片", "超清 1080P", "高清 720P", "流畅 480P"]
 
     private var settingsPanel: some View {
         VStack(spacing: 0) {
@@ -907,29 +939,50 @@ struct PlayerView: View {
         }
     }
 
-    /// 下载当前视频到 App 的 Documents/下载/（文件 App 里能看到）
+    /// 下载当前视频到 App 的 Documents/下载/（文件 App 里能看到），带进度和速度，不限大小
     private func downloadCurrent() {
         guard let cur = current, !downloading else { return }
         downloading = true
+        dlProgress = 0
+        dlSpeed = ""
         model.toast("开始下载：\(cur.name)")
+
+        let pwd = model.password(for: server)
+        let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("下载", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent(cur.name)
+
+        var lastTime = Date().timeIntervalSince1970
+        var lastBytes: Int64 = 0
+
         Task {
-            defer { DispatchQueue.main.async { self.downloading = false } }
             do {
-                let data = try await SMBStore.shared.readData(
+                try await SMBStore.shared.download(
                     server: server,
-                    password: model.password(for: server),
+                    password: pwd,
                     path: cur.path,
-                    maxSize: 600 * 1024 * 1024)
-                let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                    .appendingPathComponent("下载", isDirectory: true)
-                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let dest = dir.appendingPathComponent(cur.name)
-                try data.write(to: dest, options: .atomic)
+                    to: dest
+                ) { received, total in
+                    DispatchQueue.main.async {
+                        if total > 0 { self.dlProgress = min(0.999, Double(received) / Double(total)) }
+                        let now = Date().timeIntervalSince1970
+                        if now - lastTime >= 0.5 {
+                            let bps = Double(received - lastBytes) / max(0.001, now - lastTime)
+                            self.dlSpeed = ByteCountFormatter.string(fromByteCount: Int64(bps), countStyle: .file) + "/s"
+                            lastTime = now
+                            lastBytes = received
+                        }
+                    }
+                }
                 await MainActor.run {
+                    self.downloading = false
+                    self.dlProgress = 1
                     model.toast("已下载到「下载/\(cur.name)」")
                 }
             } catch {
                 await MainActor.run {
+                    self.downloading = false
                     model.toast("下载失败：\(error.localizedDescription)")
                 }
             }
@@ -952,25 +1005,50 @@ struct PlayerView: View {
                 controller.seek(resume)
             }
         }
-        if let sub = subtitleURL(for: episodes[i]) {
-            controller.addExternalSubtitle(sub)
-        }
+        loadSubtitle(for: episodes[i])
     }
 
-    private func playNext() {        if index + 1 < episodes.count {
+    private func playNext() {
+        if index + 1 < episodes.count {
             play(at: index + 1)
         } else {
             controller.stateText = "最后一集"
         }
     }
 
-    private func subtitleURL(for item: FileItem) -> URL? {
+    /// 加载同名外挂字幕：从 SMB 读出来 → 自动识别 UTF-8 / GBK(GB18030) → 转成 UTF-8 存本地 → 再挂给播放器
+    /// 原来直接把 SMB 地址丢给 VLC，GBK 的字幕会被当 UTF-8 解，中文全变成一串方块
+    private func loadSubtitle(for item: FileItem) {
         let stem = (item.path as NSString).deletingPathExtension
-        for ext in ["srt", "ass", "ssa", "vtt"] {
-            let p = stem + "." + ext
-            if let u = FnUtils.smbURL(server: server, path: p, password: model.password(for: server)) { return u }
+        let cands = ["srt", "ass", "ssa", "vtt"].map { stem + "." + $0 }
+        let pwd = model.password(for: server)
+        Task {
+            for p in cands {
+                let ok = await SMBStore.shared.exists(server: server, password: pwd, path: p)
+                guard ok == true else { continue }
+                do {
+                    let data = try await SMBStore.shared.readData(server: server, password: pwd, path: p, maxSize: 20 * 1024 * 1024)
+                    let text = PlayerView.decodeSubtitle(data)
+                    let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                        .appendingPathComponent("字幕缓存", isDirectory: true)
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let dest = dir.appendingPathComponent((p as NSString).lastPathComponent)
+                    if let d = text.data(using: .utf8) {
+                        try? d.write(to: dest, options: .atomic)
+                        await MainActor.run { controller.addExternalSubtitle(dest) }
+                    }
+                } catch { }
+                return
+            }
         }
-        return nil
+    }
+
+    static func decodeSubtitle(_ data: Data) -> String {
+        if let s = String(data: data, encoding: .utf8), !s.contains("\u{FFFD}") { return s }
+        let gb = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+        if let s = String(data: data, encoding: String.Encoding(rawValue: gb)) { return s }
+        if let s = String(data: data, encoding: .utf16) { return s }
+        return String(data: data, encoding: .isoLatin1) ?? ""
     }
 
     private func close() {
