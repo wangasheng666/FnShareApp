@@ -27,7 +27,10 @@ final class BatchCoverExtractor {
     func run(server: ServerConfig, password: String, videos: [FileItem], second: Int,
              progress: @escaping (Int, Int, String) -> Void) async -> Outcome {
         canvas.backgroundColor = .black
-        canvas.isHidden = true
+        // 不要 isHidden：隐藏的 drawable 上 VLC 常常渲染不出画面，快照就是黑图/坏图
+        canvas.isHidden = false
+        canvas.alpha = 0.02
+        canvas.isUserInteractionEnabled = false
         // 把画布挂到窗口外面（不可见），让 VLC 的 video output 真正跑起来，
         // 否则抽帧常常抽不到画面
         DispatchQueue.main.sync {
@@ -89,9 +92,9 @@ final class BatchCoverExtractor {
         p.media = media
         p.play()
 
-        // 等时长解析出来（最多 12 秒；SMB 上的 mkv 有时要读到尾部索引才给时长）
+        // 等时长解析出来（最多 6 秒；SMB 上的 mkv 有时要读到尾部索引才给时长）
         var lengthMs = 0
-        let parseDeadline = Date().addingTimeInterval(12)
+        let parseDeadline = Date().addingTimeInterval(6)
         while Date() < parseDeadline {
             lengthMs = Int(media.length.intValue)
             if lengthMs > 0 { break }
@@ -161,21 +164,17 @@ final class BatchCoverExtractor {
 
     /// 暂停后截图；每次失败就再播一小段让解码器吐帧，最多试 tries 次
     private func pauseAndSnap(_ p: VLCMediaPlayer, tmp: String, tries: Int) -> Data? {
-        p.play()
-        usleep(200_000)
-        p.pause()
-        usleep(120_000)
-        for i in 0..<max(1, tries) {
+        for _ in 0..<max(1, tries) {
+            p.play()
+            usleep(180_000)
+            p.pause()
+            usleep(120_000)
             try? FileManager.default.removeItem(atPath: tmp)
             if fnSnapshotFrame(p, to: tmp), let raw = fnReadStableImage(tmp),
                fnJPEGLooksComplete(raw) {
-                return raw
-            }
-            if i < tries - 1 {
-                p.play()
-                usleep(350_000)
-                p.pause()
-                usleep(120_000)
+                // 用 iOS 自己重新编码一次：libvlc 直接写出的 JPEG 在「文件」里常常
+                // 连缩略图都不给（显示成占位图），顺便把黑帧判掉
+                if let fixed = fnNormalizeSnapshot(raw) { return fixed }
             }
         }
         return nil
@@ -226,6 +225,8 @@ func fnReadStableImage(_ path: String, timeout: Double = 3.0) -> Data? {
 /// 轻量校验：只解出一张 240px 缩略图，能解出来就说明 JPEG 是完整的，
 /// 不会像整图解码那样吃掉几十 MB 内存
 func fnJPEGLooksComplete(_ data: Data) -> Bool {
+    // 必须真的以 FF D9 结尾：libvlc 边写边被读走时会留下半截文件（占位图的根源）
+    guard data.count > 1024, data.suffix(2) == Data([0xFF, 0xD9]) else { return false }
     guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
     guard CGImageSourceGetCount(src) > 0 else { return false }
     let opts: [CFString: Any] = [
@@ -234,4 +235,41 @@ func fnJPEGLooksComplete(_ data: Data) -> Bool {
         kCGImageSourceCreateThumbnailWithTransform: true
     ]
     return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) != nil
+}
+
+/// 把 libvlc 的快照重新过一遍 iOS 的编码器：尺寸保持视频原始比例，
+/// 得到的一定是系统能认、能出缩略图的标准 JPEG
+func fnNormalizeSnapshot(_ data: Data) -> Data? {
+    guard let img = UIImage(data: data), img.size.width >= 16, img.size.height >= 16 else { return nil }
+    if fnIsNearlyBlack(img) { return nil }
+    let size = img.size
+    let fmt = UIGraphicsImageRendererFormat()
+    fmt.scale = 1
+    fmt.opaque = true
+    fmt.preferredRange = .standard
+    let out = UIGraphicsImageRenderer(size: size, format: fmt).image { _ in
+        UIColor.black.setFill()
+        UIBezierPath(rect: CGRect(origin: .zero, size: size)).fill()
+        img.draw(in: CGRect(origin: .zero, size: size))
+    }
+    return out.jpegData(compressionQuality: 0.9)
+}
+
+/// 黑帧判定：缩到 16×16 采样，几乎没有亮点就当没抽到画面
+private func fnIsNearlyBlack(_ img: UIImage) -> Bool {
+    let n = 16
+    var buf = [UInt8](repeating: 0, count: n * n * 4)
+    guard let cg = img.cgImage,
+          let cs = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(data: &buf, width: n, height: n, bitsPerComponent: 8,
+                              bytesPerRow: n * 4, space: cs,
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+        return false
+    }
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: n, height: n))
+    var bright = 0
+    for i in stride(from: 0, to: buf.count, by: 4) {
+        if Int(buf[i]) + Int(buf[i + 1]) + Int(buf[i + 2]) > 45 { bright += 1 }
+    }
+    return bright * 200 < n * n   // 亮点不到 0.5%
 }

@@ -204,9 +204,9 @@ final class FnScrubEngine: ObservableObject {
         guard let player else { return }
         player.position = Float(p)
 
-        // 等时间码真的走到目标附近（0.55 秒封顶）
+        // 等时间码真的走到目标附近（1.2 秒封顶；太短会把「慢但正常」的定位误判成卡死）
         var landed = false
-        let deadline = Date().addingTimeInterval(0.55)
+        let deadline = Date().addingTimeInterval(1.2)
         while Date() < deadline {
             lock.lock()
             let hasNewer = latest != nil
@@ -216,7 +216,7 @@ final class FnScrubEngine: ObservableObject {
             if st == .buffering || st == .opening { usleep(20_000); continue }
             if let ms = player.media?.length.intValue, ms > 0 {
                 let cur = Double(player.time.intValue) / 1000.0
-                if abs(cur / (Double(ms) / 1000.0) - p) < 0.03 { landed = true; break }
+                if abs(cur / (Double(ms) / 1000.0) - p) < 0.06 { landed = true; break }
             }
             usleep(20_000)
         }
@@ -224,7 +224,7 @@ final class FnScrubEngine: ObservableObject {
         // 暂停态很多片源不会重画：短播一下再停，只播这一小段，不会叠加
         if !player.isPlaying {
             player.play()
-            usleep(120_000)
+            usleep(220_000)
         }
         player.pause()
 
@@ -236,23 +236,31 @@ final class FnScrubEngine: ObservableObject {
         }
     }
 
-    /// 看门狗：连续两次定位没落到目标（或 2.5 秒没有任何一帧成功）= VLC 内部堵住，
-    /// 直接重建输入并跳回目标位置硬恢复，绝不让画面一直卡着。
-    func healthCheck(_ currentPos: Double, recovered: @escaping () -> Void) {
+    /// 看门狗：连续多次定位没落到目标（或 5 秒没有任何一帧成功）= VLC 内部堵住，
+    /// 直接重建输入并跳回目标位置硬恢复。恢复期间会临时占用 isUserSeeking，
+    /// 免得播放器重新打开时回报的 0 把滑条拉回原点。
+    /// - Parameters:
+    ///   - currentPos: 界面当前滑条位置（0…1）
+    ///   - willRecover: 即将重建输入（主线程，用于锁住滑条）
+    ///   - recovered: 恢复完成，回传最终的滑条位置
+    func healthCheck(_ currentPos: Double,
+                     willRecover: @escaping () -> Void,
+                     recovered: @escaping (Double) -> Void) {
         lock.lock()
         let busy = scheduled || latest != nil
-        let active = Date().timeIntervalSince(lastActivity) < 4
+        let active = Date().timeIntervalSince(lastActivity) < 5
         lock.unlock()
         guard !busy, active else { return }
 
         queue.async {
             guard !self.recovering else { return }
-            let stalled = self.missCount >= 2 || Date().timeIntervalSince(self.lastGood) > 2.5
+            let stalled = self.missCount >= 3 || Date().timeIntervalSince(self.lastGood) > 5
             guard stalled else { return }
             guard let player = self.player, let url = self.url else { return }
             self.recovering = true
             self.missCount = 0
             let pos = min(max(self.target, Double(currentPos)), 1)
+            DispatchQueue.main.async { willRecover() }
             player.stop()
             let media = VLCMedia(url: url)
             media.addOption(":network-caching=320")
@@ -263,13 +271,24 @@ final class FnScrubEngine: ObservableObject {
             media.addOption(":no-video-title-show")
             player.media = media
             player.play()
-            usleep(800_000)
-            player.position = Float(pos)
-            usleep(300_000)
+
+            // 重新打开后要一直重试到时间码真的落在目标附近，否则位置会停在 0
+            var ok = false
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline {
+                usleep(180_000)
+                player.position = Float(pos)
+                usleep(140_000)
+                if let ms = player.media?.length.intValue, ms > 0 {
+                    let cur = Double(player.time.intValue) / 1000.0 / (Double(ms) / 1000.0)
+                    if abs(cur - pos) < 0.05 { ok = true; break }
+                }
+            }
             player.pause()
             self.recovering = false
+            self.target = pos
             self.lastGood = Date()
-            DispatchQueue.main.async { recovered() }
+            DispatchQueue.main.async { recovered(ok ? pos : pos) }
         }
     }
 }
@@ -295,6 +314,8 @@ struct CoverPickView: View {
     @State private var slider: Double = 0
     @State private var dragging = false
     @State private var ready = false
+    /// 看门狗正在硬恢复：这期间不接收播放器的位置回报，滑条不会被拉回 0
+    @State private var recoveringNow = false
     @State private var busy = false
     @State private var note = "正在打开视频…"
     /// 只用来触发重绘：视频尺寸解码出来以后靠它刷新预览比例
@@ -327,14 +348,23 @@ struct CoverPickView: View {
         .onAppear(perform: start)
         .onDisappear { controller.stop() }
         .onReceive(controller.$position) { p in
-            if !dragging && !controller.isUserSeeking { slider = p }
+            if !dragging && !controller.isUserSeeking && !recoveringNow { slider = p }
         }
-        // 看门狗：定位长时间没进展就自动恢复，绝不让画面一直卡着
+        // 看门狗：定位长时间没进展就自动恢复；恢复期间锁住滑条，避免被播放器回报的 0 拉回原点
         .onReceive(watchdog) { _ in
             guard ready, !busy else { return }
-            scrub.healthCheck(slider) {
-                note = "已自动恢复，继续拖动即可"
-            }
+            scrub.healthCheck(slider,
+                              willRecover: {
+                                  recoveringNow = true
+                                  controller.isUserSeeking = true
+                              },
+                              recovered: { pos in
+                                  slider = pos
+                                  recoveringNow = false
+                                  controller.isUserSeeking = false
+                                  capturePreview()
+                                  note = "已自动恢复，继续拖动即可"
+                              })
         }
     }
 
@@ -636,8 +666,10 @@ struct CoverPickView: View {
         note = "正在清理多余封面图…"
         if let list = try? await SMBStore.shared.list(server: server, password: password, path: dir) {
             let names = list.filter { !$0.isDirectory && $0.isVideo }.map { $0.name }
-            let pruned = CoverStore.shared.pruneFrames(share: server.share, videoDir: dir, videoNames: names)
-            if pruned > 0 { msg += "，清理多余图 \(pruned) 张" }
+            let r = CoverStore.shared.pruneFrames(share: server.share, videoDir: dir, videoNames: names)
+            if r.removed > 0 { msg += "，清理多余图 \(r.removed) 张" }
+        } else {
+            msg += "（清理未执行：读不到视频列表）"
         }
 
         note = msg

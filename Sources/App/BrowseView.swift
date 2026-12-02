@@ -966,11 +966,18 @@ struct BrowseView: View {
 
             // 抽帧全部存好后，扫一遍这些视频所在目录：把「图片」里名字对不上任何视频的图清掉
             var pruned = 0
+            var scannedTotal = 0
             for dir in dirs {
                 self.syncLabel = "清理多余封面图：\(FnUtils.fileName(dir))"
-                guard let list = try? await SMBStore.shared.list(server: server, password: pwd, path: dir) else { continue }
-                let names = list.filter { !$0.isDirectory && $0.isVideo }.map { $0.name }
-                pruned += CoverStore.shared.pruneFrames(share: server.share, videoDir: dir, videoNames: names)
+                // 优先用本次这一页拿到的视频名（不依赖 SMB，网络抖也不会漏清理）
+                var names = videos.filter { FnUtils.parentPath($0.path) == dir }.map { $0.name }
+                if names.isEmpty,
+                   let list = try? await SMBStore.shared.list(server: server, password: pwd, path: dir) {
+                    names = list.filter { !$0.isDirectory && $0.isVideo }.map { $0.name }
+                }
+                let r = CoverStore.shared.pruneFrames(share: server.share, videoDir: dir, videoNames: names)
+                scannedTotal += r.scanned
+                pruned += r.removed
             }
 
             await MainActor.run {
@@ -982,7 +989,7 @@ struct BrowseView: View {
                 self.batchRunning = false
                 let failedNote = out.failedNames.isEmpty ? ""
                     : "；失败：\(out.failedNames.prefix(3).joined(separator: "、"))\(out.failed > 3 ? " 等" : "")"
-                let pruneNote = pruned > 0 ? "，清理多余图 \(pruned) 张" : ""
+                let pruneNote = scannedTotal > 0 ? "，清理多余图 \(pruned) 张（共扫 \(scannedTotal) 张）" : ""
                 self.model.toast("封面提取完成：成功 \(out.ok)，失败 \(out.failed)\(pruneNote)\(failedNote)")
             }
             // 新建的「图片」文件夹要出现在列表里
