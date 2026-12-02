@@ -92,8 +92,8 @@ struct BrowseView: View {
     @State private var deleting = false
     @State private var dragVisited: Set<String> = []
     @State private var dragLastPoint: CGPoint?
-    /// 本次拖动的性质：nil 未判定 / "select" 框选 / "scroll" 滚动
-    @State private var dragKind: String?
+    /// 正在按住拖拽框选（此时临时关掉页面滚动，保证框选不被打断）
+    @State private var marquee = false
     @State private var lastSwipe: CGFloat = 0
     @State private var topTick = 0
 
@@ -552,8 +552,8 @@ struct BrowseView: View {
                 .scrollIndicators(.hidden)
                 // 进文件夹永远从顶部开始，不会带着上一页残留的滚动位置（那样距离就会变）
                 .defaultScrollAnchor(.top)
-                // 选择模式下也能滚动到下面的文件：竖向滑动=滚动，横向滑动=框选
-                .scrollDisabled(false)
+                // 平时可以正常滚动；只有「按住拖拽框选」那一下临时锁住滚动
+                .scrollDisabled(selectMode && marquee)
                 // 内容一直画到屏幕最底下，底部不会再露出一条白色区域
                 .ignoresSafeArea(edges: .bottom)
                 .safeAreaPadding(.bottom, 30)
@@ -631,36 +631,36 @@ struct BrowseView: View {
                 }
             }
             .onLongPressGesture(minimumDuration: 0.4) {
-                if selectMode {
-                    selectMode = false
-                    selected.removeAll()
-                    actionsOpenPath = nil
-                } else {
-                    selectMode = true
-                    selected.insert(item.path)
-                    actionsOpenPath = nil
-                }
+                // 选择模式下长按留给框选（否则长按会被这里抢走并退出选择）
+                guard !selectMode else { return }
+                selectMode = true
+                selected.insert(item.path)
+                actionsOpenPath = nil
             }
     }
 
+    /// 选择模式：按住卡片约 0.16 秒再划 → 连续框选；直接上下划 → 照常滚动
+    /// （先按住再划，是为了不和 ScrollView 的滚动抢手势 —— 之前两者互相打断，
+    /// 才会出现「划不过去」和「滚动黏在手指上」）
     private var dragSelectGesture: some Gesture {
-        // 像相册那样：横向划过的那一排都选中（沿轨迹插值，划得再快也不漏）；
-        // 竖向滑动交给 ScrollView 滚动，所以选择模式下也能翻到下面的文件
-        DragGesture(minimumDistance: 10, coordinateSpace: .global)
-            .onChanged { v in
+        LongPressGesture(minimumDuration: 0.16, maximumDistance: 16)
+            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
+            .onChanged { value in
                 guard selectMode, !deleting else { return }
-                if dragKind == nil {
-                    let adx = abs(v.translation.width)
-                    let ady = abs(v.translation.height)
-                    guard max(adx, ady) > 10 else { return }
-                    dragKind = (ady > adx * 1.5) ? "scroll" : "select"
-                    dragLastPoint = v.startLocation
+                guard case .second(true, let drag?) = value else { return }
+                if !marquee {
+                    marquee = true
+                    dragLastPoint = drag.startLocation
+                    // 按住的那一格先选上
+                    if let hit = hitPath(drag.startLocation), !selected.contains(hit) {
+                        selected.insert(hit)
+                        dragVisited.insert(hit)
+                    }
                 }
-                guard dragKind == "select" else { return }
-                let from = dragLastPoint ?? v.location
-                let to = v.location
+                let from = dragLastPoint ?? drag.location
+                let to = drag.location
                 let dist = hypot(to.x - from.x, to.y - from.y)
-                let steps = max(1, Int(dist / 8) + 1)
+                let steps = max(1, Int(dist / 6) + 1)
                 for i in 1...steps {
                     let t = CGFloat(i) / CGFloat(steps)
                     let p = CGPoint(x: from.x + (to.x - from.x) * t,
@@ -673,7 +673,7 @@ struct BrowseView: View {
                 dragLastPoint = to
             }
             .onEnded { _ in
-                dragKind = nil
+                marquee = false
                 dragLastPoint = nil
                 dragVisited.removeAll()
             }
