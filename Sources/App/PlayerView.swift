@@ -120,6 +120,35 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         return (player.value(forKey: "audioTrackIndexes") as? [Any])?.count ?? 0
     }
 
+    /// 真正的音轨 id 列表：菜单里的第几项 ≠ 音轨 id，切音轨必须传 id
+    func audioTrackIDs() -> [Int] {
+        guard player.responds(to: NSSelectorFromString("audioTrackIndexes")) else { return [] }
+        let raw = player.value(forKey: "audioTrackIndexes") as? [NSNumber] ?? []
+        return raw.map { $0.intValue }
+    }
+
+    func subtitleTrackIDs() -> [Int] {
+        guard player.responds(to: NSSelectorFromString("videoSubTitlesIndexes")) else { return [] }
+        let raw = player.value(forKey: "videoSubTitlesIndexes") as? [NSNumber] ?? []
+        return raw.map { $0.intValue }
+    }
+
+    func setAudioTrackID(_ id: Int) {
+        guard player.responds(to: NSSelectorFromString("setCurrentAudioTrackIndex:")) else { return }
+        player.perform(NSSelectorFromString("setCurrentAudioTrackIndex:"), with: NSNumber(value: id))
+    }
+
+    func setSubtitleTrackID(_ id: Int) {
+        guard player.responds(to: NSSelectorFromString("setCurrentVideoSubTitlesIndex:")) else { return }
+        player.perform(NSSelectorFromString("setCurrentVideoSubTitlesIndex:"), with: NSNumber(value: id))
+    }
+
+    /// 当前片源时长（秒）
+    func durationSeconds() -> Double {
+        let ms = player.media?.length.intValue ?? 0
+        return max(0, Double(ms) / 1000.0)
+    }
+
     func audioTitles() -> [String] {
         guard player.responds(to: NSSelectorFromString("audioTrackNames")) else { return [] }
         return (player.value(forKey: "audioTrackNames") as? [String]) ?? []
@@ -201,6 +230,16 @@ struct PlayerView: View {
     @State private var bgAudio = true
     @State private var superDecode = true
     @State private var boostRate: Float?
+    /// 是否已经出过第一帧画面（出了就不再显示缓冲圈，避免一直挡住画面中间）
+    @State private var firstFrame = false
+    /// 横向拖动快进时预览的目标位置（0...1），松手才真正跳
+    @State private var seekTarget: Double?
+    /// 开始横向拖动时的位置
+    @State private var seekStartPos: Double?
+    /// 长按倍速：真的按住多久倍速多久，松手才恢复
+    @State private var boosting = false
+    @State private var longPressTimer: Timer?
+    @State private var downloading = false
     /// 上下滑动切集时画面的跟手位移
     @State private var dragOffset: CGSize = .zero
 
@@ -225,7 +264,6 @@ struct PlayerView: View {
             Color.clear
                 .contentShape(Rectangle())
                 .gesture(playGesture)
-                .simultaneousGesture(boostGesture)
 
             if showControls && !locked {
                 leftRail
@@ -255,8 +293,29 @@ struct PlayerView: View {
                 }
             }
 
-            if controller.stateText == "缓冲中" || controller.stateText == "正在打开" {
-                ProgressView().tint(.white).scaleEffect(1.3)
+            // 还没出第一帧时给个小缓冲圈，放在画面上方，不挡中间
+            if !firstFrame && (controller.stateText == "缓冲中" || controller.stateText == "正在打开") {
+                ProgressView().tint(.white).scaleEffect(0.9)
+                    .padding(8)
+                    .background(.black.opacity(0.35), in: Circle())
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .padding(.top, 100)
+                    .allowsHitTesting(false)
+            }
+
+            // 横向拖动快进时的目标时间提示
+            if let t = seekTarget {
+                VStack(spacing: 4) {
+                    Text(t >= controller.position ? "快进" : "快退")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.8))
+                    Text(timeText(t))
+                        .font(.system(size: 18, weight: .semibold)).monospacedDigit()
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .allowsHitTesting(false)
             }
         }
         // 跟手：上下拖动时整页轻微跟随
@@ -265,11 +324,22 @@ struct PlayerView: View {
         .task { startIfNeeded() }
         .onChange(of: controller.position) { _, newValue in
             if !controller.isUserSeeking { seekValue = newValue }
+            if newValue > 0.0001 { firstFrame = true }
+        }
+        .onChange(of: controller.stateText) { _, st in
+            if st == "播放中" { firstFrame = true }
+            if st == "正在打开" { firstFrame = false }
         }
         .onChange(of: controller.finished) { _, finished in
             if finished { playNext() }
         }
         .onAppear { controller.setRate(rate) }
+    }
+
+    private func timeText(_ p: Double) -> String {
+        let dur = controller.durationSeconds()
+        let s = max(0, Int(p * dur))
+        return String(format: "%02d:%02d", s / 60, s % 60)
     }
 
     // MARK: 手势（单击显隐控制层 / 上下滑动切换上一集下一集，像短视频那样）
@@ -279,13 +349,58 @@ struct PlayerView: View {
     private var playGesture: some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { v in
-                guard !showControls, !locked else { return }
-                dragOffset = CGSize(width: 0, height: v.translation.height * 0.35)
+                let w = v.translation.width
+                let h = v.translation.height
+                // 手指基本没动：开始计时，按住 0.4 秒进入长按倍速
+                if abs(w) < 12 && abs(h) < 12 {
+                    if longPressBoost && !boosting && longPressTimer == nil {
+                        longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { _ in
+                            DispatchQueue.main.async {
+                                guard longPressBoost else { return }
+                                boosting = true
+                                boostRate = rate
+                                controller.setRate(2)
+                                model.toast("2 倍速播放中，松开手指恢复")
+                            }
+                        }
+                    }
+                    return
+                }
+                cancelLongPressTimer()
+                guard !locked else { return }
+
+                if abs(w) > abs(h) {
+                    // 横向滑动 = 快进 / 快退（全宽约 4 分钟）
+                    let dur = controller.durationSeconds()
+                    guard dur > 1 else { return }
+                    if seekStartPos == nil { seekStartPos = Double(controller.player.position) }
+                    let base = seekStartPos ?? 0
+                    let delta = Double(w) / Double(max(1, UIScreen.main.bounds.width)) * 240.0
+                    seekTarget = min(1, max(0, base + delta / dur))
+                } else if !showControls {
+                    dragOffset = CGSize(width: 0, height: h * 0.35)
+                }
             }
             .onEnded { v in
+                cancelLongPressTimer()
+                if boosting {
+                    controller.setRate(boostRate ?? rate)
+                    boosting = false
+                    boostRate = nil
+                }
+
                 let h = v.translation.height
                 let w = v.translation.width
                 let moved = max(abs(h), abs(w)) > 12
+
+                // 横向快进：松手才真正跳过去
+                if let t = seekTarget {
+                    controller.seek(t)
+                    seekValue = t
+                    seekTarget = nil
+                    seekStartPos = nil
+                    return
+                }
 
                 if !moved {
                     // 单击画面
@@ -317,20 +432,9 @@ struct PlayerView: View {
             }
     }
 
-    /// 长按倍速（与上滑手势并行识别，按住 0.4 秒切 2 倍速，松手还原）
-    private var boostGesture: some Gesture {
-        LongPressGesture(minimumDuration: 0.4, maximumDistance: 20)
-            .onEnded { _ in
-                guard longPressBoost else { return }
-                boostRate = rate
-                controller.setRate(2)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
-                    if let old = boostRate {
-                        controller.setRate(old)
-                        boostRate = nil
-                    }
-                }
-            }
+    private func cancelLongPressTimer() {
+        longPressTimer?.invalidate()
+        longPressTimer = nil
     }
 
     private func playPrevious() {
@@ -396,8 +500,8 @@ struct PlayerView: View {
                     lockButtonVisible = false
                 }
             }
-            railButton(icon: "arrow.down.circle", title: "下载") {
-                model.toast("iOS 端暂不支持离线缓存")
+            railButton(icon: "arrow.down.circle", title: downloading ? "下载中" : "下载") {
+                downloadCurrent()
             }
             Spacer()
         }
@@ -510,8 +614,14 @@ struct PlayerView: View {
                             .labelsHidden()
                             .tint(FnColor.blue)
                             .onChange(of: subtitleOn) { _, on in
-                                controller.setSubtitle(on ? max(0, subIndex) : -1)
-                                subIndex = on ? max(0, subIndex) : -1
+                                if on {
+                                    let id = subIndex >= 0 ? subIndex : (controller.subtitleTrackIDs().first ?? 0)
+                                    controller.setSubtitleTrackID(id)
+                                    subIndex = id
+                                } else {
+                                    controller.setSubtitleTrackID(-1)
+                                    subIndex = -1
+                                }
                             }
                     }
                     Button { panel = .none } label: {
@@ -554,13 +664,16 @@ struct PlayerView: View {
     private var audioPanel: some View {
         VStack(spacing: 0) {
             let titles = controller.audioTitles()
+            let ids = controller.audioTrackIDs()
             let names = titles.isEmpty ? ["音轨 1"] : titles
             ForEach(Array(names.enumerated()), id: \.offset) { i, name in
+                let id = ids.indices.contains(i) ? ids[i] : i
                 panelRow(text: name.isEmpty ? "音轨 \(i + 1)" : cleanName(name),
-                         active: audioIndex == i || (audioIndex < 0 && i == 0)) {
-                    controller.setAudio(i)
-                    audioIndex = i
+                         active: audioIndex == id || (audioIndex < 0 && i == 0)) {
+                    controller.setAudioTrackID(id)
+                    audioIndex = id
                     panel = .none
+                    model.toast("已切换音轨：\(name.isEmpty ? "音轨 \(i + 1)" : cleanName(name))")
                 }
             }
         }
@@ -570,24 +683,27 @@ struct PlayerView: View {
     private var subtitlePanel: some View {
         VStack(spacing: 0) {
             panelRow(text: "关闭字幕", active: subIndex < 0) {
-                controller.setSubtitle(-1)
+                controller.setSubtitleTrackID(-1)
                 subIndex = -1
                 subtitleOn = false
                 panel = .none
             }
             let titles = controller.subtitleTitles()
+            let ids = controller.subtitleTrackIDs()
             if titles.isEmpty {
                 panelRow(text: "内嵌字幕", active: subIndex >= 0) {
-                    controller.setSubtitle(0)
-                    subIndex = 0
+                    let id = ids.first ?? 0
+                    controller.setSubtitleTrackID(id)
+                    subIndex = id
                     subtitleOn = true
                     panel = .none
                 }
             } else {
                 ForEach(Array(titles.enumerated()), id: \.offset) { i, name in
-                    panelRow(text: name.isEmpty ? "字幕 \(i + 1)" : cleanName(name), active: subIndex == i) {
-                        controller.setSubtitle(i)
-                        subIndex = i
+                    let id = ids.indices.contains(i) ? ids[i] : i
+                    panelRow(text: name.isEmpty ? "字幕 \(i + 1)" : cleanName(name), active: subIndex == id) {
+                        controller.setSubtitleTrackID(id)
+                        subIndex = id
                         subtitleOn = true
                         panel = .none
                     }
@@ -599,20 +715,80 @@ struct PlayerView: View {
 
     private var qualityPanel: some View {
         VStack(spacing: 0) {
-            ForEach(["超清 1080P", "高清 720P", "标清 480P", "流畅 360P"], id: \.self) { q in
-                panelRow(text: q, active: quality == q) { quality = q }
+            ForEach(qualityOptions, id: \.self) { q in
+                let has = variantIndex(for: q) != nil
+                panelRow(text: has ? q : "\(q)（无此片源）", active: quality == q) {
+                    switchQuality(q)
+                }
             }
             Divider().background(Color.white.opacity(0.1)).padding(.vertical, 4)
             ForEach(["标准音效", "至臻影音", "清晰人声", "超重低音", "立体环绕"], id: \.self) { s in
                 panelRow(text: s, active: sound == s) { sound = s }
             }
-            Text("画质/音效为界面选项，实际清晰度取决于片源")
+            Text("画质切换 = 切换到同文件夹里同名不同清晰度的片源；只有一个文件时会提示没有其它清晰度")
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.45))
                 .padding(.horizontal, 14)
                 .padding(.top, 6)
         }
         .padding(.bottom, 10)
+    }
+
+    private let qualityOptions = ["无损", "超清 1080P", "高清 720P", "流畅 480P"]
+
+    /// 清晰度关键字（按顺序匹配文件名）
+    private func qualityKeywords(_ q: String) -> [String] {
+        switch q {
+        case "无损": return ["2160", "4k", "uhd", "原盘", "remux"]
+        case "超清 1080P": return ["1080"]
+        case "高清 720P": return ["720"]
+        default: return ["480", "360", "480p"]
+        }
+    }
+
+    /// 在同一个列表里找「同剧集、同集数」的另一个清晰度文件
+    private func variantIndex(for q: String) -> Int? {
+        guard let cur = current else { return nil }
+        let keys = qualityKeywords(q)
+        let curEp = episodeTag(cur.name)
+        for (i, it) in episodes.enumerated() where it.path != cur.path {
+            let n = it.name.lowercased()
+            guard keys.contains(where: { n.contains($0) }) else { continue }
+            if let a = curEp, let b = episodeTag(it.name) {
+                if a == b { return i }
+            } else if commonPrefix(cur.name.lowercased(), it.name.lowercased()) >= 6 {
+                return i
+            }
+        }
+        return nil
+    }
+
+    private func episodeTag(_ name: String) -> String? {
+        guard let re = try? NSRegularExpression(pattern: "[sS](\\d{1,2})[eE](\\d{1,3})") else { return nil }
+        let ns = name as NSString
+        guard let m = re.firstMatch(in: name, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        return ns.substring(with: m.range).lowercased()
+    }
+
+    private func commonPrefix(_ a: String, _ b: String) -> Int {
+        var n = 0
+        for (x, y) in zip(a, b) {
+            if x == y { n += 1 } else { break }
+        }
+        return n
+    }
+
+    private func switchQuality(_ q: String) {
+        quality = q
+        guard let idx = variantIndex(for: q) else {
+            model.toast("当前文件夹里没有「\(q)」的其它片源")
+            panel = .none
+            return
+        }
+        let keep = Double(controller.player.position)
+        model.toast("已切换到 \(q)")
+        panel = .none
+        play(at: idx, resume: keep)
     }
 
     private var settingsPanel: some View {
@@ -723,24 +899,65 @@ struct PlayerView: View {
         guard !started else { return }
         started = true
         play(at: index)
+        // 等轨道解析出来后，把当前音轨/字幕的 id 对上下拉菜单
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            audioIndex = controller.currentAudio()
+            subIndex = controller.currentSubtitle()
+            if subIndex >= 0 { subtitleOn = true }
+        }
     }
 
-    private func play(at i: Int) {
+    /// 下载当前视频到 App 的 Documents/下载/（文件 App 里能看到）
+    private func downloadCurrent() {
+        guard let cur = current, !downloading else { return }
+        downloading = true
+        model.toast("开始下载：\(cur.name)")
+        Task {
+            defer { DispatchQueue.main.async { self.downloading = false } }
+            do {
+                let data = try await SMBStore.shared.readData(
+                    server: server,
+                    password: model.password(for: server),
+                    path: cur.path,
+                    maxSize: 600 * 1024 * 1024)
+                let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("下载", isDirectory: true)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dest = dir.appendingPathComponent(cur.name)
+                try data.write(to: dest, options: .atomic)
+                await MainActor.run {
+                    model.toast("已下载到「下载/\(cur.name)」")
+                }
+            } catch {
+                await MainActor.run {
+                    model.toast("下载失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    private func play(at i: Int, resume: Double = 0) {
         guard episodes.indices.contains(i) else { return }
         index = i
-        seekValue = 0
+        seekValue = resume
+        firstFrame = false
         guard let url = FnUtils.smbURL(server: server,
                                        path: episodes[i].path,
                                        password: model.password(for: server)) else { return }
         controller.open(url)
         controller.setRate(rate)
+        // 换清晰度时保持原来看到的位置
+        if resume > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                controller.seek(resume)
+            }
+        }
         if let sub = subtitleURL(for: episodes[i]) {
             controller.addExternalSubtitle(sub)
         }
     }
 
-    private func playNext() {
-        if index + 1 < episodes.count {
+    private func playNext() {        if index + 1 < episodes.count {
             play(at: index + 1)
         } else {
             controller.stateText = "最后一集"
