@@ -133,18 +133,25 @@ struct FnSelectionLayer: UIViewRepresentable {
         private func autoScroll(_ windowPoint: CGPoint) -> Bool {
             guard let sv = host?.scrollView else { return false }
             let p = sv.convert(windowPoint, from: nil)
-            let edge: CGFloat = 90
-            let step: CGFloat = 12
-            var offset = sv.contentOffset
-            let minY = -sv.adjustedContentInset.top
-            let maxY = max(sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height, minY)
-            if p.y < edge, offset.y > minY {
-                offset.y = max(offset.y - step, minY)
-            } else if p.y > sv.bounds.height - edge, offset.y < maxY {
-                offset.y = min(offset.y + step, maxY)
+            let h = sv.bounds.height
+            let edge: CGFloat = 120
+            var delta: CGFloat = 0
+            if p.y < edge {
+                // 往上顶：越靠近上边缘滚得越快（最快 26pt/帧）
+                let depth = (edge - p.y) / edge
+                delta = -max(6, 26 * depth)
+            } else if p.y > h - edge {
+                let depth = (p.y - (h - edge)) / edge
+                delta = max(6, 26 * depth)
             } else {
                 return false
             }
+            var offset = sv.contentOffset
+            let minY = -sv.adjustedContentInset.top
+            let maxY = max(sv.contentSize.height + sv.adjustedContentInset.bottom - h, minY)
+            let target = min(max(offset.y + delta, minY), maxY)
+            if abs(target - offset.y) < 0.5 { return false }
+            offset.y = target
             UIView.performWithoutAnimation { sv.setContentOffset(offset, animated: false) }
             return true
         }

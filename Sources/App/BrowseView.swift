@@ -586,6 +586,9 @@ struct BrowseView: View {
                 }
                 // 翻页（首页/上一页/下一页/末页/直接点页码）都回到顶部，避免停在上一页的底部看到空白
                 .onChange(of: page) { _, _ in
+                    // 换页时清掉上一页残留的卡片坐标，否则点击可能命中一张已经不存在的卡片（表现为点了没反应）
+                    let valid = Set(pageItems.map(\.path))
+                    frames = frames.filter { valid.contains($0.key) }
                     withAnimation { proxy.scrollTo("top", anchor: .top) }
                 }
                 // 前进 / 后退 / 退出播放器、图片：立刻亮起来，同时滚到视窗中间；亮的时间稍短一点
@@ -720,7 +723,8 @@ struct BrowseView: View {
                        width: abs(pt.x - a.x), height: abs(pt.y - a.y))
         marqueeRect = r
         var next = selectionBase
-        for (k, f) in frames where f.intersects(r) {
+        let valid = Set(pageItems.map(\.path))
+        for (k, f) in frames where valid.contains(k) && f.intersects(r) {
             next.insert(k)
         }
         selected = next
@@ -739,14 +743,16 @@ struct BrowseView: View {
         return p.y >= r.minY + coverHeight(of: item)
     }
 
-    /// 点落在哪张卡上（缝隙也留 6pt 容差，命中最近的一张）
+    /// 点落在哪张卡上（缝隙也留 12pt 容差，命中最近的一张）
+    /// 只在「当前这页真实存在的卡片」里找：上一页/上次搜索残留的旧坐标会把点击吃掉，表现就是怎么点都选不上
     private func hitPath(_ p: CGPoint) -> String? {
-        if let exact = frames.first(where: { $0.value.contains(p) })?.key { return exact }
+        let valid = Set(pageItems.map(\.path))
         var best: (String, CGFloat)?
-        for (k, r) in frames {
+        for (k, r) in frames where valid.contains(k) {
             let dx = max(r.minX - p.x, 0, p.x - r.maxX)
             let dy = max(r.minY - p.y, 0, p.y - r.maxY)
             let d = hypot(dx, dy)
+            if d == 0 { return k }
             if d <= 12, best == nil || d < best!.1 { best = (k, d) }
         }
         return best?.0
