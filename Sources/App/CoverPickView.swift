@@ -626,18 +626,9 @@ struct CoverPickView: View {
         let base = (FnUtils.fileName(item.path) as NSString).deletingPathExtension
         let target = FnUtils.join(framesDir, base + ".jpg")
 
-        var msg = "已保存：图片/\(base).jpg"
-        do {
-            let dirExists = await SMBStore.shared.exists(server: server, password: password, path: framesDir)
-            if !dirExists {
-                try await SMBStore.shared.createFolder(server: server, password: password, path: framesDir)
-            }
-            try await SMBStore.shared.write(server: server, password: password, data: data, to: target)
-        } catch {
-            msg = "共享盘写入失败（可能没有权限），只存到手机备份"
-        }
+        let msg = "已保存：图片/\(base).jpg"
 
-        // 手机备份：和「更新」扫描落盘的位置完全一致（Documents/备份/共享名/.../图片/xxx.jpg）
+        // 只写手机本地：备份/<共享名>/<原目录>/图片/<视频同名>.jpg（父目录自动建，同名覆盖）
         CoverStore.shared.save(data, share: server.share, path: target)
         ImageCache.shared.store(img, for: "cover:" + server.share + ":" + item.path)
 

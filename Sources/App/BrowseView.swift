@@ -88,10 +88,6 @@ struct BrowseView: View {
     @State private var conflict: ConflictCtx?
     @State private var decision: ConflictDecision?
 
-    @State private var plan: CoverStore.SyncPlan?
-    @State private var showPlan = false
-    @State private var syncing = false
-
     @State private var frames: [String: CGRect] = [:]
     @State private var dragVisited: Set<String> = []
     @State private var dragLastPoint: CGPoint?
@@ -244,7 +240,6 @@ struct BrowseView: View {
                          startPath: item.path)
         }
         .sheet(isPresented: conflictBinding) { conflictSheet }
-        .sheet(isPresented: $showPlan) { planSheet }
         .sheet(isPresented: $showPageSize) { pageSizeSheet }
         .sheet(isPresented: $showBatchCover) { batchCoverSheet }
         .sheet(item: $pickTarget) { target in
@@ -412,9 +407,6 @@ struct BrowseView: View {
         items.append(FnMenuItem(title: "显示数量", style: .white, disabled: false) {
             pageSizeDraft = pageSize
             showPageSize = true
-        })
-        items.append(FnMenuItem(title: "更新", style: .orange, disabled: syncing) {
-            Task { await preparePlan() }
         })
         items.append(FnMenuItem(title: "添加共享", style: .green, disabled: false) {
             model.toast("回到首页点「…」→「添加共享」")
@@ -932,19 +924,12 @@ struct BrowseView: View {
 
         let extractor = BatchCoverExtractor()
         Task {
-            // 先检查每个视频所在目录里有没有「图片」文件夹（封面存放目录），没有就新建
+            // 只在手机本地备份里建「图片」文件夹（备份/<共享名>/<原目录>/图片/），不碰 NAS
             let dirs = Set(videos.map { FnUtils.parentPath($0.path) })
             for dir in dirs {
                 let framesDir = dir.contains("/图片") ? dir : FnUtils.join(dir, "图片")
-                self.syncLabel = "检查封面目录：\(framesDir)"
-                // 本地镜像目录 + NAS 上的真实目录都要有
+                self.syncLabel = "准备封面目录：\(framesDir)"
                 CoverStore.shared.ensureFolder(share: server.share, path: framesDir)
-                let ok = await SMBStore.shared.ensureFolder(server: server, password: pwd, path: framesDir)
-                if !ok {
-                    await MainActor.run {
-                        self.model.toast("「图片」文件夹没建成功：\(framesDir)")
-                    }
-                }
             }
 
             let out = await extractor.run(server: server, password: pwd, videos: videos, second: sec) { i, total, name in
@@ -979,37 +964,6 @@ struct BrowseView: View {
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(FnColor.border, lineWidth: 1))
         }
         .buttonStyle(.plain)
-    }
-
-    private var planSheet: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("更新（备份同步预览）").font(.system(size: 17, weight: .semibold)).foregroundStyle(FnColor.ink)
-                if let plan {
-                    row("真实磁盘封面/帧图", "\(plan.missing.count + (plan.mismatch.count)) 待补")
-                    row("备份里已有的", "\(CoverStore.shared.listLocalFiles(share: server!.share, subPath: currentPath).count) 个文件")
-                    row("备份里多出（要删）", "\(plan.extra.count) 个")
-                    row("缺失（要补）", "\(plan.missing.count) 个")
-                    row("大小不一致（要覆盖）", "\(plan.mismatch.count) 个")
-                    row("图片文件夹里的杂图（要删）", "\(plan.junk.count) 个")
-                    if !plan.extra.isEmpty {
-                        Text("前几个要删的：").font(.system(size: 13)).foregroundStyle(FnColor.meta)
-                        ForEach(plan.extra.prefix(5), id: \.self) { p in
-                            Text(FnUtils.fileName(p)).font(.system(size: 12)).foregroundStyle(FnColor.meta)
-                        }
-                    }
-                } else {
-                    ProgressView()
-                }
-                HStack(spacing: 10) {
-                    FnButton(title: "确认执行", style: .blue) { Task { await applyPlan() } }
-                    FnButton(title: "取消", style: .gray) { showPlan = false }
-                }
-                .padding(.top, 8)
-            }
-            .padding(16)
-        }
-        .presentationDetents([.medium, .large])
     }
 
     private func row(_ l: String, _ r: String) -> some View {
@@ -1253,46 +1207,6 @@ struct BrowseView: View {
         model.toast("已改名 \(ok) 项")
         selected.removeAll()
         selectMode = false
-        await load()
-    }
-
-    // MARK: 备份 / 同步
-
-    private func preparePlan() async {
-        guard let server else { return }
-        syncing = true
-        syncValue = 0
-        syncLabel = "正在统计备份差异…"
-        syncVisible = true
-        let p = await CoverStore.shared.makePlan(server: server, password: pwd, subPath: currentPath) { v, s in
-            DispatchQueue.main.async {
-                self.syncValue = v
-                self.syncLabel = s
-            }
-        }
-        syncVisible = false
-        plan = p
-        showPlan = true
-        syncing = false
-    }
-
-    private func applyPlan() async {
-        guard let server, let plan else { return }
-        showPlan = false
-        syncing = true
-        syncValue = 0
-        syncLabel = "正在执行…"
-        syncVisible = true
-        let r = await CoverStore.shared.applyPlan(server: server, password: pwd, plan: plan) { v, s in
-            DispatchQueue.main.async {
-                self.syncValue = v
-                self.syncLabel = s
-            }
-        }
-        syncVisible = false
-        syncing = false
-        model.toast("更新完成：删 \(r.deleted)，补 \(r.added)，杂图 \(plan.junk.count)")
-        self.plan = nil
         await load()
     }
 
