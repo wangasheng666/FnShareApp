@@ -937,10 +937,14 @@ struct BrowseView: View {
             for dir in dirs {
                 let framesDir = dir.contains("/图片") ? dir : FnUtils.join(dir, "图片")
                 self.syncLabel = "检查封面目录：\(framesDir)"
-                if !(await SMBStore.shared.exists(server: server, password: pwd, path: framesDir)) {
-                    try? await SMBStore.shared.createFolder(server: server, password: pwd, path: framesDir)
-                }
+                // 本地镜像目录 + NAS 上的真实目录都要有
                 CoverStore.shared.ensureFolder(share: server.share, path: framesDir)
+                let ok = await SMBStore.shared.ensureFolder(server: server, password: pwd, path: framesDir)
+                if !ok {
+                    await MainActor.run {
+                        self.model.toast("「图片」文件夹没建成功：\(framesDir)")
+                    }
+                }
             }
 
             let out = await extractor.run(server: server, password: pwd, videos: videos, second: sec) { i, total, name in
@@ -956,7 +960,9 @@ struct BrowseView: View {
                 self.coverTick += 1
                 self.syncVisible = false
                 self.batchRunning = false
-                self.model.toast("封面提取完成：成功 \(out.ok)，失败 \(out.failed)")
+                let failedNote = out.failedNames.isEmpty ? ""
+                    : "；失败：\(out.failedNames.prefix(3).joined(separator: "、"))\(out.failed > 3 ? " 等" : "")"
+                self.model.toast("封面提取完成：成功 \(out.ok)，失败 \(out.failed)\(failedNote)")
             }
             // 新建的「图片」文件夹要出现在列表里
             await load()

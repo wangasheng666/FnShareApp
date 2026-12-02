@@ -162,7 +162,24 @@ actor SMBStore {
 
     func createFolder(server: ServerConfig, password: String, path: String) async throws {
         let c = try await client(server, password: password)
-        try await c.createDirectory(atPath: path)
+        try await c.createDirectory(atPath: normalize(path))
+    }
+
+    /// 确保某个目录存在：存在就返回 true，不存在就新建；建完还会再确认一次
+    func ensureFolder(server: ServerConfig, password: String, path: String) async -> Bool {
+        guard let c = try? await client(server, password: password) else { return false }
+        let p = normalize(path)
+        if (try? await c.attributesOfItem(atPath: p)) != nil { return true }
+        do {
+            try await c.createDirectory(atPath: p)
+        } catch {
+            // 常见报错是「已存在」，所以不看报错，改成再确认一次
+        }
+        if (try? await c.attributesOfItem(atPath: p)) != nil { return true }
+        // 再试一次（偶发连接抖动）
+        Thread.sleep(forTimeInterval: 0.15)
+        try? await c.createDirectory(atPath: p)
+        return (try? await c.attributesOfItem(atPath: p)) != nil
     }
 
     func write(server: ServerConfig, password: String, data: Data, to path: String) async throws {

@@ -89,13 +89,13 @@ final class BatchCoverExtractor {
         p.media = media
         p.play()
 
-        // 等时长解析出来（最多 6 秒）
+        // 等时长解析出来（最多 12 秒；SMB 上的 mkv 有时要读到尾部索引才给时长）
         var lengthMs = 0
-        let parseDeadline = Date().addingTimeInterval(6)
+        let parseDeadline = Date().addingTimeInterval(12)
         while Date() < parseDeadline {
             lengthMs = Int(media.length.intValue)
             if lengthMs > 0 { break }
-            usleep(100_000)
+            usleep(120_000)
         }
         guard lengthMs > 0 else {
             finish(p)
@@ -104,35 +104,49 @@ final class BatchCoverExtractor {
 
         // 目标时间点：精确到秒；视频太短就退到结束前 0.3 秒
         let wantMs = min(max(0, second * 1000), max(0, lengthMs - 300))
-        p.position = Float(Double(wantMs) / Double(lengthMs))
-
-        // 等画面落到目标附近，最多 1.2 秒
-        let seekDeadline = Date().addingTimeInterval(1.2)
-        while Date() < seekDeadline {
-            let cur = Int(p.time.intValue)
-            if cur > 0, abs(cur - wantMs) < 900 { break }
-            usleep(40_000)
-        }
-        p.play()
-        usleep(280_000)
-        p.pause()
-        usleep(80_000)
 
         var picked: Data?
-        for attempt in 0..<2 {
-            try? FileManager.default.removeItem(atPath: tmp)
-            if fnSnapshotFrame(p, to: tmp), let raw = fnReadStableImage(tmp),
-               fnJPEGLooksComplete(raw) {
-                picked = raw
-                break
+
+        // 方案一（最快）：定位到目标前 0.8 秒，再播 0.8 秒让解码器把这一帧吐出来
+        let preMs = max(0, wantMs - 800)
+        p.position = Float(Double(preMs) / Double(lengthMs))
+        p.play()
+        usleep(850_000)
+        picked = pauseAndSnap(p, tmp: tmp, tries: 2)
+
+        // 方案二：直接定位到目标时间点
+        if picked == nil {
+            p.position = Float(Double(wantMs) / Double(lengthMs))
+            let seekDeadline = Date().addingTimeInterval(1.6)
+            while Date() < seekDeadline {
+                let cur = Int(p.time.intValue)
+                if cur > 0, abs(cur - wantMs) < 900 { break }
+                usleep(40_000)
             }
-            if attempt == 0 {
-                p.play()
-                usleep(320_000)
-                p.pause()
-                usleep(80_000)
-            }
+            picked = pauseAndSnap(p, tmp: tmp, tries: 3)
         }
+
+        // 方案三（最稳但慢）：从头顺流播放到目标秒（SMB 上顺流最可靠）
+        if picked == nil, wantMs <= 60_000 {
+            p.position = 0
+            p.play()
+            let deadline = Date().addingTimeInterval(Double(wantMs) / 1000.0 + 12)
+            while Date() < deadline {
+                let cur = Int(p.time.intValue)
+                if cur >= wantMs - 250 { break }
+                usleep(60_000)
+            }
+            picked = pauseAndSnap(p, tmp: tmp, tries: 3)
+        }
+
+        // 方案四：再定位一次（有些 mkv 第一次 seek 只加载索引不出画面）
+        if picked == nil {
+            p.position = Float(Double(wantMs) / Double(lengthMs))
+            p.play()
+            usleep(700_000)
+            picked = pauseAndSnap(p, tmp: tmp, tries: 2)
+        }
+
         finish(p)
         guard let data = picked else { return false }
 
@@ -143,6 +157,28 @@ final class BatchCoverExtractor {
         let target = FnUtils.join(framesDir, base + ".jpg")
         CoverStore.shared.save(data, share: server.share, path: target)
         return true
+    }
+
+    /// 暂停后截图；每次失败就再播一小段让解码器吐帧，最多试 tries 次
+    private func pauseAndSnap(_ p: VLCMediaPlayer, tmp: String, tries: Int) -> Data? {
+        p.play()
+        usleep(200_000)
+        p.pause()
+        usleep(120_000)
+        for i in 0..<max(1, tries) {
+            try? FileManager.default.removeItem(atPath: tmp)
+            if fnSnapshotFrame(p, to: tmp), let raw = fnReadStableImage(tmp),
+               fnJPEGLooksComplete(raw) {
+                return raw
+            }
+            if i < tries - 1 {
+                p.play()
+                usleep(350_000)
+                p.pause()
+                usleep(120_000)
+            }
+        }
+        return nil
     }
 
     /// 收尾：停播、断开 media、断开 drawable，再等一会儿让 libvlc 线程退干净
