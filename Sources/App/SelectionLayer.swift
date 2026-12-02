@@ -1,25 +1,21 @@
 import SwiftUI
 import UIKit
 
-/// 选择模式下的整层手势接收器（用 UIKit 手势，不用 SwiftUI）
+/// 选择模式下的整层手势接收器（UIKit 实现）
 ///
-/// SwiftUI 的 DragGesture 和 ScrollView 的滚动属于同一套手势系统，谁先识别谁就把对方取消掉，
-/// 表现出来就是「划一半就断」「滚动黏在手上」。UIKit 这边可以精确控制：
-/// 横向拖动归框选、滚动只在没接管时才走，还能自己驱动边缘自动滚动。
-///
-/// 行为对齐系统相册（照片 App）的多选：
-/// - 点一下：选中 / 取消这一张
-/// - 手指从某张卡片按下就往外划：立刻开始连续框选，划过的卡片全部选中（不需要先长按）
-/// - 划到列表上/下边缘：自动滚动，继续往更远的卡片上框选
-/// - 从卡片之间的空白处按下拖动：不框选，交给页面滚动
+/// 把手指当成鼠标用：
+/// - 点一下卡片 = 选中 / 取消这一张；点空白 = 取消全部选中
+/// - 手指按下的位置就是鼠标左键起点，往哪拉都算框选，划过的卡片逐个勾上
+/// - 拉到列表上下边缘不动，页面持续自动滚动，框选范围继续往下覆盖，松手才结束
+/// - 只显示卡片自己的勾选状态，不画任何框选方框
+/// - 长按卡片标题栏 = 进入 / 退出选择模式
 struct FnSelectionLayer: UIViewRepresentable {
-    /// 回调坐标统一是「窗口坐标」，和 SwiftUI 的 .global 一致
     var onTap: (CGPoint) -> Void
     var onBegin: (CGPoint) -> Void
     var onMove: (CGPoint) -> Void
     var onEnd: () -> Void
-    /// 这个点按下能否开始框选（落在卡片上才算）
-    var canBeginAt: (CGPoint) -> Bool
+    var onTitleLongPress: (CGPoint) -> Void
+    var isTitlePoint: (CGPoint) -> Bool
 
     func makeCoordinator() -> Coord { Coord(self) }
 
@@ -36,8 +32,8 @@ struct FnSelectionLayer: UIViewRepresentable {
         pan.maximumNumberOfTouches = 1
 
         let press = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coord.handlePress(_:)))
-        press.minimumPressDuration = 0.15
-        press.allowableMovement = 24
+        press.minimumPressDuration = 0.4
+        press.allowableMovement = 12
         press.delegate = context.coordinator
 
         tap.require(toFail: press)
@@ -54,7 +50,6 @@ struct FnSelectionLayer: UIViewRepresentable {
         context.coordinator.parent = self
     }
 
-    /// 找得到外层 UIScrollView 才能做边缘自动滚动
     final class HostView: UIView {
         weak var scrollView: UIScrollView?
         override func didMoveToWindow() {
@@ -71,10 +66,13 @@ struct FnSelectionLayer: UIViewRepresentable {
         var parent: FnSelectionLayer
         weak var host: HostView?
         private var marquee = false
+        private var lastPoint = CGPoint.zero
+        private var scrollTimer: Timer?
 
         init(_ p: FnSelectionLayer) { parent = p }
 
-        /// 手势位置换成窗口坐标（SwiftUI 的 .global 就是窗口坐标）
+        deinit { scrollTimer?.invalidate() }
+
         private func windowPoint(_ g: UIGestureRecognizer) -> CGPoint {
             guard let host else { return g.location(in: nil) }
             let p = g.location(in: host)
@@ -87,41 +85,56 @@ struct FnSelectionLayer: UIViewRepresentable {
         }
 
         @objc func handlePress(_ g: UILongPressGestureRecognizer) {
-            switch g.state {
-            case .began:
-                marquee = true
-                parent.onBegin(windowPoint(g))
-            case .changed:
-                if marquee { parent.onMove(windowPoint(g)) }
-            case .ended, .cancelled, .failed:
-                if marquee { marquee = false; parent.onEnd() }
-            default:
-                break
-            }
+            guard g.state == .began else { return }
+            let pt = windowPoint(g)
+            guard parent.isTitlePoint(pt) else { return }
+            parent.onTitleLongPress(pt)
         }
 
         @objc func handlePan(_ g: UIPanGestureRecognizer) {
             switch g.state {
             case .began:
                 marquee = true
-                parent.onBegin(windowPoint(g))
+                lastPoint = windowPoint(g)
+                parent.onBegin(lastPoint)
+                startEdgeTimer()
             case .changed:
                 guard marquee else { return }
-                parent.onMove(windowPoint(g))
-                autoScroll(windowPoint(g))
+                lastPoint = windowPoint(g)
+                parent.onMove(lastPoint)
+                _ = autoScroll(lastPoint)
             case .ended, .cancelled, .failed:
-                if marquee { marquee = false; parent.onEnd() }
+                if marquee {
+                    marquee = false
+                    stopEdgeTimer()
+                    parent.onEnd()
+                }
             default:
                 break
             }
         }
 
-        /// 划到上下边缘时自动滚动列表，能一直选到屏幕外的卡片（和相册一样）
-        private func autoScroll(_ windowPoint: CGPoint) {
-            guard let sv = host?.scrollView else { return }
+        private func startEdgeTimer() {
+            guard scrollTimer == nil else { return }
+            scrollTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
+                guard let self, self.marquee else { return }
+                if self.autoScroll(self.lastPoint) {
+                    self.parent.onMove(self.lastPoint)
+                }
+            }
+        }
+
+        private func stopEdgeTimer() {
+            scrollTimer?.invalidate()
+            scrollTimer = nil
+        }
+
+        @discardableResult
+        private func autoScroll(_ windowPoint: CGPoint) -> Bool {
+            guard let sv = host?.scrollView else { return false }
             let p = sv.convert(windowPoint, from: nil)
             let edge: CGFloat = 90
-            let step: CGFloat = 14
+            let step: CGFloat = 12
             var offset = sv.contentOffset
             let minY = -sv.adjustedContentInset.top
             let maxY = max(sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height, minY)
@@ -130,21 +143,14 @@ struct FnSelectionLayer: UIViewRepresentable {
             } else if p.y > sv.bounds.height - edge, offset.y < maxY {
                 offset.y = min(offset.y + step, maxY)
             } else {
-                return
+                return false
             }
             UIView.performWithoutAnimation { sv.setContentOffset(offset, animated: false) }
+            return true
         }
 
-        // 只在「从卡片上按下」时接管拖动；空白处按下留给页面滚动
-        func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
-            guard g is UIPanGestureRecognizer else { return true }
-            guard let pan = g as? UIPanGestureRecognizer, let host else { return true }
-            let start = pan.location(in: host)
-            let windowStart = host.window?.convert(start, from: host) ?? start
-            return parent.canBeginAt(windowStart)
-        }
+        func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool { true }
 
-        // 拖动框选时不要再让滚动跟着动；点击 / 长按与滚动共存
         func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
             if g is UIPanGestureRecognizer { return false }
             return true

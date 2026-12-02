@@ -617,6 +617,7 @@ struct BrowseView: View {
                            actionsOpenPath = (actionsOpenPath == item.path) ? nil : item.path
                        }
                    },
+                   onTitleLongPress: { toggleSelectMode() },
                    onDelete: { deleteTarget = item },
                    onRename: {
                        renameText = item.name
@@ -631,13 +632,20 @@ struct BrowseView: View {
                     open(item)
                 }
             }
-            .onLongPressGesture(minimumDuration: 0.4) {
-                // 选择模式下长按留给框选（否则长按会被这里抢走并退出选择）
-                guard !selectMode else { return }
-                selectMode = true
-                selected.insert(item.path)
-                actionsOpenPath = nil
-            }
+    }
+
+    /// 长按标题栏：没进选择模式就进入，已进入就退出并清空选中
+    private func toggleSelectMode() {
+        if selectMode {
+            selectMode = false
+            selected.removeAll()
+            marquee = false
+            dragVisited.removeAll()
+            dragLastPoint = nil
+        } else {
+            selectMode = true
+            actionsOpenPath = nil
+        }
     }
 
 
@@ -645,7 +653,12 @@ struct BrowseView: View {
     private var selectionLayer: some View {
         FnSelectionLayer(
             onTap: { pt in
-                if let hit = hitPath(pt) { toggle(hit) }
+                // 点卡片 = 选中 / 取消单张；点空白 = 取消全部选中
+                if let hit = hitPath(pt) {
+                    toggle(hit)
+                } else {
+                    selected.removeAll()
+                }
             },
             onBegin: { pt in
                 marquee = true
@@ -677,9 +690,23 @@ struct BrowseView: View {
                 dragLastPoint = nil
                 dragVisited.removeAll()
             },
-            canBeginAt: { pt in hitPath(pt) != nil }
+            onTitleLongPress: { _ in toggleSelectMode() },
+            isTitlePoint: { pt in isTitlePoint(pt) }
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// 标题栏高度：普通卡封面 145、视频卡封面 80（与 FnFileCard 的 coverHeight 一致）
+    private func coverHeight(of item: FileItem) -> CGFloat {
+        let bracket = item.name.contains("[") || item.name.contains("]")
+        return (item.isVideo && !bracket) ? 80 : 145
+    }
+
+    /// 这个点是不是落在某张卡片的标题栏（文件名 / 大小那一块）上
+    private func isTitlePoint(_ p: CGPoint) -> Bool {
+        guard let hit = hitPath(p), let r = frames[hit],
+              let item = pageItems.first(where: { $0.path == hit }) else { return false }
+        return p.y >= r.minY + coverHeight(of: item)
     }
 
     /// 点落在哪张卡上（缝隙也留 6pt 容差，命中最近的一张）

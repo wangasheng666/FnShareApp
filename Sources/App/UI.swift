@@ -363,6 +363,8 @@ struct FnFileCard: View {
     /// 批量提取封面后 +1，让卡片重新去读新封面
     var refreshTick: Int = 0
     var onTitleTap: () -> Void = {}
+    /// 长按标题栏：进入 / 退出选择模式（手指当鼠标用）
+    var onTitleLongPress: () -> Void = {}
     var onDelete: () -> Void = {}
     var onRename: () -> Void = {}
 
@@ -413,6 +415,8 @@ struct FnFileCard: View {
                 .padding(.top, 4)
                 .contentShape(Rectangle())
                 .onTapGesture { onTitleTap() }
+                // 标题栏长按 = 进入 / 退出选择模式
+                .onLongPressGesture(minimumDuration: 0.4) { onTitleLongPress() }
 
                 Spacer(minLength: 0)
             }
