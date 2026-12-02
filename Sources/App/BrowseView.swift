@@ -542,8 +542,8 @@ struct BrowseView: View {
                         .padding(.horizontal, 10)
                         .padding(.top, 0)
                         .coordinateSpace(name: "grid")
-                        // 滑动框选挂在网格上，和卡片自己的点击同时生效（卡片的手势不会被抢）
-                        .simultaneousGesture(dragSelectGesture)
+                        // 选择模式铺一层 UIKit 手势层：横向拖=框选，竖向拖=滚动，点=单选
+                        if selectMode { selectionLayer }
                     }
 
                     if !searchOpen { pager.padding(.bottom, 44) }
@@ -639,44 +639,45 @@ struct BrowseView: View {
             }
     }
 
-    /// 选择模式：按住卡片约 0.16 秒再划 → 连续框选；直接上下划 → 照常滚动
-    /// （先按住再划，是为了不和 ScrollView 的滚动抢手势 —— 之前两者互相打断，
-    /// 才会出现「划不过去」和「滚动黏在手指上」）
-    private var dragSelectGesture: some Gesture {
-        LongPressGesture(minimumDuration: 0.16, maximumDistance: 16)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
-            .onChanged { value in
-                guard selectMode, !deleting else { return }
-                guard case .second(true, let drag?) = value else { return }
-                if !marquee {
-                    marquee = true
-                    dragLastPoint = drag.startLocation
-                    // 按住的那一格先选上
-                    if let hit = hitPath(drag.startLocation), !selected.contains(hit) {
-                        selected.insert(hit)
-                        dragVisited.insert(hit)
-                    }
+
+    /// 选择模式手势层（UIKit 实现，见 SelectionLayer.swift）
+    private var selectionLayer: some View {
+        FnSelectionLayer(
+            onTap: { pt in
+                if let hit = hitPath(pt) { toggle(hit) }
+            },
+            onBegin: { pt in
+                marquee = true
+                dragLastPoint = pt
+                dragVisited.removeAll()
+                if let hit = hitPath(pt) {
+                    selected.insert(hit)
+                    dragVisited.insert(hit)
                 }
-                let from = dragLastPoint ?? drag.location
-                let to = drag.location
-                let dist = hypot(to.x - from.x, to.y - from.y)
-                let steps = max(1, Int(dist / 6) + 1)
+            },
+            onMove: { pt in
+                guard marquee else { return }
+                let from = dragLastPoint ?? pt
+                let dist = hypot(pt.x - from.x, pt.y - from.y)
+                let steps = max(1, Int(dist / 5) + 1)
                 for i in 1...steps {
                     let t = CGFloat(i) / CGFloat(steps)
-                    let p = CGPoint(x: from.x + (to.x - from.x) * t,
-                                    y: from.y + (to.y - from.y) * t)
+                    let p = CGPoint(x: from.x + (pt.x - from.x) * t,
+                                    y: from.y + (pt.y - from.y) * t)
                     if let hit = hitPath(p), !dragVisited.contains(hit) {
                         dragVisited.insert(hit)
                         selected.insert(hit)
                     }
                 }
-                dragLastPoint = to
-            }
-            .onEnded { _ in
+                dragLastPoint = pt
+            },
+            onEnd: {
                 marquee = false
                 dragLastPoint = nil
                 dragVisited.removeAll()
             }
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     /// 点落在哪张卡上（缝隙也留 6pt 容差，命中最近的一张）
@@ -967,6 +968,7 @@ struct BrowseView: View {
             // 抽帧全部存好后，扫一遍这些视频所在目录：把「图片」里名字对不上任何视频的图清掉
             var pruned = 0
             var scannedTotal = 0
+            var leftTotal = 0
             for dir in dirs {
                 self.syncLabel = "清理多余封面图：\(FnUtils.fileName(dir))"
                 // 优先用本次这一页拿到的视频名（不依赖 SMB，网络抖也不会漏清理）
@@ -978,6 +980,7 @@ struct BrowseView: View {
                 let r = CoverStore.shared.pruneFrames(share: server.share, videoDir: dir, videoNames: names)
                 scannedTotal += r.scanned
                 pruned += r.removed
+                leftTotal += r.left
             }
 
             await MainActor.run {
@@ -989,7 +992,7 @@ struct BrowseView: View {
                 self.batchRunning = false
                 let failedNote = out.failedNames.isEmpty ? ""
                     : "；失败：\(out.failedNames.prefix(3).joined(separator: "、"))\(out.failed > 3 ? " 等" : "")"
-                let pruneNote = scannedTotal > 0 ? "，清理多余图 \(pruned) 张（共扫 \(scannedTotal) 张）" : ""
+                let pruneNote = scannedTotal > 0 ? "，清理 \(pruned) 张（扫 \(scannedTotal) 剩 \(leftTotal)）" : ""
                 self.model.toast("封面提取完成：成功 \(out.ok)，失败 \(out.failed)\(pruneNote)\(failedNote)")
             }
             // 新建的「图片」文件夹要出现在列表里

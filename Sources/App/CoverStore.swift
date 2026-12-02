@@ -65,14 +65,14 @@ final class CoverStore {
     /// 清理某个视频目录下「图片」文件夹里、名字对不上任何视频的图（只保留与视频同名的封面）
     /// - Returns: 扫到几张、删掉几张
     @discardableResult
-    func pruneFrames(share: String, videoDir: String, videoNames: [String]) -> (scanned: Int, removed: Int) {
+    func pruneFrames(share: String, videoDir: String, videoNames: [String]) -> (scanned: Int, removed: Int, left: Int) {
         let framesDir = videoDir.contains("/图片") ? videoDir : FnUtils.join(videoDir, "图片")
         // 统一 Unicode 归一化 + 忽略大小写：中文文件名常出现 NFD/NFC 不一致，直接比会全部对不上
         func norm(_ s: String) -> String {
             ((s as NSString).deletingPathExtension).precomposedStringWithCanonicalMapping.lowercased()
         }
         let bases = Set(videoNames.filter { !$0.isEmpty }.map(norm))
-        guard !bases.isEmpty else { return (0, 0) }
+        guard !bases.isEmpty else { return (0, 0, 0) }
         var scanned = 0
         var removed = 0
         for p in listLocalFiles(share: share, subPath: framesDir) {
@@ -82,11 +82,13 @@ final class CoverStore {
             let base = norm(name)
             if base == "封面" || base == "cover" || base == "folder" || base == "poster" { continue }
             if !bases.contains(base) {
+                // 删完确认真的不存在了才算数（之前只发指令不看结果，才会出现「说删了其实还在」）
                 remove(share: share, path: p)
-                removed += 1
+                if !localExists(share: share, path: p) { removed += 1 }
             }
         }
-        return (scanned, removed)
+        let left = listLocalFiles(share: share, subPath: framesDir).count
+        return (scanned, removed, left)
     }
 
     func localSize(share: String, path: String) -> Int64 {

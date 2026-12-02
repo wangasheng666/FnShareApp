@@ -221,10 +221,10 @@ final class FnScrubEngine: ObservableObject {
             usleep(20_000)
         }
 
-        // 暂停态很多片源不会重画：短播一下再停，只播这一小段，不会叠加
+        // 暂停态很多片源不会重画：短播一下再停，只播这一点点，画面不会来回抖
         if !player.isPlaying {
             player.play()
-            usleep(220_000)
+            usleep(90_000)
         }
         player.pause()
 
@@ -315,17 +315,15 @@ struct CoverPickView: View {
     @State private var dragging = false
     @State private var ready = false
     /// 看门狗正在硬恢复：这期间不接收播放器的位置回报，滑条不会被拉回 0
-    @State private var recoveringNow = false
     @State private var busy = false
+    /// 定位刚结束的这段时间里忽略播放器回报的旧位置（避免滑条往回跳、画面抖）
+    @State private var ignorePosUntil = Date.distantPast
     @State private var note = "正在打开视频…"
     /// 只用来触发重绘：视频尺寸解码出来以后靠它刷新预览比例
     @State private var aspectTick = 0
     /// 微调步长（可改）：毫秒步长 1…2000，秒步长 0.1…600
     @State private var msStep: Int = 40
     @State private var secStep: Double = 1
-
-    /// 看门狗：每 0.7 秒问一次「怎么还没动」，卡死就自动硬恢复
-    private let watchdog = Timer.publish(every: 0.7, on: .main, in: .common).autoconnect()
 
     /// 视频总时长（秒）
     private var durationSeconds: Double {
@@ -348,23 +346,9 @@ struct CoverPickView: View {
         .onAppear(perform: start)
         .onDisappear { controller.stop() }
         .onReceive(controller.$position) { p in
-            if !dragging && !controller.isUserSeeking && !recoveringNow { slider = p }
-        }
-        // 看门狗：定位长时间没进展就自动恢复；恢复期间锁住滑条，避免被播放器回报的 0 拉回原点
-        .onReceive(watchdog) { _ in
-            guard ready, !busy else { return }
-            scrub.healthCheck(slider,
-                              willRecover: {
-                                  recoveringNow = true
-                                  controller.isUserSeeking = true
-                              },
-                              recovered: { pos in
-                                  slider = pos
-                                  recoveringNow = false
-                                  controller.isUserSeeking = false
-                                  capturePreview()
-                                  note = "已自动恢复，继续拖动即可"
-                              })
+            // 定位刚结束的一小段时间里不接收播放器回报（旧位置会晚到，滑条就会往回跳一下）
+            guard Date() > ignorePosUntil else { return }
+            if !dragging && !controller.isUserSeeking { slider = p }
         }
     }
 
@@ -456,6 +440,8 @@ struct CoverPickView: View {
                                slider = v
                                dragging = false
                                scrub.settle(v) {
+                                   ignorePosUntil = Date().addingTimeInterval(0.4)
+                                   slider = v
                                    controller.isUserSeeking = false
                                    capturePreview()
                                }
@@ -584,6 +570,8 @@ struct CoverPickView: View {
         controller.isUserSeeking = true
         // 连点时也只有一个定位在跑，中间目标自动合并，不会把播放器塞死
         scrub.settle(pos) {
+            ignorePosUntil = Date().addingTimeInterval(0.4)
+            slider = pos
             controller.isUserSeeking = false
             capturePreview()
         }
@@ -667,7 +655,7 @@ struct CoverPickView: View {
         if let list = try? await SMBStore.shared.list(server: server, password: password, path: dir) {
             let names = list.filter { !$0.isDirectory && $0.isVideo }.map { $0.name }
             let r = CoverStore.shared.pruneFrames(share: server.share, videoDir: dir, videoNames: names)
-            if r.removed > 0 { msg += "，清理多余图 \(r.removed) 张" }
+            msg += "，清理 \(r.removed) 张（扫 \(r.scanned) 剩 \(r.left)）"
         } else {
             msg += "（清理未执行：读不到视频列表）"
         }

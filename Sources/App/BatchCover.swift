@@ -173,8 +173,8 @@ final class BatchCoverExtractor {
             if fnSnapshotFrame(p, to: tmp), let raw = fnReadStableImage(tmp),
                fnJPEGLooksComplete(raw) {
                 // 用 iOS 自己重新编码一次：libvlc 直接写出的 JPEG 在「文件」里常常
-                // 连缩略图都不给（显示成占位图），顺便把黑帧判掉
-                if let fixed = fnNormalizeSnapshot(raw) { return fixed }
+                // 连缩略图都不给（显示成占位图）。重编码失败就退回原始帧，宁可存下来也别整张丢掉
+                return fnNormalizeSnapshot(raw) ?? raw
             }
         }
         return nil
