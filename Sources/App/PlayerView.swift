@@ -184,9 +184,9 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     private func nudgeAfterTrackSwitch() {
-        let t = player.currentTime
+        let p = player.position
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            self.player.currentTime = t
+            self.player.position = p
         }
     }
 

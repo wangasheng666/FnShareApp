@@ -136,8 +136,9 @@ actor SMBStore {
         let c = try await client(server, password: password)
         let data = try await c.contents(atPath: path, progress: { received, total in
             progress(received, total)
+            return true
         })
-        try data.write(to: dest, options: .atomic)
+        try data.write(to: dest, options: Data.WritingOptions.atomic)
         progress(Int64(data.count), Int64(data.count))
     }
 
