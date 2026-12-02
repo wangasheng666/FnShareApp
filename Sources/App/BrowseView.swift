@@ -92,6 +92,8 @@ struct BrowseView: View {
     @State private var deleting = false
     @State private var dragVisited: Set<String> = []
     @State private var dragLastPoint: CGPoint?
+    /// 本次拖动的性质：nil 未判定 / "select" 框选 / "scroll" 滚动
+    @State private var dragKind: String?
     @State private var lastSwipe: CGFloat = 0
     @State private var topTick = 0
 
@@ -529,8 +531,8 @@ struct BrowseView: View {
                                     .background(
                                         GeometryReader { g in
                                             Color.clear
-                                                .onAppear { frames[item.path] = g.frame(in: .named("grid")) }
-                                                .onChange(of: g.frame(in: .named("grid"))) { _, new in
+                                                .onAppear { frames[item.path] = g.frame(in: .global) }
+                                                .onChange(of: g.frame(in: .global)) { _, new in
                                                     frames[item.path] = new
                                                 }
                                         }
@@ -540,8 +542,8 @@ struct BrowseView: View {
                         .padding(.horizontal, 10)
                         .padding(.top, 0)
                         .coordinateSpace(name: "grid")
-                        // 选择模式下用一层独立交互层接滑动框选，卡片自己的手势不会再抢
-                        if selectMode { selectionOverlay }
+                        // 滑动框选挂在网格上，和卡片自己的点击同时生效（卡片的手势不会被抢）
+                        .simultaneousGesture(dragSelectGesture)
                     }
 
                     if !searchOpen { pager.padding(.bottom, 44) }
@@ -550,8 +552,8 @@ struct BrowseView: View {
                 .scrollIndicators(.hidden)
                 // 进文件夹永远从顶部开始，不会带着上一页残留的滚动位置（那样距离就会变）
                 .defaultScrollAnchor(.top)
-                // 选择模式下禁止页面跟着手指滚，否则滑动框选时会漏掉下面的文件
-                .scrollDisabled(selectMode)
+                // 选择模式下也能滚动到下面的文件：竖向滑动=滚动，横向滑动=框选
+                .scrollDisabled(false)
                 // 内容一直画到屏幕最底下，底部不会再露出一条白色区域
                 .ignoresSafeArea(edges: .bottom)
                 .safeAreaPadding(.bottom, 30)
@@ -642,77 +644,42 @@ struct BrowseView: View {
     }
 
     private var dragSelectGesture: some Gesture {
-        // 像相册那样：手指划过的每一格都选中；沿轨迹插值取点，划得再快也不漏
-        DragGesture(minimumDistance: 2)
+        // 像相册那样：横向划过的那一排都选中（沿轨迹插值，划得再快也不漏）；
+        // 竖向滑动交给 ScrollView 滚动，所以选择模式下也能翻到下面的文件
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
             .onChanged { v in
-                guard selectMode else { return }
+                guard selectMode, !deleting else { return }
+                if dragKind == nil {
+                    let adx = abs(v.translation.width)
+                    let ady = abs(v.translation.height)
+                    guard max(adx, ady) > 10 else { return }
+                    dragKind = (ady > adx * 1.5) ? "scroll" : "select"
+                    dragLastPoint = v.startLocation
+                }
+                guard dragKind == "select" else { return }
                 let from = dragLastPoint ?? v.location
                 let to = v.location
                 let dist = hypot(to.x - from.x, to.y - from.y)
-                let steps = max(1, Int(dist / 12) + 1)
+                let steps = max(1, Int(dist / 8) + 1)
                 for i in 1...steps {
                     let t = CGFloat(i) / CGFloat(steps)
                     let p = CGPoint(x: from.x + (to.x - from.x) * t,
                                     y: from.y + (to.y - from.y) * t)
-                    if let hit = frames.first(where: { $0.value.contains(p) })?.key {
-                        if !dragVisited.contains(hit) {
-                            dragVisited.insert(hit)
-                            selected.insert(hit)
-                        }
+                    if let hit = hitPath(p), !dragVisited.contains(hit) {
+                        dragVisited.insert(hit)
+                        selected.insert(hit)
                     }
                 }
                 dragLastPoint = to
             }
             .onEnded { _ in
+                dragKind = nil
                 dragLastPoint = nil
                 dragVisited.removeAll()
             }
     }
 
-    /// 选择模式整层交互层：滑动框选 + 单击切换 + 长按退出选择
-    private var selectionOverlay: some View {
-        Color.clear
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { v in
-                        let from = dragLastPoint ?? v.location
-                        let to = v.location
-                        let dist = hypot(to.x - from.x, to.y - from.y)
-                        let steps = max(1, Int(dist / 10) + 1)
-                        for i in 0...steps {
-                            let t = CGFloat(i) / CGFloat(steps)
-                            let p = CGPoint(x: from.x + (to.x - from.x) * t,
-                                            y: from.y + (to.y - from.y) * t)
-                            if let hit = hitPath(p), !dragVisited.contains(hit) {
-                                dragVisited.insert(hit)
-                                if !selected.contains(hit) { selected.insert(hit) }
-                            }
-                        }
-                        dragLastPoint = to
-                    }
-                    .onEnded { v in
-                        let moved = hypot(v.translation.width, v.translation.height)
-                        if moved < 8, let hit = hitPath(v.location) {
-                            toggle(hit)
-                        }
-                        dragLastPoint = nil
-                        dragVisited.removeAll()
-                    }
-            )
-            .simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.45, maximumDistance: 14)
-                    .onEnded { _ in
-                        selectMode = false
-                        selected.removeAll()
-                        actionsOpenPath = nil
-                        dragLastPoint = nil
-                        dragVisited.removeAll()
-                    }
-            )
-    }
-
-    /// 点落在哪张卡上（留 2pt 容差，卡片之间的缝隙也能命中最近的一张）
+    /// 点落在哪张卡上（缝隙也留 6pt 容差，命中最近的一张）
     private func hitPath(_ p: CGPoint) -> String? {
         if let exact = frames.first(where: { $0.value.contains(p) })?.key { return exact }
         var best: (String, CGFloat)?
