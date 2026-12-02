@@ -565,6 +565,10 @@ struct BrowseView: View {
                 .onChange(of: topTick) { _, _ in
                     withAnimation { proxy.scrollTo("top", anchor: .top) }
                 }
+                // 翻页（首页/上一页/下一页/末页/直接点页码）都回到顶部，避免停在上一页的底部看到空白
+                .onChange(of: page) { _, _ in
+                    withAnimation { proxy.scrollTo("top", anchor: .top) }
+                }
                 // 前进 / 后退 / 退出播放器、图片：立刻亮起来，同时滚到视窗中间；亮的时间稍短一点
                 .onChange(of: pageItems.map(\.path)) { _, _ in applyFocus(proxy) }
                 .onChange(of: focusTick) { _, _ in applyFocus(proxy) }
