@@ -27,6 +27,16 @@ final class FnLocalProxy {
 
     private(set) var cachedFraction: Double = 0
     private(set) var statusText = "未启用"
+    private(set) var connCount = 0
+
+    /// 由外部写入状态（失败原因、回退原因都能直接看到）
+    func note(_ s: String) {
+        queue.async { self.statusText = s }
+    }
+
+    fileprivate func countConnection() {
+        connCount += 1
+    }
 
     fileprivate var cache: MediaCache?
     private var cacheKey: String?
@@ -34,6 +44,8 @@ final class FnLocalProxy {
     func start(host: String, token: String, guid: String, total: Int64) async -> URL? {
         await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
             queue.async {
+                self.statusText = "代理启动中…"
+                self.connCount = 0
                 if self.routes.count > 40 { self.routes.removeAll() }
                 let k = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(10))
                 self.routes[k] = Route(host: host, token: token, guid: guid, total: total)
@@ -91,7 +103,6 @@ final class FnLocalProxy {
         }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        params.requiredInterfaceType = .loopback
         params.includePeerToPeer = false
 
         let l: NWListener
@@ -111,6 +122,7 @@ final class FnLocalProxy {
                 self.listener = l
                 self.port = Int(l.port?.rawValue ?? 0)
                 guard self.port > 0 else { cont.resume(returning: nil); return }
+                self.statusText = "代理已起(\(self.port))，等播放器连入"
                 cont.resume(returning: URL(string: "http://127.0.0.1:\(self.port)/m/\(key)"))
             case .failed:
                 st.settled = true
@@ -173,7 +185,7 @@ fileprivate final class MediaCache {
         let total = route.total > 0 ? mb(route.total) : "?"
         let req = hits + misses
         let rate = req > 0 ? Int(Double(hits) / Double(req) * 100) : 0
-        return "缓存 \(mb(maxCachedEnd))MB / \(total)MB · 命中 \(rate)% · 并发 \(fetches.count)"
+        return "缓存 \(mb(maxCachedEnd))MB / \(total)MB · 命中 \(rate)% · 并发 \(fetches.count) · 连接 \(FnLocalProxy.shared.connCount)"
     }
 
     init(key: String, route: FnLocalProxy.Route) {
@@ -403,6 +415,7 @@ private final class ProxyConnection {
         let path = String(parts[1])
 
         let k = path.split(separator: "/").last.map(String.init) ?? ""
+        proxy.countConnection()
         guard let route = proxy.routes[k] else {
             sendPlain(status: "404 Not Found", text: "no route")
             return

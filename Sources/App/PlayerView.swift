@@ -1124,22 +1124,35 @@ struct PlayerView: View {
 
     /// 本地代理 + 飞牛影视 HTTP 直出（和飞牛播放器同等路径）
     private func openViaProxy(item: FileItem, resume: Double) async {
-        guard let info = await FnMedia.shared.stream(for: item, server: server,
-                                                    password: model.password(for: server)),
-              let play = info.playURL else {
-            await MainActor.run { openViaSMB(item: item, resume: resume, reason: "影视条目不匹配") }
+        FnLocalProxy.shared.note("正在解析影视条目…")
+        var info = await FnMedia.shared.stream(for: item, server: server,
+                                               password: model.password(for: server))
+        guard var ok = info, let play = ok.playURL else {
+            await MainActor.run { openViaSMB(item: item, resume: resume, reason: "影视条目没匹配到") }
             return
         }
         // 先用 1KB Range 探一下，确认服务端认这个 token（200/206 才继续）
-        let code = await FnMedia.shared.probe(url: play, token: info.token)
+        FnLocalProxy.shared.note("正在探测直出地址…")
+        var code = await FnMedia.shared.probe(url: play, token: ok.token)
+        if code != 200 && code != 206 {
+            // token 可能过期：清缓存重登一次再探
+            FnMedia.shared.invalidate(host: ok.host, user: server.user)
+            info = await FnMedia.shared.stream(for: item, server: server,
+                                               password: model.password(for: server))
+            if let again = info, let p2 = again.playURL {
+                ok = again
+                code = await FnMedia.shared.probe(url: p2, token: again.token)
+            }
+        }
         guard code == 200 || code == 206 else {
             await MainActor.run { openViaSMB(item: item, resume: resume, reason: "直出探测 \(code)") }
             return
         }
-        guard let local = await FnLocalProxy.shared.start(host: info.host, token: info.token,
-                                                          guid: info.fileGUID,
-                                                          total: info.size) else {
-            await MainActor.run { openViaSMB(item: item, resume: resume, reason: "本地代理起不来") }
+        FnLocalProxy.shared.note("正在启动本地代理…")
+        guard let local = await FnLocalProxy.shared.start(host: ok.host, token: ok.token,
+                                                          guid: ok.fileGUID,
+                                                          total: ok.size) else {
+            await MainActor.run { openViaSMB(item: item, resume: resume, reason: "本地监听起不来") }
             return
         }
         await MainActor.run {
@@ -1149,7 +1162,7 @@ struct PlayerView: View {
             controller.fallbackHandler = { [self] in
                 openViaSMB(item: item, resume: resume, reason: "直出中断")
             }
-            controller.openHTTP(local, token: "", size: info.size)
+            controller.openHTTP(local, token: "", size: ok.size)
             if resume > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { controller.seek(resume) }
             }
@@ -1158,6 +1171,7 @@ struct PlayerView: View {
 
     /// SMB 直连兜底（原来的路径）
     private func openViaSMB(item: FileItem, resume: Double, reason: String?) {
+        FnLocalProxy.shared.note(reason == nil ? "SMB 直连中（不走缓存）" : "回退 SMB：\(reason ?? "")")
         guard let url = FnUtils.smbURL(server: server,
                                        path: item.path,
                                        password: model.password(for: server)) else { return }
