@@ -75,6 +75,9 @@ final class KSController: NSObject, ObservableObject {
     private var avEndObs: NSObjectProtocol?
     private var avRateMemory: Float = 1
     private var avFallbackFired = false
+    private var avSpeed: Double = 0
+    private var avLastTick: CFTimeInterval = 0
+    private var avLastBufSec: Double = 0
 
     override init() {
         super.init()
@@ -146,6 +149,9 @@ final class KSController: NSObject, ObservableObject {
         isPlaying = false
         currentText = "00:00"
         totalText = "00:00"
+        avSpeed = 0
+        avLastTick = CACurrentMediaTime()
+        avLastBufSec = 0
         lastBufferingSince = 0
         player.media = media
         attachIfPossible()
@@ -423,6 +429,9 @@ final class KSController: NSObject, ObservableObject {
         isPlaying = false
         currentText = "00:00"
         totalText = "00:00"
+        avSpeed = 0
+        avLastTick = CACurrentMediaTime()
+        avLastBufSec = 0
 
         var opts: [String: Any] = [:]
         if !token.isEmpty { opts["AVURLAssetHTTPHeaderFieldsKey"] = ["Authorization": token] }
@@ -475,6 +484,28 @@ final class KSController: NSObject, ObservableObject {
             }
             let b = total > 0 ? min(1, max(0, end / total)) : 0
             if abs(b - self.buffered) > 0.002 { self.buffered = b }
+
+            // 读速与缓冲秒数：用来判断卡顿是「网速不够」还是「解码跟不上」
+            let now = CACurrentMediaTime()
+            let bufSec = end - secs
+            let dt = now - self.avLastTick
+            if dt >= 0.5, total > 0, self.expectedBytes > 0 {
+                let dBuf = bufSec - self.avLastBufSec
+                if dBuf > 0.5 {
+                    let bytesPerSec = dBuf / dt * (Double(self.expectedBytes) / total)
+                    self.avSpeed = bytesPerSec
+                } else if self.avSpeed > 0 {
+                    self.avSpeed = self.avSpeed * 0.8   // 缓冲没涨（被吃空），速度快速衰减
+                }
+                self.avLastTick = now
+                self.avLastBufSec = bufSec
+            }
+            if !self.isUserSeeking {
+                let mb = self.avSpeed / 1_048_576
+                let sp = self.avSpeed > 0 ? String(format: "%.1fMB/s", mb) : "—"
+                let st = String(format: "播放中 · 缓冲 %.1fs · %@", max(0, bufSec), sp)
+                if self.stateText != st { self.stateText = st }
+            }
         }
         avEndObs = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
                                                           object: item, queue: .main) { [weak self] _ in

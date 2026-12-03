@@ -9,6 +9,8 @@ import CryptoKit
 /// 鉴权：每个请求都要带 `authx: nonce=..&timestamp=..&sign=md5(salt_path_nonce_ts_bodyHash_apiKey)`，
 /// 登录后还要带 `Authorization: <token>`。
 final class FnMedia {
+    /// 最近一次取流接口的原始响应（前 1400 字），播不出来时贴出来看字段
+    var lastRawTail: String = ""
 
     static let shared = FnMedia()
 
@@ -422,6 +424,15 @@ final class FnMedia {
         guard let (data, _) = try? await URLSession.shared.data(for: req),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let d = obj["data"] as? [String: Any] else { return nil }
+
+        // 诊断：把取流接口的原始响应落一份，用来确认有没有「网盘直链」地址
+        if let raw = String(data: data, encoding: .utf8) {
+            lastRawTail = String(raw.prefix(1400))
+        }
+        if let raw = String(data: data, encoding: .utf8),
+           let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            try? raw.write(to: docs.appendingPathComponent("stream_raw.json"), atomically: true, encoding: .utf8)
+        }
 
         let files = d["files"] as? [[String: Any]] ?? []
         guard let first = bestFile(files, fileName: fileName),

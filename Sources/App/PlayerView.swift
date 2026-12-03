@@ -798,6 +798,12 @@ struct PlayerView: View {
                 }
             }
 
+            if !FnMedia.shared.lastRawTail.isEmpty {
+                Text("取流JSON：" + FnMedia.shared.lastRawTail)
+                    .font(.system(size: 9)).foregroundStyle(.white.opacity(0.35))
+                    .lineLimit(10).frame(maxWidth: .infinity, alignment: .leading)
+            }
+
             Divider().background(Color.white.opacity(0.1)).padding(.vertical, 4)
             Text("字幕大小")
                 .font(.system(size: 12))
@@ -935,6 +941,12 @@ struct PlayerView: View {
                 .foregroundStyle(.white.opacity(0.45))
                 .padding(.horizontal, 14)
                 .padding(.bottom, 6)
+
+            if !FnMedia.shared.lastRawTail.isEmpty {
+                Text("取流JSON：" + FnMedia.shared.lastRawTail)
+                    .font(.system(size: 9)).foregroundStyle(.white.opacity(0.35))
+                    .lineLimit(10).frame(maxWidth: .infinity, alignment: .leading)
+            }
 
             Divider().background(Color.white.opacity(0.1)).padding(.vertical, 4)
             HStack {
