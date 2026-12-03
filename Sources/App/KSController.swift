@@ -1,33 +1,20 @@
 import Foundation
 import SwiftUI
 import UIKit
-import KSPlayerDep
+import MobileVLCKit
+import QuartzCore
 
 // MARK: - 画面宿主
 
-/// 专门用来装 KSPlayer 的视频画面：任何挂上来的子视图都铺满自己
 final class KSPlayerHostView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
-        for sub in subviews {
-            sub.frame = bounds
-        }
-    }
-
-    func attach(_ v: UIView) {
-        v.frame = bounds
-        if v.superview === self { return }
-        subviews.forEach { $0.removeFromSuperview() }
-        v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        addSubview(v)
-        setNeedsLayout()
+        for sub in subviews { sub.frame = bounds }
     }
 }
 
-/// SwiftUI 里的视频画面容器
 struct KSVideoView: UIViewRepresentable {
     let controller: KSController
-
     func makeUIView(context: Context) -> KSPlayerHostView {
         let v = KSPlayerHostView()
         v.backgroundColor = .black
@@ -35,357 +22,364 @@ struct KSVideoView: UIViewRepresentable {
         controller.attach(to: v)
         return v
     }
-
     func updateUIView(_ uiView: KSPlayerHostView, context: Context) {
         controller.attach(to: uiView)
     }
 }
 
-// MARK: - KSPlayer 控制层
+// MARK: - 播放控制层（VLC 内核）
 
-/// 用 KSPlayer（FFmpeg 内核 + VideoToolbox 硬解）替换 VLC。
-/// 对外保持和原 VLCController 一样的接口，播放页的 UI 基本不用改。
+/// KSPlayer 那条路走不通：打出来的包里它依赖的 Libav* 是 33KB 的空壳框架，
+/// 运行时 avformat 调用会被 VLCKit 里另一份 FFmpeg 顶替，ABI 对不上，任何地址都打不开。
+/// 所以最终回到 MobileVLCKit（包里自带完整 FFmpeg + smb2 + http），并把历史坑全修掉。
 @MainActor
 final class KSController: NSObject, ObservableObject {
-    /// 当前播放器（每次换片重建）
-    private(set) var playerLayer: KSPlayerLayer?
-    /// 字幕模型（内嵌字幕与外挂字幕都挂到它上面）
-    let subtitleModel = SubtitleModel()
-
-    private weak var host: KSPlayerHostView?
+    let player = VLCMediaPlayer()
 
     @Published var isPlaying = false
-    /// 播放位置 0...1
     @Published var position: Double = 0
-    /// 已缓存比例 0...1（时间条上那条灰的）
     @Published var buffered: Double = 0
     @Published var currentText = "00:00"
     @Published var totalText = "00:00"
     @Published var stateText = "准备中"
     @Published var finished = false
-    /// 播放失败的原因（界面会弹出来给用户看）
     @Published var errorText: String?
-    /// 当前应显示的字幕文字（我们自己画在画面上）
     @Published var subtitleText = ""
-    /// 轨道解析完成的信号（+1 表示可以刷新音轨/字幕菜单了）
     @Published var trackToken = 0
 
-    /// 用户在拖进度条：这段时间不跟着播放器时间跑
     var isUserSeeking = false
-    /// 飞牛直出打不开时自动换共享直连（只触发一次，由播放页设置）
     var fallbackHandler: (() -> Void)?
-    /// 当前这条是不是飞牛直出（只有直出失败才走兜底）
     private var usingHTTP = false
-    /// 硬件解码开关（个别 10bit/H.265 硬解会黑屏，关掉即可）
     var hwDecode = true
-    /// 兼容旧界面：KSPlayer 自己会把字幕解成文字，不需要再指定编码
     var subtitleEncoding = "自动"
 
+    private var expectedBytes: Int64 = 0
     private var duration: Double = 0
-    private var lastTick: CFTimeInterval = 0
+    private var lastUIPush: CFTimeInterval = 0
+    private var lastBufferingSince: CFTimeInterval = 0
+    private weak var host: KSPlayerHostView?
+
+    override init() {
+        super.init()
+        player.delegate = self
+    }
+
+    static let subtitleFont: String = {
+        let cands = [
+            "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Supplemental/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+        ]
+        for p in cands where FileManager.default.fileExists(atPath: p) { return p }
+        return "PingFang SC"
+    }()
 
     // MARK: 打开片源
 
-    /// 飞牛影视 HTTP 直出：http://host:5666/v/api/v1/media/range/<media_guid>，带 Authorization 头
     func openHTTP(_ url: URL, token: String, size: Int64 = 0, autoplay: Bool = true) {
         usingHTTP = true
-        start(url: url, token: token, autoplay: autoplay)
+        let media = VLCMedia(url: url)
+        media.addOption(":network-caching=2000")
+        media.addOption(":file-caching=2000")
+        media.addOption(":http-reconnect")
+        media.addOption(":http-user-agent=Mozilla/5.0 (iPhone; iOS)")
+        applyCommon(media)
+        start(media, size: size, autoplay: autoplay)
     }
 
-    /// 兜底：直接把 SMB 地址交给 FFmpeg（服务端支持 smb 协议时可用）
     func open(_ url: URL, autoplay: Bool = true, size: Int64 = 0) {
         usingHTTP = false
-        start(url: url, token: "", autoplay: autoplay)
+        let media = VLCMedia(url: url)
+        media.addOption(":network-caching=1500")
+        media.addOption(":file-caching=1500")
+        applyCommon(media)
+        start(media, size: size, autoplay: autoplay)
     }
 
-    private func start(url: URL, token: String, autoplay: Bool) {
-        // 清掉上一部
-        playerLayer?.delegate = nil
-        playerLayer?.pause()
-        playerLayer = nil
+    private func applyCommon(_ media: VLCMedia) {
+        media.addOption(":avcodec-hw=\(hwDecode ? "any" : "none")")
+        media.addOption(":drop-late-frames")
+        media.addOption(":no-video-title-show")
+        media.addOption(":freetype-font=\(KSController.subtitleFont)")
+        media.addOption(":freetype-fontsize=26")
+        media.addOption(":freetype-rel-fontsize=16")
+        if subtitleEncoding != "自动" {
+            media.addOption(":subsdec-encoding=\(subtitleEncoding)")
+        } else {
+            media.addOption(":subsdec-autodetect-utf8")
+        }
+        // 不要开 clock-synchro=0 / clock-jitter=0：时钟一跑偏就永久等不到对帧，画面定格声音照走
+    }
+
+    private func start(_ media: VLCMedia, size: Int64, autoplay: Bool) {
+        expectedBytes = size
         position = 0
         buffered = 0
         duration = 0
         finished = false
         errorText = nil
-        subtitleText = ""
-        subtitleModel.selectedSubtitleInfo = nil
-        currentText = "00:00"
-        totalText = "00:00"
         stateText = "正在打开"
         isPlaying = false
-
-        // 强制用 FFmpeg 内核（KSMEPlayer），不要先走 AVPlayer 再回落，
-        // MKV / H.265 / 多音轨这些 AVPlayer 解不了，回落会白白多等好几秒。
-        KSOptions.firstPlayerType = KSMEPlayer.self
-        KSOptions.secondPlayerType = nil
-        KSOptions.isSecondOpen = false
-        // 关键修复：KSPlayer 默认会把 iPhone 的系统 HTTP 代理写进 http_proxy 环境变量，
-        // FFmpeg 就会绕去代理连局域网 NAS，结果直接 avformat can't open input。
-        // 这里是局域网直连，永远不要走代理。
-        KSOptions.useSystemHTTPProxy = false
-        for k in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
-            unsetenv(k)
-        }
-
-        let options = KSOptions()
-        // 关键：飞牛影视的取流接口必须带 Authorization 头
-        if !token.isEmpty {
-            options.appendHeader([
-                "Authorization": token,
-                "User-Agent": "FnShare/1.0 (iPhone; iOS)",
-            ])
-        }
-        options.hardwareDecode = hwDecode
-        options.autoSelectEmbedSubtitle = true
-        // 局域网直连：缓冲 3 秒就开播，最多往后预读 120 秒，拖动更跟手
-        options.preferredForwardBufferDuration = 3
-        options.maxBufferDuration = 120
-        options.isSeekedAutoPlay = true
-        options.isAccurateSeek = false
-        options.isLoopPlay = false
-
-        let layer = KSPlayerLayer(url: url, isAutoPlay: autoplay, options: options, delegate: self)
-        playerLayer = layer
+        currentText = "00:00"
+        totalText = "00:00"
+        lastBufferingSince = 0
+        player.media = media
         attachIfPossible()
-
-        // 让字幕模型知道当前片源（之后好挂内嵌字幕与外挂字幕）
-        Task { @MainActor [weak self] in
-            self?.subtitleModel.url = url
-        }
+        if autoplay { player.play() }
     }
 
     func stop() {
-        playerLayer?.delegate = nil
-        playerLayer?.pause()
-        playerLayer?.stop()
-        playerLayer = nil
+        player.stop()
+        player.media = nil
     }
 
     // MARK: 画面挂载
 
-    func attach(to host: KSPlayerHostView) {
-        self.host = host
-        attachIfPossible()
+    func attach(to view: KSPlayerHostView) {
+        host = view
+        view.backgroundColor = .black
+        if (player.drawable as? UIView) !== view { player.drawable = view }
     }
 
-    private var aspectFill = false
-
     private func attachIfPossible() {
-        guard let host, let v = playerLayer?.player.view else { return }
-        v.contentMode = aspectFill ? .scaleAspectFill : .scaleAspectFit
-        host.attach(v)
+        guard let host else { return }
+        attach(to: host)
     }
 
     // MARK: 播放控制
 
     func toggle() {
-        guard let layer = playerLayer else { return }
-        if layer.player.isPlaying {
-            layer.pause()
-        } else {
-            layer.play()
-        }
+        if player.isPlaying { player.pause() } else { player.play() }
     }
 
-    /// 按比例定位（0...1），松手后继续播
     func seek(_ p: Double) {
-        guard let layer = playerLayer, duration > 0 else { return }
-        let t = max(0, min(1, p)) * duration
-        layer.seek(time: t, autoPlay: true, completion: { _ in })
+        player.position = Float(max(0, min(1, p)))
+        if !player.isPlaying && !finished { player.play() }
     }
 
-    /// 拖动过程中的跟手跳（不自动播放，减少黑屏闪烁）
     func scrubTo(_ p: Double) {
-        guard let layer = playerLayer, duration > 0 else { return }
-        let t = max(0, min(1, p)) * duration
-        layer.seek(time: t, autoPlay: false, completion: { _ in })
+        let t = Float(max(0, min(1, p)))
+        if abs(t - player.position) > 0.0015 { player.position = t }
     }
 
     func seekFinal(_ p: Double) {
-        guard let layer = playerLayer, duration > 0 else { return }
-        let t = max(0, min(1, p)) * duration
-        layer.seek(time: t, autoPlay: true, completion: { _ in })
+        player.position = Float(max(0, min(1, p)))
+        if !player.isPlaying { player.play() }
     }
 
     func setRate(_ r: Float) {
-        playerLayer?.player.playbackRate = r
+        if r > 0 { player.rate = r }
     }
 
-    /// 画面比例：铺满 = 填充；其它按原始比例
     func setAspect(_ ratio: String?) {
-        guard let v = playerLayer?.player.view else { return }
-        if ratio == "-1" {
-            v.contentMode = .scaleAspectFill
-        } else {
-            v.contentMode = .scaleAspectFit
-        }
+        guard let v = player.drawable as? UIView else { return }
+        v.contentMode = (ratio == "-1") ? .scaleAspectFill : .scaleAspectFit
     }
 
-    func durationSeconds() -> Double { max(0, duration) }
+    func durationSeconds() -> Double {
+        let s = Double(player.media?.length.intValue ?? 0) / 1000.0
+        return max(0, duration > 0 ? duration : s)
+    }
 
     // MARK: 音轨
 
-    func audioTrackList() -> [(id: Int, name: String)] {
-        guard let player = playerLayer?.player else { return [] }
-        let tracks = player.tracks(mediaType: .audio)
-        return tracks.map { t in
-            let name = t.name.isEmpty ? (t.languageCode ?? "") : t.name
-            return (id: Int(t.trackID), name: name)
-        }
+    func audioTrackIDs() -> [Int] {
+        guard player.responds(to: NSSelectorFromString("audioTrackIndexes")) else { return [] }
+        return ((player.value(forKey: "audioTrackIndexes") as? [NSNumber]) ?? []).map { $0.intValue }
     }
 
-    func setAudioTrackID(_ id: Int) {
-        guard let player = playerLayer?.player else { return }
-        let tracks = player.tracks(mediaType: .audio)
-        guard let t = tracks.first(where: { Int($0.trackID) == id }) else { return }
-        player.select(track: t)
-        trackToken += 1
+    func audioTitles() -> [String] {
+        guard player.responds(to: NSSelectorFromString("audioTrackNames")) else { return [] }
+        return (player.value(forKey: "audioTrackNames") as? [String]) ?? []
+    }
+
+    func audioTrackList() -> [(id: Int, name: String)] {
+        let ids = audioTrackIDs()
+        let names = audioTitles()
+        var out: [(Int, String)] = []
+        for (i, id) in ids.enumerated() where id >= 0 {
+            let nm = names.indices.contains(i) ? names[i] : ""
+            out.append((id, nm.isEmpty ? "音轨 \(id)" : nm))
+        }
+        return out
     }
 
     func currentAudio() -> Int {
-        guard let player = playerLayer?.player else { return -1 }
-        let tracks = player.tracks(mediaType: .audio)
-        if let t = tracks.first(where: { $0.isEnabled }) { return Int(t.trackID) }
-        return -1
+        guard player.responds(to: NSSelectorFromString("currentAudioTrackIndex")) else { return -1 }
+        return (player.value(forKey: "currentAudioTrackIndex") as? NSNumber)?.intValue ?? -1
+    }
+
+    /// 按 int 原始类型传参（perform(with:NSNumber) 传对象不生效，这是「切换了但没换」的老坑）
+    private func callIntSetter(_ name: String, value: Int) -> Bool {
+        let sel = NSSelectorFromString(name)
+        guard player.responds(to: sel), let imp = player.method(for: sel) else { return false }
+        typealias Fn = @convention(c) (AnyObject, Selector, Int32) -> Void
+        let fn = unsafeBitCast(imp, to: Fn.self)
+        fn(player, sel, Int32(value))
+        return true
+    }
+
+    func setAudioTrackID(_ id: Int) {
+        _ = callIntSetter("setCurrentAudioTrackIndex:", value: id)
+        nudgeAfterTrackSwitch()
+        retryAudioSwitch(target: id, tries: 2)
+        trackToken += 1
+    }
+
+    private func retryAudioSwitch(target: Int, tries: Int) {
+        guard tries > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            if self.currentAudio() != target {
+                _ = self.callIntSetter("setCurrentAudioTrackIndex:", value: target)
+                self.nudgeAfterTrackSwitch()
+                self.retryAudioSwitch(target: target, tries: tries - 1)
+            }
+        }
+    }
+
+    private func nudgeAfterTrackSwitch() {
+        let p = player.position
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.player.position = p
+        }
     }
 
     // MARK: 字幕
 
+    func subtitleTrackIDs() -> [Int] {
+        guard player.responds(to: NSSelectorFromString("videoSubTitlesIndexes")) else { return [] }
+        return ((player.value(forKey: "videoSubTitlesIndexes") as? [NSNumber]) ?? []).map { $0.intValue }
+    }
+
+    func subtitleTitles() -> [String] {
+        guard player.responds(to: NSSelectorFromString("videoSubTitlesNames")) else { return [] }
+        return (player.value(forKey: "videoSubTitlesNames") as? [String]) ?? []
+    }
+
     func subtitleTrackList() -> [(id: Int, name: String)] {
-        return subtitleModel.subtitleInfos.enumerated().map { i, info in
-            (id: i, name: info.name)
+        let ids = subtitleTrackIDs()
+        let names = subtitleTitles()
+        var out: [(Int, String)] = []
+        for (i, id) in ids.enumerated() where id >= 0 {
+            let nm = names.indices.contains(i) ? names[i] : ""
+            out.append((id, nm.isEmpty ? "字幕 \(id)" : nm))
         }
+        return out
     }
 
     func currentSubtitle() -> Int {
-        guard let sel = subtitleModel.selectedSubtitleInfo else { return -1 }
-        return subtitleModel.subtitleInfos.firstIndex(where: { $0.subtitleID == sel.subtitleID }) ?? -1
+        guard player.responds(to: NSSelectorFromString("currentVideoSubTitlesIndex")) else { return -1 }
+        return (player.value(forKey: "currentVideoSubTitlesIndex") as? NSNumber)?.intValue ?? -1
     }
 
     func setSubtitleTrackID(_ id: Int) {
-        if id < 0 {
-            subtitleModel.selectedSubtitleInfo = nil
-            subtitleText = ""
-            return
-        }
-        let infos = subtitleModel.subtitleInfos
-        guard infos.indices.contains(id) else { return }
-        subtitleModel.selectedSubtitleInfo = infos[id]
+        _ = callIntSetter("setCurrentVideoSubTitlesIndex:", value: id)
+        nudgeAfterTrackSwitch()
+        trackToken += 1
     }
 
-    /// 挂外挂字幕（本地 UTF-8 的 srt 文件），挂上就自动选中
     func addExternalSubtitle(_ url: URL) {
-        let ds = URLSubtitleDataSouce(urls: [url])
-        subtitleModel.addSubtitle(dataSouce: ds)
-        if let first = ds.infos.first {
-            subtitleModel.selectedSubtitleInfo = first
-        }
+        let sel = NSSelectorFromString("addPlaybackSlave:type:isSubtitle:")
+        guard player.responds(to: sel), let imp = player.method(for: sel) else { return }
+        typealias Fn = @convention(c) (AnyObject, Selector, NSURL, Int32, Bool) -> Void
+        let fn = unsafeBitCast(imp, to: Fn.self)
+        fn(player, sel, url as NSURL, 1, true)
+        trackToken += 1
     }
-
-    private func refreshSubtitleText() {
-        let text = subtitleModel.parts
-            .compactMap { $0.text?.string }
-            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .joined(separator: "\n")
-        if text != subtitleText { subtitleText = text }
-    }
-
-    // MARK: 时间格式化
 
     private func fmt(_ t: Double) -> String {
         let s = max(0, Int(t))
-        let h = s / 3600
-        let m = (s % 3600) / 60
-        let sec = s % 60
+        let h = s / 3600, m = (s % 3600) / 60, sec = s % 60
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%02d:%02d", m, sec)
     }
 }
 
-// MARK: - KSPlayerLayerDelegate
+// MARK: - VLCMediaPlayerDelegate
 
-extension KSController: KSPlayerLayerDelegate {
-    func player(layer: KSPlayerLayer, state: KSPlayerState) {
-        switch state {
-        case .initialized:
-            stateText = "准备中"
-        case .preparing:
-            stateText = "正在打开"
-        case .readyToPlay:
-            stateText = "播放中"
-            attachIfPossible()
-            trackToken += 1
-            loadEmbeddedSubtitles(layer)
-        case .buffering:
-            stateText = "缓冲中"
-        case .bufferFinished:
-            stateText = "播放中"
-            attachIfPossible()
-        case .paused:
-            stateText = "已暂停"
-        case .playedToTheEnd:
-            stateText = "已结束"
-            finished = true
-        case .error:
-            stateText = "播放出错"
-        }
-        isPlaying = layer.player.isPlaying
-    }
-
-    /// 内嵌字幕要等一会儿再挂：有些字幕是跟着视频流一起解出来的，readyToPlay 时还没准备好
-    private func loadEmbeddedSubtitles(_ layer: KSPlayerLayer) {
-        guard let ds = layer.player.subtitleDataSouce else { return }
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-            guard let self, self.playerLayer === layer else { return }
-            self.subtitleModel.addSubtitle(dataSouce: ds)
-            if self.subtitleModel.selectedSubtitleInfo == nil, layer.options.autoSelectEmbedSubtitle {
-                self.subtitleModel.selectedSubtitleInfo = ds.infos.first { $0.isEnabled }
+extension KSController: VLCMediaPlayerDelegate {
+    func mediaPlayerStateChanged(_ aNotification: Notification) {
+        let st = player.state
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isPlaying = (st == .playing)
+            switch st {
+            case .opening:
+                self.stateText = "正在打开"
+            case .buffering:
+                self.stateText = "缓冲中"
+                if self.lastBufferingSince == 0 {
+                    self.lastBufferingSince = CACurrentMediaTime()
+                    self.scheduleKick()
+                }
+            case .playing:
+                self.stateText = "播放中"
+                self.lastBufferingSince = 0
+                self.trackToken += 1
+            case .paused:
+                self.stateText = "已暂停"
+            case .ended:
+                self.stateText = "已结束"
+                self.finished = true
+            case .error:
+                if self.usingHTTP, let fb = self.fallbackHandler {
+                    self.fallbackHandler = nil
+                    self.usingHTTP = false
+                    self.errorText = nil
+                    self.stateText = "切换片源…"
+                    fb()
+                } else {
+                    self.stateText = "播放失败"
+                    self.errorText = "打不开片源（网络或格式不支持），可点重试"
+                }
+            case .stopped:
+                self.stateText = "已停止"
+            default:
+                self.stateText = ""
             }
-            self.trackToken += 1
         }
     }
 
-    func player(layer: KSPlayerLayer, currentTime: TimeInterval, totalTime: TimeInterval) {
-        guard totalTime.isFinite, totalTime > 1 else { return }
-        duration = totalTime
-        let p = max(0, min(1, currentTime / totalTime))
-        if !isUserSeeking, abs(p - position) > 0.0005 { position = p }
-        let ct = fmt(currentTime)
-        if ct != currentText { currentText = ct }
-        let tt = fmt(totalTime)
-        if tt != totalText { totalText = tt }
-
-        // 灰色缓存条：用「已经能播到哪儿」来算，真实反映缓冲进度
-        let playable = layer.player.playableTime
-        var b = playable.isFinite && playable > 0 ? min(1, playable / totalTime) : p
-        if !b.isFinite { b = p }
-        b = max(p, b)
-        if abs(b - buffered) > 0.002 { buffered = b }
-
-        // 字幕：按当前时间取这一句
-        _ = subtitleModel.subtitle(currentTime: currentTime)
-        refreshSubtitleText()
-    }
-
-    func player(layer: KSPlayerLayer, finish error: Error?) {
-        if let error {
-            // 飞牛直出打不开（401 头没生效 / 代理 / Range 问题）时，立刻自动换共享直连，
-            // 不要让用户对着一片黑看到弹窗
-            if usingHTTP, let fb = fallbackHandler {
-                fallbackHandler = nil
-                usingHTTP = false
-                errorText = nil
-                stateText = "切换片源…"
-                fb()
-                return
-            }
-            errorText = error.localizedDescription
-            stateText = "播放失败"
+    /// 卡在 buffering 超过 8 秒：重新定位到当前点，逼解码器重新出画面（最多踢 3 次）
+    private func scheduleKick(_ tries: Int = 3) {
+        guard tries > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+            guard let self, self.player.state == .buffering, self.lastBufferingSince > 0 else { return }
+            self.player.position = self.player.position
+            self.lastBufferingSince = CACurrentMediaTime()
+            self.scheduleKick(tries - 1)
         }
     }
 
-    func player(layer: KSPlayerLayer, bufferedCount: Int, consumeTime: TimeInterval) {
-        // 缓冲统计，暂不展示
+    func mediaPlayerTimeChanged(_ aNotification: Notification) {
+        // VLC 一秒回调十几次，每次写 @Published 会让整页重算、画面发抖，这里限流到 10Hz
+        let now = CACurrentMediaTime()
+        if now - lastUIPush < 0.1 { return }
+        lastUIPush = now
+
+        let pos = Double(player.position)
+        let cur = Double(player.time.intValue) / 1000.0
+        let len = Double(player.media?.length.intValue ?? 0) / 1000.0
+        if len > 1 { duration = len }
+
+        var buf: Double = 0
+        if expectedBytes > 0, player.responds(to: NSSelectorFromString("statistics")),
+           let st = player.value(forKey: "statistics") as? NSObject,
+           let rb = st.value(forKey: "demuxReadBytes") as? NSNumber,
+           rb.doubleValue > 0 {
+            buf = min(1.0, rb.doubleValue / Double(expectedBytes))
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if !self.isUserSeeking, abs(pos - self.position) > 0.0005 { self.position = pos }
+            let c = self.fmt(cur)
+            if self.currentText != c { self.currentText = c }
+            let t = self.fmt(len)
+            if self.totalText != t { self.totalText = t }
+            let nb = min(1, max(pos, max(0, buf)))
+            if abs(nb - self.buffered) > 0.002 { self.buffered = nb }
+        }
     }
 }

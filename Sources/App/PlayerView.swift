@@ -1,7 +1,6 @@
 import SwiftUI
 import UIKit
 import QuartzCore
-import KSPlayerDep
 // MARK: - 播放器界面
 
 enum PlayerPanel: Equatable {
@@ -1005,58 +1004,14 @@ struct PlayerView: View {
         fnSubs = []
         let item = episodes[i]
 
-        // 先按飞牛影视直出解析（局域网直连 HTTP + Range，比 SMB 稳），拿不到再退回 SMB
-        controller.stateText = useFnPlay ? "正在解析片源" : "准备中"
-        Task {
-            var info: FnMedia.FnStreamInfo? = nil
-            var probeCode = -1
-            if useFnPlay {
-                let pwd = model.password(for: server)
-                info = await FnMedia.shared.stream(for: item, server: server, password: pwd)
-                // 直出地址先做一次轻量探测（只要 1KB）：401 说明 token 过期，重登后重来一次
-                if let st = info, let u = st.playURL {
-                    probeCode = await FnMedia.shared.probe(url: u, token: st.token)
-                    if probeCode == 401 || probeCode == 403 {
-                        FnMedia.shared.invalidate(host: server.host, user: server.user)
-                        info = await FnMedia.shared.stream(for: item, server: server, password: pwd)
-                        if let st2 = info, let u2 = st2.playURL {
-                            probeCode = await FnMedia.shared.probe(url: u2, token: st2.token)
-                        }
-                    }
-                    // 探测明确不通（401/404/5xx）就别硬等，直接共享直连
-                    if probeCode == 401 || probeCode == 403 || probeCode == 404 || probeCode >= 500 {
-                        info = nil
-                    }
-                }
-            }
-            await MainActor.run {
-                if let st = info, let u = st.playURL, !st.token.isEmpty {
-                    fnAudios = st.audios
-                    fnSubs = st.subtitles
-                    // 直出打开失败时立刻换共享直连（不等 10 秒）
-                    controller.fallbackHandler = {
-                        openViaSMB(item: item, resume: resume, reason: "影视直出失败")
-                    }
-                    controller.openHTTP(u, token: st.token, size: st.size)
-                    if resume > 0 {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                            controller.seek(resume)
-                        }
-                    }
-                    // 飞牛这条路 10 秒还没出画面，就自动退回共享直连，避免「点了没反应」
-                    let playingTag = "fn|\(item.path)"
-                    fnFallbackTag = playingTag
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
-                        guard fnFallbackTag == playingTag, !firstFrame, controller.errorText == nil else { return }
-                        openViaSMB(item: item, resume: resume, reason: "影视直出超时")
-                    }
-                } else {
-                    openViaSMB(item: item, resume: resume, reason: nil)
-                }
-                controller.setRate(rate)
-                loadSubtitle(for: item)
-            }
-        }
+        // VLC 内核统一走共享直连（smb://）：VLCKit 自带 smb2 模块，Range/拖动都正常。
+        // 飞牛 HTTP 直出要自定义 Authorization 头，而 VLCKit 3.6 没有 http-header-fields 选项，
+        // 所以播放固定走 SMB；飞牛影视接口只用来拿现成字幕。
+        controller.stateText = "准备中"
+        controller.fallbackHandler = nil
+        openViaSMB(item: item, resume: resume, reason: nil)
+        controller.setRate(rate)
+        loadSubtitle(for: item)
     }
 
     /// SMB 直连兜底（原来的路径）
@@ -1227,3 +1182,4 @@ struct PlayerView: View {
         dismiss()
     }
 }
+
