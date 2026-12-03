@@ -66,7 +66,7 @@ struct PlayerView: View {
     /// 硬件解码开关（个别片源硬解会画面定格，关掉改软解）
     @State private var hwDecode = true
     /// 走飞牛影视 HTTP 直出（局域网可用时更稳，MKV/H.265/多音轨都交给同一套解析）
-    @State private var useFnPlay = true
+    @State private var useFnPlay = false
     /// 当前片子的飞牛影视音轨（用于把「音轨 1/2」换成真实语言）
     @State private var fnAudios: [FnMedia.FnAudioTrack] = []
     /// 当前片子的飞牛影视字幕
@@ -1142,6 +1142,13 @@ struct PlayerView: View {
             await MainActor.run {
                 openViaSMB(item: item, resume: resume,
                            reason: "影视条目没匹配到（\(FnMedia.shared.lastReason)）")
+            }
+            return
+        }
+        // 大文件不再走代理：55GB 这种原盘，缓存+解码一起抢资源会把机器拖死
+        if ok.size > 6 * 1024 * 1024 * 1024 {
+            await MainActor.run {
+                openViaSMB(item: item, resume: resume, reason: "文件超过 6GB，走共享直连更稳")
             }
             return
         }
