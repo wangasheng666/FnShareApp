@@ -274,7 +274,7 @@ final class KSController: NSObject, ObservableObject {
         if backend == .av {
             return avPlayer?.currentTime().seconds ?? 0
         }
-        return Double(player.time?.intValue ?? 0) / 1000.0
+        return Double(player.time.intValue) / 1000.0
     }
 
     func setRate(_ r: Float) {
