@@ -19,14 +19,19 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     var isUserSeeking = false
     /// 上一次往 UI 推时间的时间戳（限流用）
     private var lastUIPush: CFTimeInterval = 0
+    /// 当前文件大小（用来算时间条上的「已缓存」灰条）
+    var expectedBytes: Int64 = 0
+    /// 内嵌字幕编码：自动 / UTF-8 / GB18030 / Big5
+    var subtitleEncoding: String = "自动"
 
     override init() {
         super.init()
         player.delegate = self
     }
 
-    func open(_ url: URL, autoplay: Bool = true) {
+    func open(_ url: URL, autoplay: Bool = true, size: Int64 = 0) {
         let media = VLCMedia(url: url)
+        expectedBytes = size
         // SMB 直连播放：缓存要够（防断流），但也不能过大，否则每次定位都要等很久才出画面
         media.addOption(":network-caching=1200")
         media.addOption(":file-caching=1200")
@@ -41,6 +46,10 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         media.addOption(":no-video-title-show")
         // 内嵌字幕用系统字体，避免中文变成一串方块
         media.addOption(":freetype-font=PingFang SC")
+        // 内嵌字幕编码：自动之外的选项由用户在字幕面板里选，重开片源生效
+        if subtitleEncoding != "自动" {
+            media.addOption(":subsdec-encoding=\(subtitleEncoding)")
+        }
         player.media = media
         finished = false
         buffered = 0
@@ -122,17 +131,25 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let cur = player.time.stringValue
         let len = player.media?.length.stringValue ?? "00:00"
         var buf: Double = 0
-        if player.responds(to: NSSelectorFromString("bufferingLevel")) {
-            buf = Double((player.value(forKey: "bufferingLevel") as? NSNumber)?.floatValue ?? 0)
+        // 灰条 = 已经读到哪儿了。VLC 的 bufferingLevel 在 iOS 上基本不更新（永远是 0），
+        // 所以改用「已解复用字节数 / 文件总大小」来算，直连播放时这个值跟缓存进度是同步的。
+        if expectedBytes > 0,
+           let st = player.statistics as? NSObject,
+           let rb = st.value(forKey: "demuxReadBytes") as? NSNumber,
+           rb.doubleValue > 0 {
+            buf = min(1.0, rb.doubleValue / Double(expectedBytes))
+        }
+        if buf <= 0, player.responds(to: NSSelectorFromString("bufferingLevel")) {
+            let raw = Double((player.value(forKey: "bufferingLevel") as? NSNumber)?.floatValue ?? 0)
+            buf = raw > 1.0 ? raw / 100.0 : raw
         }
         DispatchQueue.main.async {
             if !self.isUserSeeking, abs(pos - self.position) > 0.0005 { self.position = pos }
             if self.currentText != cur { self.currentText = cur }
             if self.totalText != len { self.totalText = len }
-            // VLC 的 bufferingLevel 是 0–100 的百分比，有少数版本给 0–1
-            let b = buf > 1.0 ? buf / 100.0 : buf
-            let nb = max(self.buffered, min(1, max(0, b)))
-            if nb - self.buffered > 0.002 { self.buffered = nb }
+            // 灰条至少要盖住播放头
+            let nb = min(1, max(pos, max(0, buf)))
+            if abs(nb - self.buffered) > 0.002 { self.buffered = nb }
         }
     }
 
@@ -200,16 +217,39 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         return out
     }
 
+    /// 调 ObjC 的 `setXxx:(int)` 方法。注意参数是 int（原始类型），
+    /// 之前用 perform(with: NSNumber) 传对象是错的——参数根本没被正确传进去，
+    /// 所以菜单显示「已切换」，声音却一点没变。这里按 int ABI 直接调。
+    private func callIntSetter(_ name: String, value: Int) -> Bool {
+        let sel = NSSelectorFromString(name)
+        guard player.responds(to: sel), let imp = player.method(for: sel) else { return false }
+        typealias Fn = @convention(c) (AnyObject, Selector, Int32) -> Void
+        let fn = unsafeBitCast(imp, to: Fn.self)
+        fn(player, sel, Int32(value))
+        return true
+    }
+
     func setAudioTrackID(_ id: Int) {
-        guard player.responds(to: NSSelectorFromString("setCurrentAudioTrackIndex:")) else { return }
-        player.perform(NSSelectorFromString("setCurrentAudioTrackIndex:"), with: NSNumber(value: id))
-        // VLC 切音轨要等下一个关键帧才生效，重新定位一下立刻刷新
+        _ = callIntSetter("setCurrentAudioTrackIndex:", value: id)
+        // 切音轨 VLC 有时要等下一次解码边界才生效，重新定位一下让它立刻换
         nudgeAfterTrackSwitch()
+        // 校验 + 重试：0.5s / 1.2s 各查一次，没换成再设一次
+        retryAudioSwitch(target: id, tries: 2)
+    }
+
+    private func retryAudioSwitch(target: Int, tries: Int) {
+        guard tries > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            if self.currentAudio() != target {
+                _ = self.callIntSetter("setCurrentAudioTrackIndex:", value: target)
+                self.nudgeAfterTrackSwitch()
+                self.retryAudioSwitch(target: target, tries: tries - 1)
+            }
+        }
     }
 
     func setSubtitleTrackID(_ id: Int) {
-        guard player.responds(to: NSSelectorFromString("setCurrentVideoSubTitlesIndex:")) else { return }
-        player.perform(NSSelectorFromString("setCurrentVideoSubTitlesIndex:"), with: NSNumber(value: id))
+        _ = callIntSetter("setCurrentVideoSubTitlesIndex:", value: id)
         nudgeAfterTrackSwitch()
     }
 
@@ -317,6 +357,8 @@ struct PlayerView: View {
     @State private var lastScrubSeek: CFTimeInterval = 0
     /// 底栏滑条是否正在拖动
     @State private var sliderEditing = false
+    /// 内嵌字幕编码（自动 / UTF-8 / GB18030 / Big5），改了会重开片源
+    @State private var subEncoding = "自动"
     /// 长按倍速：真的按住多久倍速多久，松手才恢复
     @State private var boosting = false
     @State private var longPressTimer: Timer?
@@ -902,8 +944,49 @@ struct PlayerView: View {
                     }
                 }
             }
+
+            Divider().background(Color.white.opacity(0.1)).padding(.vertical, 4)
+            Text("内嵌字幕编码")
+                .font(.system(size: 12))
+                .foregroundStyle(.white.opacity(0.5))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 4)
+            ForEach(["自动", "UTF-8", "GB18030", "Big5"], id: \.self) { enc in
+                panelRow(text: "编码：\(enc)", active: subEncoding == enc) {
+                    panel = .none
+                    guard subEncoding != enc else { return }
+                    subEncoding = enc
+                    controller.subtitleEncoding = enc
+                    reopenCurrent()
+                    model.toast("字幕编码：\(enc)，已按当前进度重开")
+                }
+            }
+            Text("内嵌字幕出现一串「口」就是编码认错了，逐个别试一下；外挂字幕程序会自动识别，不用调这里")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.45))
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
         }
         .padding(.bottom, 8)
+    }
+
+    /// 按当前进度重开片源（切字幕编码、需要重新初始化解码器时用）
+    private func reopenCurrent() {
+        guard let ep = current else { return }
+        let p = Double(controller.player.position)
+        guard let url = FnUtils.smbURL(server: server, path: ep.path, password: model.password(for: server)) else { return }
+        controller.open(url, size: ep.size)
+        controller.setRate(rate)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            controller.seekFinal(p)
+            seekValue = p
+        }
+        loadSubtitle(for: ep)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            let cur = controller.currentSubtitle()
+            if subtitleOn, cur >= 0 { subIndex = cur }
+        }
     }
 
     private var qualityPanel: some View {
@@ -969,17 +1052,37 @@ struct PlayerView: View {
     }
 
     private var episodesPanel: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(episodes.enumerated()), id: \.element.id) { i, ep in
-                    panelRow(text: "\(i + 1). \(ep.name)", active: i == index) {
-                        play(at: i)
-                        panel = .none
+        // 打开选集时直接把正在播的那一集滚到面板正中间
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(episodes.enumerated()), id: \.element.id) { i, ep in
+                        panelRow(text: "\(i + 1). \(ep.name)", active: i == index) {
+                            play(at: i)
+                            panel = .none
+                        }
+                        .id(ep.id)
                     }
                 }
+                .padding(.vertical, 4)
+            }
+            .frame(maxHeight: 320)
+            .onAppear {
+                scrollEpisodesToCurrent(proxy)
             }
         }
-        .frame(maxHeight: 320)
+    }
+
+    private func scrollEpisodesToCurrent(_ proxy: ScrollViewProxy) {
+        guard episodes.indices.contains(index) else { return }
+        let target = episodes[index].id
+        // 等面板布局完再滚，否则算出来的位置是 0
+        DispatchQueue.main.async {
+            proxy.scrollTo(target, anchor: .center)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                proxy.scrollTo(target, anchor: .center)
+            }
+        }
     }
 
     private func panelRow(text: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -1104,7 +1207,7 @@ struct PlayerView: View {
         guard let url = FnUtils.smbURL(server: server,
                                        path: episodes[i].path,
                                        password: model.password(for: server)) else { return }
-        controller.open(url)
+        controller.open(url, size: episodes[i].size)
         controller.setRate(rate)
         // 换清晰度时保持原来看到的位置
         if resume > 0 {
@@ -1161,7 +1264,19 @@ struct PlayerView: View {
                     let dest = dir.appendingPathComponent(f.name)
                     if let d = text.data(using: .utf8) {
                         try? d.write(to: dest, options: .atomic)
-                        await MainActor.run { controller.addExternalSubtitle(dest) }
+                        await MainActor.run {
+                            controller.addExternalSubtitle(dest)
+                            subtitleOn = true
+                            // 外挂字幕挂上去后 VLC 会自动选中，把面板的勾对到真实字幕 id 上
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                                let cur = controller.currentSubtitle()
+                                if cur >= 0 {
+                                    subIndex = cur
+                                } else if let first = controller.subtitleTrackList().first {
+                                    subIndex = first.id
+                                }
+                            }
+                        }
                     }
                 } catch { }
                 return
