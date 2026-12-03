@@ -36,6 +36,32 @@ final class FnLocalProxy {
 
     fileprivate func countConnection() {
         connCount += 1
+        if statusText.hasPrefix("代理已起") || statusText.hasPrefix("代理启动中") || statusText.hasPrefix("localhost") {
+            statusText = "VLC 已连入（第 \(connCount) 次），正在响应…"
+        }
+    }
+
+    private(set) var localURL: URL?
+
+    /// 同样的地址换成 localhost（有些播放内核不吃 127.0.0.1 字面量）
+    var altURL: URL? {
+        guard let u = localURL else { return nil }
+        return URL(string: u.absoluteString.replacingOccurrences(of: "127.0.0.1", with: "localhost"))
+    }
+
+    /// 自检：自己用 URLSession 走一遍本地代理，验证代理本身通不通（排除 VLC 的因素）
+    func selfTest() async -> String {
+        guard let u = localURL else { return "自检：没有本地地址" }
+        var req = URLRequest(url: u)
+        req.timeoutInterval = 10
+        req.setValue("bytes=0-1048575", forHTTPHeaderField: "Range")
+        do {
+            let (d, r) = try await URLSession.shared.data(for: req)
+            let code = (r as? HTTPURLResponse)?.statusCode ?? -1
+            return "自检：HTTP \(code)，返回 \(d.count) 字节"
+        } catch {
+            return "自检失败：\(error.localizedDescription)"
+        }
     }
 
     fileprivate var cache: MediaCache?
@@ -50,7 +76,9 @@ final class FnLocalProxy {
                 let k = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(10))
                 self.routes[k] = Route(host: host, token: token, guid: guid, total: total)
                 if self.port > 0, self.listener != nil {
-                    cont.resume(returning: URL(string: "http://127.0.0.1:\(self.port)/m/\(k)"))
+                    let u = URL(string: "http://127.0.0.1:\(self.port)/m/\(k)")
+                    self.localURL = u
+                    cont.resume(returning: u)
                     return
                 }
                 self.boot(attempt: 0, cont: cont, key: k)
@@ -68,6 +96,7 @@ final class FnLocalProxy {
             self.cache = nil
             self.cacheKey = nil
             self.cachedFraction = 0
+            self.localURL = nil
             self.statusText = "未启用"
         }
     }
@@ -123,7 +152,9 @@ final class FnLocalProxy {
                 self.port = Int(l.port?.rawValue ?? 0)
                 guard self.port > 0 else { cont.resume(returning: nil); return }
                 self.statusText = "代理已起(\(self.port))，等播放器连入"
-                cont.resume(returning: URL(string: "http://127.0.0.1:\(self.port)/m/\(key)"))
+                let u = URL(string: "http://127.0.0.1:\(self.port)/m/\(key)")
+                self.localURL = u
+                cont.resume(returning: u)
             case .failed:
                 st.settled = true
                 l.cancel()
@@ -417,6 +448,7 @@ private final class ProxyConnection {
         let k = path.split(separator: "/").last.map(String.init) ?? ""
         proxy.countConnection()
         guard let route = proxy.routes[k] else {
+            proxy.note("404 路径不认识：\(path.prefix(60))")
             sendPlain(status: "404 Not Found", text: "no route")
             return
         }

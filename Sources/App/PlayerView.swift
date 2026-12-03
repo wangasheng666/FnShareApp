@@ -892,12 +892,23 @@ struct PlayerView: View {
 
             // 实时缓存状态（能直接看出到底有没有在下载）
             TimelineView(.periodic(from: .now, by: 0.5)) { _ in
-                Text(FnLocalProxy.shared.statusText)
-                    .font(.system(size: 11, weight: .medium)).monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.55))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 4)
+                HStack(spacing: 8) {
+                    Text(FnLocalProxy.shared.statusText)
+                        .font(.system(size: 11, weight: .medium)).monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.55))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("自检") {
+                        Task {
+                            let r = await FnLocalProxy.shared.selfTest()
+                            FnLocalProxy.shared.note(r)
+                        }
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(FnColor.blue)
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 4)
             }
 
             Button {
@@ -1163,6 +1174,17 @@ struct PlayerView: View {
                 openViaSMB(item: item, resume: resume, reason: "直出中断")
             }
             controller.openHTTP(local, token: "", size: ok.size)
+            // 6 秒还没连进来，就换 localhost 再试一次（有些内核不吃 127.0.0.1）
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [self] in
+                if FnLocalProxy.shared.connCount == 0, let alt = FnLocalProxy.shared.altURL {
+                    FnLocalProxy.shared.note("换 localhost 重试")
+                    let keep = controller.position
+                    controller.openHTTP(alt, token: "", size: ok.size)
+                    if keep > 0 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { controller.seek(keep * Double(controller.durationSeconds)) }
+                    }
+                }
+            }
             if resume > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { controller.seek(resume) }
             }
