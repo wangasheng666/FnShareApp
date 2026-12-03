@@ -74,13 +74,16 @@ struct BrowseView: View {
     @State private var shortcutName = ""
     @State private var shortcutContent = ""
     @State private var creatingShortcut = false
-    @State private var showRemoveText = false
+    @State private var showPrompt = false
+    @State private var promptMode: FnPromptMode = .rename
+    @State private var promptTitle = ""
+    @State private var promptPlaceholder = ""
+    @State private var promptSeed = ""
     @State private var removeText = ""
     @State private var showBracketConfirm = false
     @State private var showDeleteAllConfirm = false
     @State private var deleteTarget: FileItem?
     @State private var renameTarget: FileItem?
-    @State private var renameText = ""
 
     @State private var showPageSize = false
     @State private var pageSizeDraft = 0
@@ -309,18 +312,23 @@ struct BrowseView: View {
             Button("取消", role: .cancel) {}
             Button("创建") { Task { await createFolder() } }
         }
-        .alert("去除文字", isPresented: $showRemoveText) {
-            TextField("要去掉的文字（留空则去掉数字）", text: $removeText)
-            Button("取消", role: .cancel) {}
-            Button("确定") { Task { await doRemoveText() } }
-        }
-        .alert("重命名", isPresented: Binding(get: { renameTarget != nil },
-                                            set: { if !$0 { renameTarget = nil } })) {
-            TextField("新名称", text: $renameText)
-            Button("取消", role: .cancel) { renameTarget = nil }
-            Button("确定") {
-                if let t = renameTarget { Task { await renameSingle(t, to: renameText) } }
+        .sheet(isPresented: $showPrompt) {
+            FnPromptSheet(title: promptTitle,
+                          placeholder: promptPlaceholder,
+                          seed: promptSeed,
+                          multilineHint: promptMode == .remove ? "可输入要删掉的文字或符号，多个用空格隔开" : nil) { text in
+                let mode = promptMode
+                showPrompt = false
+                Task {
+                    if mode == .rename {
+                        if let t = renameTarget { await renameSingle(t, to: text) }
+                    } else {
+                        await doRemoveText(text)
+                    }
+                }
             }
+            .presentationDetents([.height(300)])
+            .presentationDragIndicator(.visible)
         }
         .confirmationDialog(bracketPreviewText, isPresented: $showBracketConfirm, titleVisibility: .visible) {
             Button("确认改名（\(bracketTargets.count) 项）") { Task { await doBracket() } }
@@ -446,7 +454,11 @@ struct BrowseView: View {
         })
         items.append(FnMenuItem(title: "去除", style: .white, disabled: selected.isEmpty) {
             removeText = ""
-            showRemoveText = true
+            promptMode = .remove
+            promptTitle = "去除文字（\(selected.count) 项）"
+            promptPlaceholder = "要去掉的文字（留空＝去掉所有数字）"
+            promptSeed = ""
+            showPrompt = true
         })
         items.append(FnMenuItem(title: "添加[]", style: .white, disabled: selected.isEmpty) {
             showBracketConfirm = true
@@ -662,8 +674,12 @@ struct BrowseView: View {
                    onTitleLongPress: { toggleSelectMode() },
                    onDelete: { deleteTarget = item },
                    onRename: {
-                       renameText = item.name
                        renameTarget = item
+                       promptMode = .rename
+                       promptTitle = "重命名"
+                       promptPlaceholder = "新名称"
+                       promptSeed = item.name
+                       showPrompt = true
                    })
             .contentShape(Rectangle())
             .onTapGesture {
@@ -1458,27 +1474,33 @@ struct BrowseView: View {
         } catch { model.toast("重命名失败：\(error.localizedDescription)") }
     }
 
-    private func doRemoveText() async {
+    private func doRemoveText(_ raw: String) async {
         guard let server else { return }
+        let keys = raw.split(whereSeparator: { $0 == " " || $0 == "，" || $0 == "," || $0 == "\n" })
+            .map(String.init).filter { !$0.isEmpty }
         let targets = all.filter { selected.contains($0.path) }
         var ok = 0
+        var failed = 0
         for it in targets {
-            var name = it.name
-            if removeText.isEmpty {
-                name = name.replacingOccurrences(of: "[0-9]", with: "", options: .regularExpression)
-            } else {
-                name = name.replacingOccurrences(of: removeText, with: "")
-            }
             let ext = (it.name as NSString).pathExtension
-            if !ext.isEmpty, !name.hasSuffix("." + ext) { name += "." + ext }
-            guard !name.isEmpty, name != it.name else { continue }
+            // 只改主名，扩展名单独留着，避免把 .mkv/.mp4 一起删掉
+            var base = ext.isEmpty ? it.name : String(it.name.dropLast(ext.count + 1))
+            if keys.isEmpty {
+                base = base.replacingOccurrences(of: "[0-9]", with: "", options: .regularExpression)
+            } else {
+                for k in keys { base = base.replacingOccurrences(of: k, with: "") }
+            }
+            base = base.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !base.isEmpty else { failed += 1; continue }
+            var newName = ext.isEmpty ? base : base + "." + ext
+            guard newName != it.name else { continue }
             do {
                 try await SMBStore.shared.rename(server: server, password: pwd,
-                                                 from: it.path, to: FnUtils.join(currentPath, name))
+                                                 from: it.path, to: FnUtils.join(currentPath, newName))
                 ok += 1
-            } catch { }
+            } catch { failed += 1 }
         }
-        model.toast("已去除文字 \(ok) 项")
+        model.toast(failed == 0 ? "已去除文字 \(ok) 项" : "已去除 \(ok) 项，失败 \(failed) 项")
         selected.removeAll()
         selectMode = false
         await load()
@@ -1772,6 +1794,90 @@ extension UIImage {
         let renderer = UIGraphicsImageRenderer(size: size)
         return renderer.image { _ in
             draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+}
+
+// MARK: - 输入弹窗（替代系统 alert + TextField）
+//
+// 系统 alert 里的 TextField 在长按菜单之后弹出时，点进输入框会丢字、输入框里的字看不见，
+// 确认时 Binding 还是空的 → 重命名/去去除都“点了没反应”。这里改成自带 sheet：
+// 白卡片 + 明确的深色字 + 打开就聚焦，输入过程中不会再被外层刷新打断。
+
+enum FnPromptMode { case rename, remove }
+
+struct FnPromptSheet: View {
+    let title: String
+    let placeholder: String
+    let seed: String
+    var multilineHint: String? = nil
+    let onCommit: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.primary)
+
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(UIColor.secondarySystemBackground))
+                TextField(placeholder, text: $text)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 15))
+                    .foregroundStyle(Color(UIColor.label))
+                    .tint(FnColor.blue)
+                    .autocorrectionDisabled(true)
+                    .textInputAutocapitalization(.never)
+                    .focused($focused)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 12)
+            }
+            .frame(height: 44)
+
+            if let hint = multilineHint {
+                Text(hint)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    dismiss()
+                } label: {
+                    Text("取消")
+                        .font(.system(size: 16))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(Color(UIColor.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(Color(UIColor.label))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    onCommit(text)
+                    dismiss()
+                } label: {
+                    Text("确定")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(FnColor.blue, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(20)
+        .onAppear {
+            text = seed
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { focused = true }
         }
     }
 }
