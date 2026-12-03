@@ -153,6 +153,8 @@ final class FnMedia {
         var type: String
         var path: String
         var fileName: String
+        var season: Int = 0
+        var episode: Int = 0
     }
 
     private func itemList(host: String, token: String, body: String) async throws -> [Item] {
@@ -165,7 +167,9 @@ final class FnMedia {
                  title: o["title"] as? String ?? "",
                  type: o["type"] as? String ?? "",
                  path: o["path"] as? String ?? "",
-                 fileName: o["file_name"] as? String ?? "")
+                 fileName: o["file_name"] as? String ?? "",
+                 season: (o["season_number"] as? NSNumber)?.intValue ?? Int(o["season_number"] as? String ?? "") ?? 0,
+                 episode: (o["episode_number"] as? NSNumber)?.intValue ?? Int(o["episode_number"] as? String ?? "") ?? 0)
         }
     }
 
@@ -194,7 +198,133 @@ final class FnMedia {
         return nil
     }
 
-    /// 把 SMB 里的文件找到对应的影视条目 guid
+    /// 拉全部顶层条目（分页，最多 6 页各 500 条）
+    private func allTopItems(host: String, token: String) async -> [Item] {
+        var out: [Item] = []
+        var page = 1
+        while page <= 6 {
+            let batch = (try? await itemList(host: host, token: token,
+                                             body: "{\"page\":\(page),\"page_size\":500}")) ?? []
+            if batch.isEmpty { break }
+            out += batch
+            if batch.count < 500 { break }
+            page += 1
+        }
+        return out
+    }
+
+    /// 归一化：小写、去掉括号/点/横杠等噪声，空格压成一个
+    private func norm(_ s: String) -> String {
+        var t = s.lowercased()
+        for ch in ["[", "]", "(", ")", "{", "}", "【", "】", "（", "）", "-", "_", ".", "、", "，", ","] {
+            t = t.replacingOccurrences(of: ch, with: " ")
+        }
+        return t.components(separatedBy: .whitespaces).filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// 从文件名里解析 S01E05 / 第5集 这类集号
+    private func parseSE(_ name: String) -> (Int, Int)? {
+        let up = name.uppercased()
+        let ns = up as NSString
+        if let re = try? NSRegularExpression(pattern: "S([0-9]{1,2})[ ._-]*E([0-9]{1,4})"),
+           let m = re.firstMatch(in: up, range: NSRange(location: 0, length: ns.length)),
+           m.numberOfRanges >= 3 {
+            let s = Int(ns.substring(with: m.range(at: 1))) ?? 0
+            let e = Int(ns.substring(with: m.range(at: 2))) ?? 0
+            if e > 0 { return (s, e) }
+        }
+        if let re = try? NSRegularExpression(pattern: "第[ ]*([0-9]{1,4})[ ]*[集话話回]"),
+           let m = re.firstMatch(in: up, range: NSRange(location: 0, length: ns.length)),
+           m.numberOfRanges >= 2 {
+            let e = Int(ns.substring(with: m.range(at: 1))) ?? 0
+            if e > 0 { return (1, e) }
+        }
+        return nil
+    }
+
+    /// 候选条目（按可信度打分）
+    private struct Cand {
+        let guid: String
+        let type: String
+        let score: Int
+    }
+
+    private func candidates(from items: [Item], fileName: String, smbPath: String) -> [Cand] {
+        var parts = smbPath.split(separator: "/").map(String.init)
+        if !parts.isEmpty { parts.removeLast() }
+        let target = fileName.lowercased()
+        let stemNorm = norm((fileName as NSString).deletingPathExtension)
+        let fileNorm = norm(fileName)
+        var out: [Cand] = []
+        for it in items {
+            guard !it.guid.isEmpty else { continue }
+            // 1. 库里直接记了同一个文件名
+            if !it.fileName.isEmpty && it.fileName.lowercased() == target {
+                out.append(Cand(guid: it.guid, type: it.type, score: 1000)); continue
+            }
+            // 2. 目录条目 + 路径尾部匹配（越深越可信）
+            if it.type == "Directory", !it.path.isEmpty, !parts.isEmpty {
+                if let k = tailMatch(it.path, parts), k >= 1 {
+                    out.append(Cand(guid: it.guid, type: it.type, score: 600 + k)); continue
+                }
+            }
+            // 3. 标题命中（「超能查派」这种 Movie/TV 条目 path 是空的，只能靠标题）
+            let tn = norm(it.title)
+            if tn.count >= 2, fileNorm.contains(tn) || stemNorm == tn {
+                out.append(Cand(guid: it.guid, type: it.type, score: 400 + tn.count)); continue
+            }
+        }
+        return out.sorted { $0.score > $1.score }
+    }
+
+    /// 条目 → 真正的媒体文件（电影一步到位；剧集走 季 → 集）
+    private func mediaInfo(host: String, token: String, guid: String, fileName: String) async -> FnStreamInfo? {
+        if let info = await streamInfo(host: host, token: token, itemGUID: guid, fileName: fileName) {
+            return info
+        }
+        let kids = (try? await children(host: host, token: token, parent: guid)) ?? []
+        let seasons = kids.filter { $0.type == "Season" }
+        let levels = seasons.isEmpty ? kids : seasons
+        let se = parseSE(fileName)
+        let fn = norm(fileName)
+        for s in levels {
+            let eps = (try? await children(host: host, token: token, parent: s.guid)) ?? []
+            for e in eps {
+                guard e.type != "Directory", e.type != "Season" else { continue }
+                if let se = se {
+                    if se.0 > 0, e.season > 0, e.season != se.0 { continue }
+                    if e.episode > 0, e.episode != se.1 { continue }
+                } else {
+                    let tn = norm(e.title)
+                    guard tn.count >= 2, fn.contains(tn) else { continue }
+                }
+                if let info = await streamInfo(host: host, token: token, itemGUID: e.guid, fileName: fileName) {
+                    return info
+                }
+                if se != nil { return nil }   // 集号对上了但取流失败，别再往下瞎猜
+            }
+        }
+        return nil
+    }
+
+    /// 从 files 里挑出与文件名最匹配的那个
+    private func bestFile(_ files: [[String: Any]], fileName: String) -> [String: Any]? {
+        guard !files.isEmpty else { return nil }
+        if files.count == 1 { return files[0] }
+        let target = fileName.lowercased()
+        if let f = files.first(where: { ($0["file_name"] as? String ?? "").lowercased() == target }) { return f }
+        let stem = norm((fileName as NSString).deletingPathExtension)
+        if let f = files.first(where: { norm(($0["file_name"] as? String ?? "")).hasPrefix(stem) }) { return f }
+        if let se = parseSE(fileName) {
+            if let f = files.first(where: { f in
+                guard let se2 = parseSE(f["file_name"] as? String ?? "") else { return false }
+                return se2.0 == se.0 && se2.1 == se.1
+            }) { return f }
+        }
+        return files.first
+    }
+
+    /// 把 SMB 里的文件找到对应的影视条目 guid（老路径式匹配，作最后兜底）
     private func findItemGUID(host: String, token: String, smbPath: String, fileName: String) async -> String? {
         var parts = smbPath.split(separator: "/").map(String.init)
         if !parts.isEmpty { parts.removeLast() }          // 去掉文件名
@@ -256,7 +386,7 @@ final class FnMedia {
 
     // MARK: - 取流信息
 
-    private func streamInfo(host: String, token: String, itemGUID: String) async -> FnStreamInfo? {
+    private func streamInfo(host: String, token: String, itemGUID: String, fileName: String = "") async -> FnStreamInfo? {
         guard let url = URL(string: "http://\(host):\(servicePort)/v/api/v1/stream/list/\(itemGUID)") else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 20
@@ -267,7 +397,7 @@ final class FnMedia {
               let d = obj["data"] as? [String: Any] else { return nil }
 
         let files = d["files"] as? [[String: Any]] ?? []
-        guard let first = files.first,
+        guard let first = bestFile(files, fileName: fileName),
               let fileGUID = first["guid"] as? String else { return nil }
         let size = (first["size"] as? NSNumber)?.int64Value ?? 0
         let name = first["file_name"] as? String ?? ""
@@ -300,10 +430,24 @@ final class FnMedia {
         if let c = cached { return c }
 
         guard let token = try? await login(host: host, user: server.user, password: password) else { return nil }
-        guard let itemGUID = await findItemGUID(host: host, token: token, smbPath: item.path, fileName: item.name) else { return nil }
-        guard let info = await streamInfo(host: host, token: token, itemGUID: itemGUID) else { return nil }
-        lock.lock(); mediaCache[key] = info; lock.unlock()
-        return info
+
+        // 1. 先按「文件名 / 标题」在全库里找条目（飞牛里 Movie/TV 条目的 path 是空的，只能这样对）
+        let items = await allTopItems(host: host, token: token)
+        let cands = candidates(from: items, fileName: item.name, smbPath: item.path)
+        for c in cands.prefix(8) {
+            if let info = await mediaInfo(host: host, token: token, guid: c.guid, fileName: item.name) {
+                lock.lock(); mediaCache[key] = info; lock.unlock()
+                return info
+            }
+        }
+
+        // 2. 兜底：老的「目录逐层往下走」匹配
+        if let itemGUID = await findItemGUID(host: host, token: token, smbPath: item.path, fileName: item.name),
+           let info = await mediaInfo(host: host, token: token, guid: itemGUID, fileName: item.name) {
+            lock.lock(); mediaCache[key] = info; lock.unlock()
+            return info
+        }
+        return nil
     }
 
     /// 拉飞牛影视里的字幕（vtt 文本），转成 srt 给 VLC 用

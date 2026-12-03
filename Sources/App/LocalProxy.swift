@@ -17,8 +17,8 @@ final class FnLocalProxy {
 
     static let block: Int64 = 2 * 1024 * 1024
     static let chunk: Int64 = 8 * 1024 * 1024
-    static let ahead: Int64 = 600 * 1024 * 1024
-    static let workers = 3
+    static let ahead: Int64 = 1200 * 1024 * 1024
+    static let workers = 4
 
     fileprivate let queue = DispatchQueue(label: "fn.localproxy")
     fileprivate var routes: [String: Route] = [:]
