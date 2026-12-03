@@ -1127,12 +1127,15 @@ struct PlayerView: View {
             return
         }
         guard let local = await FnLocalProxy.shared.start(host: info.host, token: info.token,
-                                                          guid: info.fileGUID) else {
+                                                          guid: info.fileGUID,
+                                                          total: info.size) else {
             await MainActor.run { openViaSMB(item: item, resume: resume, reason: "本地代理起不来") }
             return
         }
         await MainActor.run {
             fnFallbackTag = "HTTP 直出"
+            // 灰条改由本地缓存窗口直接报：已缓存到整片的哪个字节
+            controller.cacheFraction = { FnLocalProxy.shared.cachedFraction }
             controller.fallbackHandler = { [self] in
                 openViaSMB(item: item, resume: resume, reason: "直出中断")
             }
@@ -1149,6 +1152,7 @@ struct PlayerView: View {
                                        path: item.path,
                                        password: model.password(for: server)) else { return }
         fnFallbackTag = ""
+        controller.cacheFraction = nil
         controller.fallbackHandler = nil
         controller.open(url, size: item.size)
         if resume > 0 {

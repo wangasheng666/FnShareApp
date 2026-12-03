@@ -49,6 +49,8 @@ final class KSController: NSObject, ObservableObject {
 
     var isUserSeeking = false
     var fallbackHandler: (() -> Void)?
+    /// 走本地缓存代理时，由代理直接给「已缓存到整片哪」的比例（比 statistics 准，也能看到预读窗口）
+    var cacheFraction: (() -> Double)?
     private var usingHTTP = false
     var hwDecode = true
     var subtitleEncoding = "自动"
@@ -364,7 +366,9 @@ extension KSController: VLCMediaPlayerDelegate {
         if len > 1 { duration = len }
 
         var buf: Double = 0
-        if expectedBytes > 0, player.responds(to: NSSelectorFromString("statistics")),
+        if let cf = cacheFraction {
+            buf = cf()
+        } else if expectedBytes > 0, player.responds(to: NSSelectorFromString("statistics")),
            let st = player.value(forKey: "statistics") as? NSObject,
            let rb = st.value(forKey: "demuxReadBytes") as? NSNumber,
            rb.doubleValue > 0 {
