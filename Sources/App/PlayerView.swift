@@ -63,6 +63,36 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if autoplay { player.play() }
     }
 
+    /// 飞牛影视 HTTP 直出播放（替掉 SMB）：地址形如
+    /// http://192.168.31.162:5666/v/api/v1/media/range/<media_guid>，必须带 Authorization 头。
+    func openHTTP(_ url: URL, token: String, size: Int64 = 0, autoplay: Bool = true) {
+        let media = VLCMedia(url: url)
+        expectedBytes = size
+        // 局域网 HTTP 比 SMB 快且支持 Range，缓存可以放大一点，拖动更顺
+        media.addOption(":network-caching=3000")
+        media.addOption(":file-caching=3000")
+        // 带鉴权头（libvlc 的 http 访问支持 http-header-fields 输入选项）
+        media.addOption(":http-header-fields=Authorization: \(token)")
+        media.addOption(":http-user-agent=Mozilla/5.0 (iPhone; iOS)")
+        media.addOption(":http-reconnect")
+        media.addOption(":avcodec-hw=\(hwDecode ? "any" : "none")")
+        media.addOption(":drop-late-frames")
+        media.addOption(":no-video-title-show")
+        media.addOption(":freetype-font=\(VLCController.subtitleFont)")
+        media.addOption(":freetype-fontsize=26")
+        media.addOption(":freetype-rel-fontsize=16")
+        if subtitleEncoding != "自动" {
+            media.addOption(":subsdec-encoding=\(subtitleEncoding)")
+        } else {
+            media.addOption(":subsdec-autodetect-utf8")
+        }
+        player.media = media
+        finished = false
+        buffered = 0
+        lastBufferingSince = 0
+        if autoplay { player.play() }
+    }
+
     /// 内嵌字幕字体：优先用系统字体文件（VLC 的 freetype 认文件路径最稳）
     static let subtitleFont: String = {
         let cands = [
@@ -399,6 +429,14 @@ struct PlayerView: View {
     @State private var subEncoding = "自动"
     /// 硬件解码开关（个别片源硬解会画面定格，关掉改软解）
     @State private var hwDecode = true
+    /// 走飞牛影视 HTTP 直出（局域网可用时更稳，MKV/H.265/多音轨都交给同一套解析）
+    @State private var useFnPlay = true
+    /// 当前片子的飞牛影视音轨（用于把「音轨 1/2」换成真实语言）
+    @State private var fnAudios: [FnMedia.FnAudioTrack] = []
+    /// 当前片子的飞牛影视字幕
+    @State private var fnSubs: [FnMedia.FnSubtitle] = []
+    /// 影视直出兜底标记（8 秒未出画面就退回 SMB）
+    @State private var fnFallbackTag: String = ""
     /// 长按倍速：真的按住多久倍速多久，松手才恢复
     @State private var boosting = false
     @State private var longPressTimer: Timer?
@@ -913,12 +951,13 @@ struct PlayerView: View {
                 panelRow(text: "暂无可切换音轨", active: false) { panel = .none }
             } else {
                 ForEach(Array(list.enumerated()), id: \.offset) { i, tr in
-                    panelRow(text: trackLabel(tr.name, index: i + 1),
+                    let label = audioLabel(i, tr)
+                    panelRow(text: label,
                              active: audioIndex == tr.id) {
                         controller.setAudioTrackID(tr.id)
                         audioIndex = tr.id
                         panel = .none
-                        model.toast("已切换音轨：\(trackLabel(tr.name, index: i + 1))")
+                        model.toast("已切换音轨：\(label)")
                     }
                 }
             }
@@ -955,6 +994,23 @@ struct PlayerView: View {
             return "\(lang)\(extra)"
         }
         return cleaned.isEmpty ? "音轨 \(index)" : cleaned
+    }
+
+    /// 优先用飞牛影视解出的音轨语言（kor / chi / eng …），比 VLC 自己猜的准
+    private func audioLabel(_ i: Int, _ tr: (id: Int, name: String)) -> String {
+        if i < fnAudios.count {
+            let a = fnAudios[i]
+            let lang = Self.languageLabel(a.language)
+            if !lang.isEmpty {
+                var text = lang
+                if a.channels == 6 { text += " · 5.1" }
+                else if a.channels == 8 { text += " · 7.1" }
+                else if a.channels == 2 { text += " · 立体声" }
+                if !a.codec.isEmpty { text += " · \(a.codec.uppercased())" }
+                return text
+            }
+        }
+        return trackLabel(tr.name, index: i + 1)
     }
 
     /// 当前正在用的音轨语言名，没有就返回空
@@ -1018,16 +1074,10 @@ struct PlayerView: View {
 
     /// 按当前进度重开片源（切字幕编码、需要重新初始化解码器时用）
     private func reopenCurrent() {
-        guard let ep = current else { return }
         let p = Double(controller.player.position)
-        guard let url = FnUtils.smbURL(server: server, path: ep.path, password: model.password(for: server)) else { return }
-        controller.open(url, size: ep.size)
-        controller.setRate(rate)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-            controller.seekFinal(p)
-            seekValue = p
-        }
-        loadSubtitle(for: ep)
+        // 走统一的取流逻辑（飞牛影视直出优先，失败退回 SMB）
+        play(at: index, resume: p)
+        seekValue = p
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
             let cur = controller.currentSubtitle()
             if subtitleOn, cur >= 0 { subIndex = cur }
@@ -1060,6 +1110,7 @@ struct PlayerView: View {
 
     private var settingsPanel: some View {
         VStack(spacing: 0) {
+            toggleRow("飞牛影视直出", isOn: $useFnPlay)
             toggleRow("投屏", isOn: $castOn)
             toggleRow("后台音频", isOn: $bgAudio)
             toggleRow("超级解码", isOn: $superDecode)
@@ -1276,18 +1327,58 @@ struct PlayerView: View {
         index = i
         seekValue = resume
         firstFrame = false
+        fnAudios = []
+        fnSubs = []
+        let item = episodes[i]
+
+        // 先按飞牛影视直出解析（局域网直连 HTTP + Range，比 SMB 稳），拿不到再退回 SMB
+        controller.stateText = useFnPlay ? "正在解析片源" : "准备中"
+        Task {
+            var info: FnMedia.FnStreamInfo? = nil
+            if useFnPlay {
+                info = await FnMedia.shared.stream(for: item, server: server, password: model.password(for: server))
+            }
+            await MainActor.run {
+                if let st = info, let u = st.playURL, !st.token.isEmpty {
+                    fnAudios = st.audios
+                    fnSubs = st.subtitles
+                    controller.openHTTP(u, token: st.token, size: st.size)
+                    if resume > 0 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                            controller.seek(resume)
+                        }
+                    }
+                    // 飞牛这条路 8 秒还没出画面，就自动退回 SMB，避免「点了没反应」
+                    let playingTag = "fn|\(item.path)"
+                    fnFallbackTag = playingTag
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+                        guard fnFallbackTag == playingTag, !firstFrame else { return }
+                        openViaSMB(item: item, resume: resume, reason: "影视直出超时")
+                    }
+                } else {
+                    openViaSMB(item: item, resume: resume, reason: nil)
+                }
+                controller.setRate(rate)
+                loadSubtitle(for: item)
+            }
+        }
+    }
+
+    /// SMB 直连兜底（原来的路径）
+    private func openViaSMB(item: FileItem, resume: Double, reason: String?) {
         guard let url = FnUtils.smbURL(server: server,
-                                       path: episodes[i].path,
+                                       path: item.path,
                                        password: model.password(for: server)) else { return }
-        controller.open(url, size: episodes[i].size)
-        controller.setRate(rate)
-        // 换清晰度时保持原来看到的位置
+        fnFallbackTag = ""
+        controller.open(url, size: item.size)
         if resume > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                 controller.seek(resume)
             }
         }
-        loadSubtitle(for: episodes[i])
+        if let r = reason {
+            model.toast("\(r)，已退回共享直连")
+        }
     }
 
     private func playNext() {
@@ -1308,6 +1399,8 @@ struct PlayerView: View {
         let stem = (file as NSString).deletingPathExtension
         let pwd = model.password(for: server)
         Task {
+            // 先试飞牛影视自带的字幕（服务端已解好，不会出现「口」字乱码）
+            if await loadFnSubtitle(for: item) { return }
             let files = (try? await SMBStore.shared.list(server: server, password: pwd, path: parent)) ?? []
             let exts = ["srt", "ass", "ssa", "vtt"]
             var cands = files.filter { it in
@@ -1354,6 +1447,44 @@ struct PlayerView: View {
                 return
             }
         }
+    }
+
+    /// 用飞牛影视里已有的字幕（服务端已解成 vtt，转 srt 再挂给 VLC），中文优先
+    private func loadFnSubtitle(for item: FileItem) async -> Bool {
+        guard useFnPlay else { return false }
+        guard let info = await FnMedia.shared.stream(for: item, server: server,
+                                                    password: model.password(for: server)),
+              !info.subtitles.isEmpty else { return false }
+        func score(_ s: FnMedia.FnSubtitle) -> Int {
+            var v = 0
+            let l = (s.language + " " + s.title).lowercased()
+            if l.contains("chi") || l.contains("zho") || l.contains("zh") || l.contains("中文")
+                || l.contains("chs") || l.contains("简") { v += 3 }
+            if l.contains("eng") || l.contains("english") { v -= 2 }
+            if s.isExternal { v += 1 }
+            if s.isBitmap { v -= 5 }        // PGS 图形字幕转不出文字
+            return v
+        }
+        let sorted = info.subtitles.sorted { score($0) > score($1) }
+        for s in sorted {
+            guard !s.isBitmap, !s.guid.isEmpty else { continue }
+            guard let srt = await FnMedia.shared.subtitleSRT(host: info.host, token: info.token, guid: s.guid),
+                  !srt.isEmpty else { continue }
+            let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("字幕缓存", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dest = dir.appendingPathComponent("fn_\((item.name as NSString).deletingPathExtension).srt")
+            try? Data(srt.utf8).write(to: dest, options: .atomic)
+            await MainActor.run {
+                controller.addExternalSubtitle(dest)
+                subtitleOn = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    if let first = controller.subtitleTrackList().first { subIndex = first.id }
+                }
+            }
+            return true
+        }
+        return false
     }
 
     /// 多编码试解 + 打分，挑最像正常中文的那一份（GBK/GB18030、Big5、UTF-16 都试）
