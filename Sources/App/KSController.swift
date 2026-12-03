@@ -50,6 +50,17 @@ final class KSController: NSObject, ObservableObject {
     @Published var trackToken = 0
 
     var isUserSeeking = false
+
+    /// 跳转保护：SMB 随机定位偶尔失败时播放器会从头读，进度看上去“跳回 0”
+    /// 这里在跳转后的 2.5s 内忽略「比目标位置明显靠前」的进度回调，并把真实跳转用毫秒时间重下
+    private var seekGuardUntil: CFTimeInterval = 0
+    private var seekTargetPos: Double = 0
+
+    /// 跳转保护期内、且新进度明显落后于目标时，不采纳这个进度（防止进度条被打回 0）
+    private func shouldSkipPosition(_ p: Double) -> Bool {
+        guard CACurrentMediaTime() < seekGuardUntil else { return false }
+        return p < seekTargetPos - 0.03
+    }
     var fallbackHandler: ((String) -> Void)?
     /// 走本地缓存代理时，由代理直接给「已缓存到整片哪」的比例（比 statistics 准，也能看到预读窗口）
     var cacheFraction: (() -> Double)?
@@ -237,8 +248,33 @@ final class KSController: NSObject, ObservableObject {
             seek(p)
             return
         }
-        player.position = Float(max(0, min(1, p)))
+        let ratio = max(0, min(1, p))
+        seekTargetPos = ratio
+        seekGuardUntil = CACurrentMediaTime() + 2.5
+        // 用毫秒时间定位比 0~1 比例稳：比例定位在 SMB 上经常落到 0
+        let total = durationSeconds()
+        if total > 0 {
+            player.time = VLCTime(int: Int32(ratio * total * 1000))
+        } else {
+            player.position = Float(ratio)
+        }
         if !player.isPlaying { player.play() }
+        // 2 秒后还在开头附近，说明这次定位没生效，用比例再补一次
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self, ratio > 0.05 else { return }
+            if self.timeSeconds() < ratio * total - 5 {
+                self.player.position = Float(ratio)
+                self.seekGuardUntil = CACurrentMediaTime() + 2.5
+            }
+        }
+    }
+
+    /// 当前位置（秒），给跳转校验用
+    func timeSeconds() -> Double {
+        if backend == .av {
+            return avPlayer?.currentTime().seconds ?? 0
+        }
+        return Double(player.time?.intValue ?? 0) / 1000.0
     }
 
     func setRate(_ r: Float) {
@@ -403,6 +439,16 @@ final class KSController: NSObject, ObservableObject {
             return
         }
         _ = callIntSetter("setCurrentVideoSubTitlesIndex:", value: id)
+        if id < 0 {
+            // 真正关掉：VLC 在关字幕这一下会把 SPU 重新自动选回来，所以不重定位、再补一次 -1
+            subtitleText = ""
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self else { return }
+                _ = self.callIntSetter("setCurrentVideoSubTitlesIndex:", value: -1)
+            }
+            trackToken += 1
+            return
+        }
         nudgeAfterTrackSwitch()
         trackToken += 1
     }
@@ -476,7 +522,9 @@ final class KSController: NSObject, ObservableObject {
             let total = (self.avItem?.duration.isNumeric == true) ? (self.avItem?.duration.seconds ?? 0) : self.duration
             if total > 0 { self.duration = total }
             self.isPlaying = p.rate > 0
-            if !self.isUserSeeking, total > 0 { self.position = max(0, min(1, secs / total)) }
+            if !self.isUserSeeking, total > 0, !self.shouldSkipPosition(secs / total) {
+                self.position = max(0, min(1, secs / total))
+            }
             let c = self.fmt(secs)
             if self.currentText != c { self.currentText = c }
             let tt = self.fmt(total)
@@ -650,7 +698,7 @@ extension KSController: VLCMediaPlayerDelegate {
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if !self.isUserSeeking, abs(pos - self.position) > 0.0005 { self.position = pos }
+            if !self.isUserSeeking, !self.shouldSkipPosition(pos), abs(pos - self.position) > 0.0005 { self.position = pos }
             let c = self.fmt(cur)
             if self.currentText != c { self.currentText = c }
             let t = self.fmt(len)

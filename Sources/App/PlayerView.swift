@@ -547,10 +547,6 @@ struct PlayerView: View {
         }
         .padding(.top, 6)
         .padding(.bottom, 16)
-        .background(
-            LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom)
-                .allowsHitTesting(false)
-        )
     }
 
     /// 飞牛那种细长蓝条：底色是总时长，浅色是已缓存，蓝条是播放进度，白点是播放头
@@ -716,7 +712,12 @@ struct PlayerView: View {
         VStack(spacing: 0) {
             let list = controller.audioTrackList()
             if list.isEmpty {
-                panelRow(text: "暂无可切换音轨", active: false) { panel = .none }
+                panelRow(text: "这个文件没有可解码的音轨", active: false) { panel = .none }
+                Text("常见原因是音频用了 DTS-HD MA / TrueHD / Atmos 这类 iPhone 解不了的编码，画面能播但没声音。换一条带 AAC/AC3 音轨的片源才行。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .padding(.horizontal, 14)
+                    .padding(.top, 4)
             } else {
                 ForEach(Array(list.enumerated()), id: \.offset) { i, tr in
                     let label = audioLabel(i, tr)
