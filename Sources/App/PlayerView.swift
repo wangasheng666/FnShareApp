@@ -129,9 +129,10 @@ struct PlayerView: View {
                 VStack(spacing: 0) {
                     topBar
                     if panel != .none { panelArea }
-                    Spacer()
+                    Spacer(minLength: 0)
                     bottomBar
                 }
+                .ignoresSafeArea(.container, edges: .bottom)
                 sideLock
             }
 
@@ -545,7 +546,7 @@ struct PlayerView: View {
             .padding(.horizontal, 14)
         }
         .padding(.top, 6)
-        .padding(.bottom, 10)
+        .padding(.bottom, 16)
         .background(
             LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom)
                 .allowsHitTesting(false)

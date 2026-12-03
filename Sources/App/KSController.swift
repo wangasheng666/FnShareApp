@@ -119,8 +119,8 @@ final class KSController: NSObject, ObservableObject {
         teardownAV()
         usingHTTP = false
         let media = VLCMedia(url: url)
-        media.addOption(":network-caching=4000")
-        media.addOption(":file-caching=1500")
+        media.addOption(":network-caching=3000")
+        media.addOption(":file-caching=1000")
         applyCommon(media)
         start(media, size: size, autoplay: autoplay)
     }
@@ -656,7 +656,8 @@ extension KSController: VLCMediaPlayerDelegate {
             let t = self.fmt(len)
             if self.totalText != t { self.totalText = t }
             let nb = min(1, max(pos, max(0, buf)))
-            if abs(nb - self.buffered) > 0.002 { self.buffered = nb }
+            // 阈值放大：浅色缓存条一点点抖动会让整页重绘，看起来一抽一抽的
+            if abs(nb - self.buffered) > 0.02 { self.buffered = nb }
         }
     }
 }
