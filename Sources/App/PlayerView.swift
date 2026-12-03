@@ -1224,15 +1224,11 @@ struct PlayerView: View {
         controller.backend = .vlc
         controller.open(url, size: item.size)
         if resume > 0 {
-        // 苹果系统播放器不支持 MKV 等容器，这类只能走 VLC 软解
-        let ext = (ok.fileName as NSString).pathExtension.lowercased()
-        if !["mp4", "m4v", "mov"].contains(ext) {
-            await MainActor.run {
-                openViaSMB(item: item, resume: resume, reason: "\(ext.uppercased()) 容器系统播放器不支持")
-            }
-            return
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { controller.seek(resume) }
         }
-        guard code == 200 || code == 206 else {
+        if let r = reason { model.toast("\(r)，已退回共享直连") }
+    }
+
     private func playNext() {
         if index + 1 < episodes.count {
             play(at: index + 1)
