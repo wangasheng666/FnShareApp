@@ -467,8 +467,19 @@ final class FnMedia {
         lock.unlock()
         if let c = cached { return c }
 
-        guard let token = try? await login(host: host, user: server.user, password: password) else {
-            lastReason = "登录飞牛影视失败"
+        // 登录偶发失败（服务端限流或上一轮 token 带脏），重试一次再判死
+        var token: String = ""
+        if let t = try? await login(host: host, user: server.user, password: password) {
+            token = t
+        } else {
+            invalidate(host: host, user: server.user)
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            if let t = try? await login(host: host, user: server.user, password: password) {
+                token = t
+            }
+        }
+        guard !token.isEmpty else {
+            lastReason = "登录飞牛影视失败（账号或密码不对）"
             return nil
         }
 

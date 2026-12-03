@@ -405,6 +405,14 @@ struct PlayerView: View {
 
     // MARK: 顶栏
 
+    /// 常显的通道标签：让你一眼看到这片是从哪条路取流、什么解码
+    private var channelBadge: String {
+        let tag = fnFallbackTag.isEmpty ? "共享 · 软解" : fnFallbackTag
+        var extra = controller.stateText
+        if extra == "播放中" || extra == "准备中" || extra.isEmpty { extra = "" }
+        return extra.isEmpty ? tag : "\(tag) · \(extra)"
+    }
+
     private var topBar: some View {
         HStack(spacing: 2) {
             Button { close() } label: {
@@ -416,11 +424,18 @@ struct PlayerView: View {
             }
             .buttonStyle(.plain)
 
-            Text(current?.name ?? "—")
-                .font(.system(size: 17, weight: .regular))
-                .foregroundStyle(.white)
-                .lineLimit(1)
-                .truncationMode(.tail)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(current?.name ?? "—")
+                    .font(.system(size: 17, weight: .regular))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Text(channelBadge)
+                    .font(.system(size: 10, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.62))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
 
             Spacer(minLength: 8)
 
@@ -1170,7 +1185,15 @@ struct PlayerView: View {
                 code = await FnMedia.shared.probe(url: p2, token: again.token)
             }
         }
-        guard code == 200 || code == 206 else {
+'        // 苹果系统播放器不支持 MKV 等容器，这类只能走 VLC 软解
+        let ext = (ok.fileName as NSString).pathExtension.lowercased()
+        if !["mp4", "m4v", "mov"].contains(ext) {
+            await MainActor.run {
+                openViaSMB(item: item, resume: resume, reason: "\(ext.uppercased()) 容器系统播放器不支持")
+            }
+            return
+        }
+        guard code == 200 || code == 206 else {'
             await MainActor.run { openViaSMB(item: item, resume: resume, reason: "直出探测 \(code)") }
             return
         }
@@ -1195,7 +1218,7 @@ struct PlayerView: View {
         guard let url = FnUtils.smbURL(server: server,
                                        path: item.path,
                                        password: model.password(for: server)) else { return }
-        fnFallbackTag = ""
+        fnFallbackTag = "共享 · 软解"
         controller.cacheFraction = nil
         controller.fallbackHandler = nil
         controller.backend = .vlc
