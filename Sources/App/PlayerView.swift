@@ -1181,7 +1181,7 @@ struct PlayerView: View {
                     let keep = controller.position
                     controller.openHTTP(alt, token: "", size: ok.size)
                     if keep > 0 {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { controller.seek(keep * Double(controller.durationSeconds)) }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { controller.seek(keep) }
                     }
                 }
             }
