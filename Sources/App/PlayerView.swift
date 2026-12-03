@@ -1160,12 +1160,19 @@ struct PlayerView: View {
             return
         }
         FnLocalProxy.shared.note("正在启动本地代理…")
-        guard let local = await FnLocalProxy.shared.start(host: ok.host, token: ok.token,
-                                                          guid: ok.fileGUID,
-                                                          total: ok.size) else {
+        let startedURL: URL? = await FnLocalProxy.shared.start(host: ok.host, token: ok.token,
+                                                              guid: ok.fileGUID,
+                                                              total: ok.size)
+        guard startedURL != nil else {
             await MainActor.run { openViaSMB(item: item, resume: resume, reason: "本地监听起不来") }
             return
         }
+        // 开播前先自己把代理走一遍：哪个地址能通就用哪个（回环 / localhost / 本机网卡 IP）
+        guard let picked = await FnLocalProxy.shared.probeCandidates() else {
+            await MainActor.run { openViaSMB(item: item, resume: resume, reason: "代理本机不自通") }
+            return
+        }
+        FnLocalProxy.shared.note("代理自检通过：\(picked.1)")
         await MainActor.run {
             fnFallbackTag = "HTTP 直出"
             // 灰条改由本地缓存窗口直接报：已缓存到整片的哪个字节
@@ -1173,18 +1180,7 @@ struct PlayerView: View {
             controller.fallbackHandler = { [self] in
                 openViaSMB(item: item, resume: resume, reason: "直出中断")
             }
-            controller.openHTTP(local, token: "", size: ok.size)
-            // 6 秒还没连进来，就换 localhost 再试一次（有些内核不吃 127.0.0.1）
-            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [self] in
-                if FnLocalProxy.shared.connCount == 0, let alt = FnLocalProxy.shared.altURL {
-                    FnLocalProxy.shared.note("换 localhost 重试")
-                    let keep = controller.position
-                    controller.openHTTP(alt, token: "", size: ok.size)
-                    if keep > 0 {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { controller.seek(keep) }
-                    }
-                }
-            }
+            controller.openHTTP(picked.0, token: "", size: ok.size)
             if resume > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { controller.seek(resume) }
             }

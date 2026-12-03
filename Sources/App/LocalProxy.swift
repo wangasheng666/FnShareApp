@@ -49,7 +49,41 @@ final class FnLocalProxy {
         return URL(string: u.absoluteString.replacingOccurrences(of: "127.0.0.1", with: "localhost"))
     }
 
-    /// 自检：自己用 URLSession 走一遍本地代理，验证代理本身通不通（排除 VLC 的因素）
+    /// 逐个回环/网卡地址自连测试，挑一个真能通的给 VLC
+    func probeCandidates() async -> (URL, String)? {
+        guard let base = localURL else { return nil }
+        var list: [(String, URL)] = [("127", base)]
+        if let alt = altURL { list.append(("localhost", alt)) }
+        if let ip = LocalProxyHelpers.lanIP(),
+           let u = URL(string: base.absoluteString.replacingOccurrences(of: "127.0.0.1", with: ip)) {
+            list.append((ip, u))
+        }
+        var report = ""
+        for (name, url) in list {
+            let code = await selfProbe(url)
+            report += "\(name)=\(code == -1 ? "失败" : "\(code)") "
+            if code == 200 || code == 206 {
+                note("代理自检 \(report)")
+                return (url, report)
+            }
+        }
+        note("代理自检全不通：\(report)")
+        return nil
+    }
+
+    private func selfProbe(_ u: URL) async -> Int {
+        var req = URLRequest(url: u)
+        req.timeoutInterval = 6
+        req.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+        do {
+            let (_, r) = try await URLSession.shared.data(for: req)
+            return (r as? HTTPURLResponse)?.statusCode ?? -1
+        } catch {
+            return -1
+        }
+    }
+
+
     func selfTest() async -> String {
         guard let u = localURL else { return "自检：没有本地地址" }
         var req = URLRequest(url: u)
@@ -536,5 +570,31 @@ private final class ProxyConnection {
         guard !closing else { return }
         closing = true
         client.cancel()
+    }
+}
+
+enum LocalProxyHelpers {
+    /// 取本机 en0 的 IPv4（连不上回环时的备选地址）
+    static func lanIP() -> String? {
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0, let first = addrs else { return nil }
+        defer { freeifaddrs(first) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        var fallback: String?
+        while let cur = ptr {
+            let info = cur.pointee
+            ptr = info.ifa_next
+            guard let addrPtr = info.ifa_addr else { continue }
+            guard addrPtr.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: info.ifa_name)
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let rc = getnameinfo(addrPtr, socklen_t(addrPtr.pointee.sa_len),
+                                 &host, socklen_t(NI_MAXHOST), nil, 0, NI_NUMERICHOST)
+            guard rc == 0 else { continue }
+            let ip = String(cString: host)
+            if name == "en0" { return ip }
+            if name.hasPrefix("en") { fallback = fallback ?? ip }
+        }
+        return fallback
     }
 }
