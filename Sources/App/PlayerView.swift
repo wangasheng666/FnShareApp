@@ -66,7 +66,7 @@ struct PlayerView: View {
     /// 硬件解码开关（个别片源硬解会画面定格，关掉改软解）
     @State private var hwDecode = true
     /// 走飞牛影视 HTTP 直出（局域网可用时更稳，MKV/H.265/多音轨都交给同一套解析）
-    @State private var useFnPlay = false
+    @State private var useFnPlay = true
     /// 当前片子的飞牛影视音轨（用于把「音轨 1/2」换成真实语言）
     @State private var fnAudios: [FnMedia.FnAudioTrack] = []
     /// 当前片子的飞牛影视字幕
@@ -884,7 +884,7 @@ struct PlayerView: View {
             }
             .buttonStyle(.plain)
 
-            toggleRow("HTTP 代理直出", isOn: $useFnPlay)
+            toggleRow("系统播放器硬解", isOn: $useFnPlay)
             toggleRow("后台音频", isOn: $bgAudio)
             toggleRow("超级解码", isOn: $superDecode)
             toggleRow("硬件解码", isOn: $hwDecode)
@@ -1133,7 +1133,7 @@ struct PlayerView: View {
         loadSubtitle(for: item)
     }
 
-    /// 本地代理 + 飞牛影视 HTTP 直出（和飞牛播放器同等路径）
+    /// 飞牛影视 HTTP 直出 + 系统播放器（AVPlayer）硬解，和飞牛「网盘直连播放」同一条路
     private func openViaProxy(item: FileItem, resume: Double) async {
         FnLocalProxy.shared.note("正在解析影视条目…")
         var info = await FnMedia.shared.stream(for: item, server: server,
@@ -1142,13 +1142,6 @@ struct PlayerView: View {
             await MainActor.run {
                 openViaSMB(item: item, resume: resume,
                            reason: "影视条目没匹配到（\(FnMedia.shared.lastReason)）")
-            }
-            return
-        }
-        // 大文件不再走代理：55GB 这种原盘，缓存+解码一起抢资源会把机器拖死
-        if ok.size > 6 * 1024 * 1024 * 1024 {
-            await MainActor.run {
-                openViaSMB(item: item, resume: resume, reason: "文件超过 6GB，走共享直连更稳")
             }
             return
         }
@@ -1169,28 +1162,15 @@ struct PlayerView: View {
             await MainActor.run { openViaSMB(item: item, resume: resume, reason: "直出探测 \(code)") }
             return
         }
-        FnLocalProxy.shared.note("正在启动本地代理…")
-        let startedURL: URL? = await FnLocalProxy.shared.start(host: ok.host, token: ok.token,
-                                                              guid: ok.fileGUID,
-                                                              total: ok.size)
-        guard startedURL != nil else {
-            await MainActor.run { openViaSMB(item: item, resume: resume, reason: "本地监听起不来") }
-            return
-        }
-        // 开播前先自己把代理走一遍：哪个地址能通就用哪个（回环 / localhost / 本机网卡 IP）
-        guard let picked = await FnLocalProxy.shared.probeCandidates() else {
-            await MainActor.run { openViaSMB(item: item, resume: resume, reason: "代理本机不自通") }
-            return
-        }
-        FnLocalProxy.shared.note("代理自检通过：\(picked.1)")
         await MainActor.run {
-            fnFallbackTag = "HTTP 直出"
-            // 灰条改由本地缓存窗口直接报：已缓存到整片的哪个字节
-            controller.cacheFraction = { FnLocalProxy.shared.cachedFraction }
+            fnFallbackTag = "直连硬解"
+            controller.cacheFraction = nil
+            controller.backend = .av
             controller.fallbackHandler = { [self] in
-                openViaSMB(item: item, resume: resume, reason: "直出中断")
+                openViaSMB(item: item, resume: resume, reason: "系统播放器打不开")
             }
-            controller.openHTTP(picked.0, token: "", size: ok.size)
+            FnLocalProxy.shared.note("系统播放器直连（硬解）")
+            controller.openHTTP(play, token: ok.token, size: ok.size)
             if resume > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { controller.seek(resume) }
             }
@@ -1206,6 +1186,7 @@ struct PlayerView: View {
         fnFallbackTag = ""
         controller.cacheFraction = nil
         controller.fallbackHandler = nil
+        controller.backend = .vlc
         controller.open(url, size: item.size)
         if resume > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
@@ -1368,4 +1349,5 @@ struct PlayerView: View {
         dismiss()
     }
 }
+
 

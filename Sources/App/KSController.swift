@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 import MobileVLCKit
 import QuartzCore
+import AVFoundation
 
 // MARK: - 画面宿主
 
@@ -10,6 +11,7 @@ final class KSPlayerHostView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         for sub in subviews { sub.frame = bounds }
+        for l in (layer.sublayers ?? []) where l is AVPlayerLayer { l.frame = bounds }
     }
 }
 
@@ -61,6 +63,19 @@ final class KSController: NSObject, ObservableObject {
     private var lastBufferingSince: CFTimeInterval = 0
     private weak var host: KSPlayerHostView?
 
+    // MARK: AVPlayer 内核（系统硬解，和飞牛「网盘直连播放」同一条路）
+    enum Backend { case vlc, av }
+    var backend: Backend = .vlc
+
+    private var avPlayer: AVPlayer?
+    private var avItem: AVPlayerItem?
+    private var avLayer: AVPlayerLayer?
+    private var avTimeObserver: Any?
+    private var avStatusObs: NSKeyValueObservation?
+    private var avEndObs: NSObjectProtocol?
+    private var avRateMemory: Float = 1
+    private var avFallbackFired = false
+
     override init() {
         super.init()
         player.delegate = self
@@ -80,6 +95,10 @@ final class KSController: NSObject, ObservableObject {
     // MARK: 打开片源
 
     func openHTTP(_ url: URL, token: String, size: Int64 = 0, autoplay: Bool = true) {
+        if backend == .av {
+            openWithAV(url, token: token, size: size, autoplay: autoplay)
+            return
+        }
         usingHTTP = true
         let media = VLCMedia(url: url)
         media.addOption(":network-caching=2000")
@@ -91,6 +110,8 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func open(_ url: URL, autoplay: Bool = true, size: Int64 = 0) {
+        backend = .vlc
+        teardownAV()
         usingHTTP = false
         let media = VLCMedia(url: url)
         media.addOption(":network-caching=1500")
@@ -132,6 +153,7 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func stop() {
+        teardownAV()
         player.stop()
         player.media = nil
     }
@@ -141,6 +163,19 @@ final class KSController: NSObject, ObservableObject {
     func attach(to view: KSPlayerHostView) {
         host = view
         view.backgroundColor = .black
+        if backend == .av {
+            if avLayer == nil || avLayer?.superlayer == nil {
+                view.layer.sublayers?.forEach { if $0 is AVPlayerLayer { $0.removeFromSuperlayer() } }
+                let l = AVPlayerLayer()
+                l.videoGravity = .resizeAspect
+                l.frame = view.bounds
+                view.layer.addSublayer(l)
+                avLayer = l
+            }
+            avLayer?.frame = view.bounds
+            avLayer?.player = avPlayer
+            return
+        }
         if (player.drawable as? UIView) !== view { player.drawable = view }
     }
 
@@ -152,34 +187,77 @@ final class KSController: NSObject, ObservableObject {
     // MARK: 播放控制
 
     func toggle() {
+        if backend == .av {
+            guard let p = avPlayer else { return }
+            if p.rate > 0 { p.pause(); isPlaying = false } else { p.play(); isPlaying = true }
+            return
+        }
         if player.isPlaying { player.pause() } else { player.play() }
     }
 
     func seek(_ p: Double) {
+        if backend == .av {
+            let ratio = max(0, min(1, p))
+            if let item = avItem, item.duration.isNumeric, item.duration.seconds > 0 {
+                let t = CMTime(seconds: item.duration.seconds * ratio, preferredTimescale: 1000)
+                avPlayer?.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                    self?.avPlayer?.play()
+                }
+            }
+            return
+        }
         player.position = Float(max(0, min(1, p)))
         if !player.isPlaying && !finished { player.play() }
     }
 
     func scrubTo(_ p: Double) {
+        if backend == .av {
+            let ratio = max(0, min(1, p))
+            if let item = avItem, item.duration.isNumeric, item.duration.seconds > 0 {
+                let t = CMTime(seconds: item.duration.seconds * ratio, preferredTimescale: 1000)
+                avPlayer?.seek(to: t, toleranceBefore: CMTime(seconds: 0.2, preferredTimescale: 1000),
+                               toleranceAfter: CMTime(seconds: 0.2, preferredTimescale: 1000))
+            }
+            return
+        }
         let t = Float(max(0, min(1, p)))
         if abs(t - player.position) > 0.0015 { player.position = t }
     }
 
     func seekFinal(_ p: Double) {
+        if backend == .av {
+            seek(p)
+            return
+        }
         player.position = Float(max(0, min(1, p)))
         if !player.isPlaying { player.play() }
     }
 
     func setRate(_ r: Float) {
+        if backend == .av {
+            avRateMemory = r > 0 ? r : 1
+            avPlayer?.defaultRate = avRateMemory
+            if avRateMemory == 1 { avItem?.audioTimePitchAlgorithm = .timeDomain }
+            if (avPlayer?.rate ?? 0) > 0 { avPlayer?.rate = avRateMemory }
+            return
+        }
         if r > 0 { player.rate = r }
     }
 
     func setAspect(_ ratio: String?) {
+        if backend == .av {
+            avLayer?.videoGravity = (ratio == "-1") ? .resizeAspectFill : .resizeAspect
+            return
+        }
         guard let v = player.drawable as? UIView else { return }
         v.contentMode = (ratio == "-1") ? .scaleAspectFill : .scaleAspectFit
     }
 
     func durationSeconds() -> Double {
+        if backend == .av {
+            if let item = avItem, item.duration.isNumeric, item.duration.seconds > 0 { return item.duration.seconds }
+            return max(0, duration)
+        }
         let s = Double(player.media?.length.intValue ?? 0) / 1000.0
         return max(0, duration > 0 ? duration : s)
     }
@@ -197,6 +275,12 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func audioTrackList() -> [(id: Int, name: String)] {
+        if backend == .av {
+            guard let g = avAudibleGroup else { return [] }
+            return g.options.enumerated().map { (i, o) in
+                (i, o.displayName.isEmpty ? "音轨 \(i + 1)" : o.displayName)
+            }
+        }
         let ids = audioTrackIDs()
         let names = audioTitles()
         var out: [(Int, String)] = []
@@ -208,6 +292,11 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func currentAudio() -> Int {
+        if backend == .av {
+            guard let g = avAudibleGroup, let sel = avItem?.currentMediaSelection.selectedMediaOption(in: g),
+                  let idx = g.options.firstIndex(of: sel) else { return -1 }
+            return idx
+        }
         guard player.responds(to: NSSelectorFromString("currentAudioTrackIndex")) else { return -1 }
         return (player.value(forKey: "currentAudioTrackIndex") as? NSNumber)?.intValue ?? -1
     }
@@ -223,6 +312,13 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func setAudioTrackID(_ id: Int) {
+        if backend == .av {
+            if let g = avAudibleGroup, g.options.indices.contains(id), let item = avItem {
+                item.select(g.options[id], in: g)
+                trackToken += 1
+            }
+            return
+        }
         _ = callIntSetter("setCurrentAudioTrackIndex:", value: id)
         nudgeAfterTrackSwitch()
         retryAudioSwitch(target: id, tries: 2)
@@ -261,6 +357,12 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func subtitleTrackList() -> [(id: Int, name: String)] {
+        if backend == .av {
+            guard let g = avLegibleGroup else { return [] }
+            return g.options.enumerated().map { (i, o) in
+                (i, o.displayName.isEmpty ? "字幕 \(i + 1)" : o.displayName)
+            }
+        }
         let ids = subtitleTrackIDs()
         let names = subtitleTitles()
         var out: [(Int, String)] = []
@@ -272,11 +374,26 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func currentSubtitle() -> Int {
+        if backend == .av {
+            guard let g = avLegibleGroup, let sel = avItem?.currentMediaSelection.selectedMediaOption(in: g),
+                  let idx = g.options.firstIndex(of: sel) else { return -1 }
+            return idx
+        }
         guard player.responds(to: NSSelectorFromString("currentVideoSubTitlesIndex")) else { return -1 }
         return (player.value(forKey: "currentVideoSubTitlesIndex") as? NSNumber)?.intValue ?? -1
     }
 
     func setSubtitleTrackID(_ id: Int) {
+        if backend == .av {
+            guard let g = avLegibleGroup, let item = avItem else { return }
+            if id < 0 {
+                item.select(nil, in: g)
+            } else if g.options.indices.contains(id) {
+                item.select(g.options[id], in: g)
+            }
+            trackToken += 1
+            return
+        }
         _ = callIntSetter("setCurrentVideoSubTitlesIndex:", value: id)
         nudgeAfterTrackSwitch()
         trackToken += 1
@@ -289,6 +406,122 @@ final class KSController: NSObject, ObservableObject {
         let fn = unsafeBitCast(imp, to: Fn.self)
         fn(player, sel, url as NSURL, 1, true)
         trackToken += 1
+    }
+
+    // MARK: - AVPlayer 内核实现（系统硬解，直连 HTTP）
+
+    private func openWithAV(_ url: URL, token: String, size: Int64, autoplay: Bool) {
+        teardownAV()
+        avFallbackFired = false
+        expectedBytes = size
+        position = 0
+        buffered = 0
+        duration = 0
+        finished = false
+        errorText = nil
+        stateText = "正在打开"
+        isPlaying = false
+        currentText = "00:00"
+        totalText = "00:00"
+
+        var opts: [String: Any] = [:]
+        if !token.isEmpty { opts["AVURLAssetHTTPHeaderFieldsKey"] = ["Authorization": token] }
+        let asset = AVURLAsset(url: url, options: opts)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 25
+        item.audioTimePitchAlgorithm = .timeDomain
+        let p = AVPlayer(playerItem: item)
+        p.automaticallyWaitsToMinimizeStalling = true
+        avPlayer = p
+        avItem = item
+        attachIfPossible()
+        observeAV(item: item, player: p)
+        if autoplay { p.play(); isPlaying = true }
+        if avRateMemory != 1 { p.defaultRate = avRateMemory }
+    }
+
+    private func observeAV(item: AVPlayerItem, player p: AVPlayer) {
+        avStatusObs = item.observe(\.status, options: [.initial, .new]) { [weak self] it, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                switch it.status {
+                case .readyToPlay:
+                    if it.duration.isNumeric, it.duration.seconds > 0 { self.duration = it.duration.seconds }
+                    self.stateText = self.isPlaying ? "播放中" : "已就绪"
+                    self.trackToken += 1
+                case .failed:
+                    self.avFailed(it.error?.localizedDescription)
+                default:
+                    break
+                }
+            }
+        }
+        avTimeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 1000),
+                                                   queue: .main) { [weak self] t in
+            guard let self else { return }
+            let secs = t.seconds
+            guard secs.isFinite else { return }
+            let total = (self.avItem?.duration.isNumeric == true) ? (self.avItem?.duration.seconds ?? 0) : self.duration
+            if total > 0 { self.duration = total }
+            self.isPlaying = p.rate > 0
+            if !self.isUserSeeking, total > 0 { self.position = max(0, min(1, secs / total)) }
+            let c = self.fmt(secs)
+            if self.currentText != c { self.currentText = c }
+            let tt = self.fmt(total)
+            if self.totalText != tt { self.totalText = tt }
+            var end = secs
+            if let r = self.avItem?.loadedTimeRanges.last?.timeRangeValue {
+                end = max(end, r.start.seconds + r.duration.seconds)
+            }
+            let b = total > 0 ? min(1, max(0, end / total)) : 0
+            if abs(b - self.buffered) > 0.002 { self.buffered = b }
+        }
+        avEndObs = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
+                                                          object: item, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.finished = true
+                self?.stateText = "已结束"
+                self?.isPlaying = false
+            }
+        }
+    }
+
+    private func avFailed(_ msg: String?) {
+        guard !avFallbackFired else { return }
+        avFallbackFired = true
+        if let fb = fallbackHandler {
+            fallbackHandler = nil
+            errorText = nil
+            stateText = "切换片源…"
+            teardownAV()
+            fb()
+        } else {
+            stateText = "播放失败"
+            errorText = msg ?? "打不开片源"
+        }
+    }
+
+    private func teardownAV() {
+        if let o = avTimeObserver, let p = avPlayer { p.removeTimeObserver(o) }
+        avTimeObserver = nil
+        if let e = avEndObs { NotificationCenter.default.removeObserver(e) }
+        avEndObs = nil
+        avStatusObs?.invalidate()
+        avStatusObs = nil
+        avPlayer?.pause()
+        avLayer?.player = nil
+        avLayer?.removeFromSuperlayer()
+        avLayer = nil
+        avPlayer = nil
+        avItem = nil
+    }
+
+    private var avAudibleGroup: AVMediaSelectionGroup? {
+        avItem?.asset.mediaSelectionGroup(forMediaCharacteristic: .audible)
+    }
+
+    private var avLegibleGroup: AVMediaSelectionGroup? {
+        avItem?.asset.mediaSelectionGroup(forMediaCharacteristic: .legible)
     }
 
     private func fmt(_ t: Double) -> String {
