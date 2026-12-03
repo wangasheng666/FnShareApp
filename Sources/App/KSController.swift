@@ -79,11 +79,6 @@ final class KSController: NSObject, ObservableObject {
     private var avLastTick: CFTimeInterval = 0
     private var avLastBufSec: Double = 0
     private var avLoader: FnDirectLoader?
-    private var avRetried = false
-    private var retryingAV = false
-    private var avURL: URL?
-    private var avToken: String = ""
-    private var avSize: Int64 = 0
     private var avLastError: String = ""
 
     override init() {
@@ -106,7 +101,6 @@ final class KSController: NSObject, ObservableObject {
 
     func openHTTP(_ url: URL, token: String, size: Int64 = 0, autoplay: Bool = true) {
         if backend == .av {
-            avRetried = false
             openWithAV(url, token: token, size: size, autoplay: autoplay)
             return
         }
@@ -441,24 +435,10 @@ final class KSController: NSObject, ObservableObject {
         avLastTick = CACurrentMediaTime()
         avLastBufSec = 0
 
-        avURL = url
-        avToken = token
-        avSize = size
-
-        // 系统播放器自己不带鉴权头。
-        // 第一手：给 AVURLAsset 塞私有但稳定的 header 注入键，URL 保持原生 http（兼容性最好）
-        // 第二手：换成自定义 scheme + 拦截器，替它逐段加 Authorization（第一手失败才用）
-        let asset: AVURLAsset
-        if avRetried {
-            let pair = FnDirectLoader.makeAsset(remote: url, token: token)
-            asset = pair.0
-            avLoader = pair.1
-        } else {
-            var h: [String: String] = ["User-Agent": "FnShare/1.0 (iPhone; iOS)"]
-            if !token.isEmpty { h["Authorization"] = token }
-            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": h])
-            avLoader = nil
-        }
+        // 系统播放器自己不带鉴权头：换成自定义 scheme + 拦截器，逐段加 Authorization 后喂回去
+        let pair = FnDirectLoader.makeAsset(remote: url, token: token, size: size)
+        let asset = pair.0
+        avLoader = pair.1
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 25
         item.audioTimePitchAlgorithm = .timeDomain
@@ -541,24 +521,10 @@ final class KSController: NSObject, ObservableObject {
     }
 
     private func avFailed(_ msg: String?) {
-        avLastError = msg ?? "未知原因"
+        let d = FnDirectLoader.diag
+        avLastError = (msg ?? "未知原因") + (d.isEmpty ? "" : "（\(d)）")
         guard !avFallbackFired else { return }
         avFallbackFired = true
-        // 第一手（原生 http + header 注入键）失败，先换第二手（自定义 scheme 拦截器）再试一次，
-        // 两次都失败才退回 SMB，并把系统播放器给的真实原因带出去
-        if !avRetried, !retryingAV {
-            retryingAV = true
-            let u = avURL, t = avToken, s = avSize
-            teardownAV()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-                guard let self else { return }
-                self.avRetried = true
-                self.retryingAV = false
-                guard let u else { self.avFailedToSMB(); return }
-                self.openWithAV(u, token: t, size: s, autoplay: true)
-            }
-            return
-        }
         avFailedToSMB()
     }
 
@@ -707,13 +673,17 @@ import UniformTypeIdentifiers
 final class FnDirectLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     static let scheme = "fnstream"
+    static var diag = ""
 
     private let remote: URL
     private let headers: [String: String]
     private let session: URLSession
+    private let work = DispatchQueue(label: "fn.direct.serve")
+    private let fileSize: Int64
 
-    init(remote: URL, token: String) {
+    init(remote: URL, token: String, size: Int64) {
         self.remote = remote
+        self.fileSize = size
         var h: [String: String] = ["User-Agent": "FnShare/1.0 (iPhone; iOS)"]
         if !token.isEmpty { h["Authorization"] = token }
         self.headers = h
@@ -726,21 +696,14 @@ final class FnDirectLoader: NSObject, AVAssetResourceLoaderDelegate {
     }
 
     /// 造一个带拦截器的 AVURLAsset，同时把 loader 返回给调用方持有（不持有会被释放掉）
-    static func makeAsset(remote: URL, token: String) -> (AVURLAsset, FnDirectLoader) {
+    static func makeAsset(remote: URL, token: String, size: Int64) -> (AVURLAsset, FnDirectLoader) {
         var comps = URLComponents(url: remote, resolvingAgainstBaseURL: false)
         comps?.scheme = scheme
         let fake = comps?.url ?? remote
         let asset = AVURLAsset(url: fake)
-        let loader = FnDirectLoader(remote: remote, token: token)
+        let loader = FnDirectLoader(remote: remote, token: token, size: size)
         asset.resourceLoader.setDelegate(loader, queue: DispatchQueue(label: "fn.direct.loader"))
         return (asset, loader)
-    }
-
-    private func headRequest() -> URLRequest {
-        var req = URLRequest(url: remote)
-        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-        req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
-        return req
     }
 
     private func rangeRequest(_ offset: Int64, _ length: Int64) -> URLRequest {
@@ -753,54 +716,63 @@ final class FnDirectLoader: NSObject, AVAssetResourceLoaderDelegate {
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest) -> Bool {
-
-        if let info = loadingRequest.contentInformationRequest {
-            let task = session.dataTask(with: headRequest()) { data, resp, err in
-                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                    let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-                    loadingRequest.finishLoading(with: NSError(domain: "fn.direct", code: code,
-                                                               userInfo: [NSLocalizedDescriptionKey: "直链不可用 \(code)"]))
-                    return
-                }
-                _ = data
-                _ = err
-                info.contentLength = FnDirectLoader.totalLength(http)
-                info.isByteRangeAccessSupported = true
-                let mime = http.mimeType ?? ""
-                let type = mime.isEmpty || mime == "application/octet-stream"
-                    ? FnDirectLoader.guessMime(self.remote)
-                    : mime
-                if let ut = UTType(mimeType: type) { info.contentType = ut.identifier }
-                loadingRequest.finishLoading()
-            }
-            task.resume()
-            return true
+        // 放到独立串行队列里做阻塞式取数，不拖住系统回调线程
+        work.async { [weak self] in
+            self?.serve(loadingRequest)
         }
-
-        if let dr = loadingRequest.dataRequest {
-            let offset = dr.requestedOffset
-            let length = Int64(dr.requestedLength)
-            let task = session.dataTask(with: rangeRequest(offset, length)) { data, resp, err in
-                if let err {
-                    loadingRequest.finishLoading(with: err)
-                    return
-                }
-                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                      let d = data, !d.isEmpty else {
-                    let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
-                    loadingRequest.finishLoading(with: NSError(domain: "fn.direct", code: code,
-                                                               userInfo: [NSLocalizedDescriptionKey: "取流失败 \(code)"]))
-                    return
-                }
-                dr.respond(with: d)
-                loadingRequest.finishLoading()
-            }
-            task.resume()
-            return true
-        }
-
-        loadingRequest.finishLoading()
         return true
+    }
+
+    /// 一条 loadingRequest 可能同时要 contentInformation 和 data，两个都要处理，只填其中一个系统会一直等
+    private func serve(_ req: AVAssetResourceLoadingRequest) {
+        if let info = req.contentInformationRequest {
+            info.contentLength = fileSize > 0 ? fileSize : 0
+            if let ut = UTType(mimeType: FnDirectLoader.guessMime(remote)) { info.contentType = ut.identifier }
+            info.isByteRangeAccessSupported = true
+        }
+
+        guard let dr = req.dataRequest else {
+            if !req.isFinished && !req.isCancelled { req.finishLoading() }
+            return
+        }
+        var offset = dr.requestedOffset
+        var remaining = dr.requestsAllDataToEndOfResource ? Int64.max : Int64(dr.requestedLength)
+        while remaining > 0 && !req.isCancelled && !req.isFinished {
+            let chunk = min(remaining, Int64(4_194_304))
+            let piece = fetchBytes(offset: offset, length: chunk)
+            if piece.isEmpty {
+                req.finishLoading(with: NSError(domain: "fn.direct", code: -1,
+                                                userInfo: [NSLocalizedDescriptionKey: "取流失败"]))
+                return
+            }
+            dr.respond(with: piece)
+            offset += Int64(piece.count)
+            remaining -= Int64(piece.count)
+            if Int64(piece.count) < chunk { break }
+        }
+        if !req.isCancelled && !req.isFinished { req.finishLoading() }
+    }
+
+    private func fetchBytes(offset: Int64, length: Int64) -> Data {
+        let sem = DispatchSemaphore(value: 0)
+        var out = Data()
+        session.dataTask(with: rangeRequest(offset, length)) { data, resp, _ in
+            if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+               let d = data, !d.isEmpty {
+                FnDirectLoader.diag = "HTTP \(http.statusCode) \(d.count)B"
+                if http.statusCode == 200, d.count > Int(length) {
+                    out = Data(d.prefix(Int(length)))
+                } else {
+                    out = Data(d)
+                }
+            } else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                FnDirectLoader.diag = "取流失败 code=\(code)"
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 20)
+        return out
     }
 
     func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
