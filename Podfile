@@ -4,8 +4,8 @@ platform :ios, '17.0'
 inhibit_all_warnings!
 
 target 'FnShare' do
-  # 播放器：VLC 内核，全格式解封装 + VideoToolbox 硬解 + 内封/外挂字幕 + 多音轨
-  # SMB 库（AMSMB2）改由 Swift Package Manager 引入，见 project.yml
+  # 播放内核已换成 KSPlayer + FFmpegKit（Swift Package 引入，见 project.yml 与 Deps/Package.swift）
+  # VLC 只保留给「挑封面」抽帧用（VLCCompat.swift / CoverPickView.swift），不再参与播放
   pod 'MobileVLCKit', '3.6.0'
 
   use_frameworks! :linkage => :static
