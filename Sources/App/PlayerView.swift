@@ -23,6 +23,10 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     var expectedBytes: Int64 = 0
     /// 内嵌字幕编码：自动 / UTF-8 / GB18030 / Big5
     var subtitleEncoding: String = "自动"
+    /// 硬件解码（VideoToolbox）。某些 10bit/H.265 片子硬解会「只出声不出画」，关掉用软解
+    var hwDecode = true
+    /// 进入 buffering 状态的时刻，用来做卡死自救
+    private var lastBufferingSince: CFTimeInterval = 0
 
     override init() {
         super.init()
@@ -35,26 +39,41 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // SMB 直连播放：缓存要够（防断流），但也不能过大，否则每次定位都要等很久才出画面
         media.addOption(":network-caching=1200")
         media.addOption(":file-caching=1200")
-        // 固定时钟：不跟系统时钟漂移较劲，局域网/SMB 上明显更顺，不会周期性一顿一顿
-        media.addOption(":clock-jitter=0")
-        media.addOption(":clock-synchro=0")
-        // 开硬件解码（GPU），软解 4K/H.265 会明显卡顿
-        media.addOption(":avcodec-hw=any")
-        // 解码跟不上时丢晚到的帧，而不是整体卡住等它（观感更平滑）
+        // 注意：别再开 clock-synchro=0 / clock-jitter=0。
+        // 关掉时钟校正后，视频时钟一旦跑偏就永久等不到对帧，表现为「画面定格、声音照走」。
+        media.addOption(":avcodec-hw=\(hwDecode ? "any" : "none")")
+        // 只丢晚到的帧，保留正常节奏
         media.addOption(":drop-late-frames")
-        media.addOption(":skip-frames")
         media.addOption(":no-video-title-show")
-        // 内嵌字幕用系统字体，避免中文变成一串方块
-        media.addOption(":freetype-font=PingFang SC")
+        // 内嵌字幕字体：优先给绝对字体文件路径，光给家族名 freetype 有时找不到，中文就渲成一串「口」
+        media.addOption(":freetype-font=\(VLCController.subtitleFont)")
+        media.addOption(":freetype-fontsize=26")
+        media.addOption(":freetype-rel-fontsize=16")
         // 内嵌字幕编码：自动之外的选项由用户在字幕面板里选，重开片源生效
         if subtitleEncoding != "自动" {
             media.addOption(":subsdec-encoding=\(subtitleEncoding)")
+        } else {
+            // 自动模式：让 VLC 先按 UTF-8 试解，失败再按系统编码
+            media.addOption(":subsdec-autodetect-utf8")
         }
         player.media = media
         finished = false
         buffered = 0
+        lastBufferingSince = 0
         if autoplay { player.play() }
     }
+
+    /// 内嵌字幕字体：优先用系统字体文件（VLC 的 freetype 认文件路径最稳）
+    static let subtitleFont: String = {
+        let cands = [
+            "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Supplemental/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+        ]
+        for p in cands where FileManager.default.fileExists(atPath: p) { return p }
+        return "PingFang SC"
+    }()
 
     func toggle() {
         if player.isPlaying { player.pause() } else { player.play() }
@@ -109,14 +128,32 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             self.isPlaying = (st == .playing)
             switch st {
             case .opening: self.stateText = "正在打开"
-            case .buffering: self.stateText = "缓冲中"
-            case .playing: self.stateText = "播放中"
+            case .buffering:
+                self.stateText = "缓冲中"
+                // 卡在缓冲里超过 8 秒就自己踢一脚，避免画面永久定格、声音还在走
+                if self.lastBufferingSince == 0 {
+                    self.lastBufferingSince = CACurrentMediaTime()
+                    self.scheduleKick()
+                }
+            case .playing: self.stateText = "播放中"; self.lastBufferingSince = 0
             case .paused: self.stateText = "已暂停"
             case .ended: self.stateText = "已结束"; self.finished = true
             case .error: self.stateText = "播放出错"
             case .stopped: self.stateText = "已停止"
             default: self.stateText = ""
             }
+        }
+    }
+
+    /// 缓冲卡死自救：还停在 buffering 就重新定位到当前点，逼解码器重新出画面（最多连踢 3 次）
+    private func scheduleKick(_ tries: Int = 3) {
+        guard tries > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) {
+            guard self.player.state == .buffering, self.lastBufferingSince > 0 else { return }
+            let p = self.player.position
+            self.player.position = p
+            self.lastBufferingSince = CACurrentMediaTime()
+            self.scheduleKick(tries - 1)
         }
     }
 
@@ -491,6 +528,11 @@ struct PlayerView: View {
             if finished { playNext() }
         }
         .onAppear { controller.setRate(rate) }
+        .onChange(of: hwDecode) { _, v in
+            controller.hwDecode = v
+            reopenCurrent()
+            model.toast(v ? "已改用硬件解码" : "已改用软件解码")
+        }
     }
 
     private func timeText(_ p: Double) -> String {
@@ -1019,7 +1061,34 @@ struct PlayerView: View {
             toggleRow("投屏", isOn: $castOn)
             toggleRow("后台音频", isOn: $bgAudio)
             toggleRow("超级解码", isOn: $superDecode)
+            toggleRow("硬件解码", isOn: $hwDecode)
             toggleRow("长按倍速", isOn: $longPressBoost)
+
+            Button {
+                panel = .none
+                reopenCurrent()
+                model.toast("已重载画面，回到原进度继续播")
+            } label: {
+                HStack {
+                    Text("画面卡住？重载画面")
+                        .font(.system(size: 14))
+                        .foregroundStyle(FnColor.blue)
+                    Spacer()
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13))
+                        .foregroundStyle(FnColor.blue)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            .buttonStyle(.plain)
+
+            Text("硬解在个别 10bit/H.265 片源上会「只出声不出画」，关掉它改用软解即可")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.45))
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
+
             Divider().background(Color.white.opacity(0.1)).padding(.vertical, 4)
             HStack {
                 Text("画面比例").font(.system(size: 14)).foregroundStyle(.white.opacity(0.85))
