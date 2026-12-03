@@ -796,7 +796,7 @@ struct PlayerView: View {
     }
 
     func trackLabel(_ raw: String, index: Int) -> String {
-        let lang = languageLabel(raw)
+        let lang = Self.languageLabel(raw)
         let cleaned = cleanName(raw)
         if !lang.isEmpty {
             let extra = cleaned.isEmpty ? "" : " · \(cleaned)"
@@ -1117,7 +1117,7 @@ struct PlayerView: View {
         var candidates: [String] = []
         if let s = String(data: body, encoding: .utf8) { candidates.append(s) }
         if let s = String(data: body, encoding: gbEnc) { candidates.append(s) }
-        if let s = String(data: body, encoding: .big5) { candidates.append(s) }
+        if let s = String(data: body, encoding: String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.big5.rawValue)))) { candidates.append(s) }
         if let s = String(data: body, encoding: .utf16LittleEndian) { candidates.append(s) }
         if let s = String(data: body, encoding: .utf16) { candidates.append(s) }
 
