@@ -93,10 +93,13 @@ struct PlayerView: View {
     private var current: FileItem? { episodes.indices.contains(index) ? episodes[index] : nil }
 
     var body: some View {
+        // 固定用整屏尺寸当画布：面板开合只影响覆盖层，不会让播放层被重新量一次而抖一下
+        GeometryReader { geo in
         ZStack {
             Color.black.ignoresSafeArea()
 
             KSVideoView(controller: controller)
+                .frame(width: geo.size.width, height: geo.size.height)
                 .ignoresSafeArea()
                 .scaleEffect(videoScale)
 
@@ -272,6 +275,7 @@ struct PlayerView: View {
             reopenCurrent()
             model.toast(v ? "已改用硬件解码" : "已改用软件解码")
         }
+        } // GeometryReader
     }
 
     private func timeText(_ p: Double) -> String {
@@ -538,10 +542,10 @@ struct PlayerView: View {
 
                 Spacer(minLength: 8)
 
-                textItem(rate == 1 ? "1X" : "\(fmtRate(rate))X") { panel = .speed }
-                textItem("音频") { panel = .audio }
-                textItem("字幕") { panel = .subtitle }
-                textItem("原画") { panel = .quality }
+                textItem(rate == 1 ? "1X" : "\(fmtRate(rate))X") { togglePanel(.speed) }
+                textItem("音频") { togglePanel(.audio) }
+                textItem("字幕") { togglePanel(.subtitle) }
+                textItem("原画") { togglePanel(.quality) }
             }
             .padding(.horizontal, 14)
         }
@@ -617,6 +621,11 @@ struct PlayerView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    /// 同一个按钮再点一次就收起；换成别的按钮就切过去
+    private func togglePanel(_ p: PlayerPanel) {
+        panel = (panel == p) ? .none : p
     }
 
     // MARK: 面板
