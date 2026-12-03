@@ -397,6 +397,8 @@ struct PlayerView: View {
     @State private var sliderEditing = false
     /// 内嵌字幕编码（自动 / UTF-8 / GB18030 / Big5），改了会重开片源
     @State private var subEncoding = "自动"
+    /// 硬件解码开关（个别片源硬解会画面定格，关掉改软解）
+    @State private var hwDecode = true
     /// 长按倍速：真的按住多久倍速多久，松手才恢复
     @State private var boosting = false
     @State private var longPressTimer: Timer?
