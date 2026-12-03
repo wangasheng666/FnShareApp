@@ -133,8 +133,9 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         var buf: Double = 0
         // 灰条 = 已经读到哪儿了。VLC 的 bufferingLevel 在 iOS 上基本不更新（永远是 0），
         // 所以改用「已解复用字节数 / 文件总大小」来算，直连播放时这个值跟缓存进度是同步的。
-        if expectedBytes > 0,
-           let st = player.statistics as? NSObject,
+        // 注意：部分 MobileVLCKit 版本没把 statistics 暴露给 Swift，这里用 responds 保护着取。
+        if expectedBytes > 0, player.responds(to: NSSelectorFromString("statistics")),
+           let st = player.value(forKey: "statistics") as? NSObject,
            let rb = st.value(forKey: "demuxReadBytes") as? NSNumber,
            rb.doubleValue > 0 {
             buf = min(1.0, rb.doubleValue / Double(expectedBytes))
