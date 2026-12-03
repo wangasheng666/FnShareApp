@@ -659,7 +659,7 @@ struct PlayerView: View {
 
                 Spacer(minLength: 4)
 
-                textItem("语言") { panel = .audio }
+                textItem(currentLanguageLabel.isEmpty ? "语言" : currentLanguageLabel) { panel = .audio }
                 textItem(rate == 1 ? "倍速" : "\(fmtRate(rate))x") { cycleRate() }
                 textItem("字幕") { panel = .subtitle }
                 textItem(quality) { panel = .quality }
@@ -761,17 +761,59 @@ struct PlayerView: View {
                 panelRow(text: "暂无可切换音轨", active: false) { panel = .none }
             } else {
                 ForEach(Array(list.enumerated()), id: \.offset) { i, tr in
-                    panelRow(text: tr.name.isEmpty ? "音轨 \(i + 1)" : cleanName(tr.name),
+                    panelRow(text: trackLabel(tr.name, index: i + 1),
                              active: audioIndex == tr.id) {
                         controller.setAudioTrackID(tr.id)
                         audioIndex = tr.id
                         panel = .none
-                        model.toast("已切换音轨：\(tr.name.isEmpty ? "音轨 \(i + 1)" : cleanName(tr.name))")
+                        model.toast("已切换音轨：\(trackLabel(tr.name, index: i + 1))")
                     }
                 }
             }
+            Text("音轨语言来自视频文件的语言标签；若显示「音轨 1/2」，说明该文件没写语言信息，请按顺序试听切换")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.45))
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
         }
         .padding(.bottom, 8)
+    }
+
+    /// 把 VLC 给的音轨名翻成看得懂的中文：Chinese/Mandarin/中文 → 中文
+    static func languageLabel(_ raw: String) -> String {
+        let n = raw.lowercased()
+        if n.isEmpty || n == "track" || n.hasPrefix("track ") { return "" }
+        if n.contains("chinese") || n.contains("mandarin") || n.contains("cantonese")
+            || n.hasPrefix("chi") || n.hasPrefix("zho") || n.contains("中文") || n.contains("国语")
+            || n.contains("普通话") || n.contains("粤语") || n.contains("國語") { return "中文" }
+        if n.contains("english") || n.hasPrefix("eng") || n.contains("英文") || n.contains("英语") { return "英文" }
+        if n.contains("japanese") || n.hasPrefix("jpn") || n.contains("日语") || n.contains("日語") { return "日语" }
+        if n.contains("korean") || n.hasPrefix("kor") || n.contains("韩语") || n.contains("韓語") { return "韩语" }
+        if n.contains("french") || n.hasPrefix("fra") || n.hasPrefix("fre") { return "法语" }
+        if n.contains("german") || n.hasPrefix("deu") || n.hasPrefix("ger") { return "德语" }
+        if n.contains("spanish") || n.hasPrefix("spa") { return "西班牙语" }
+        return ""
+    }
+
+    func trackLabel(_ raw: String, index: Int) -> String {
+        let lang = languageLabel(raw)
+        let cleaned = cleanName(raw)
+        if !lang.isEmpty {
+            let extra = cleaned.isEmpty ? "" : " · \(cleaned)"
+            return "\(lang)\(extra)"
+        }
+        return cleaned.isEmpty ? "音轨 \(index)" : cleaned
+    }
+
+    /// 当前正在用的音轨语言名，没有就返回空
+    private var currentLanguageLabel: String {
+        let list = controller.audioTrackList()
+        let cur = audioIndex >= 0 ? audioIndex : controller.currentAudio()
+        if let tr = list.first(where: { $0.id == cur }) {
+            let lang = Self.languageLabel(tr.name)
+            if !lang.isEmpty { return lang }
+        }
+        return ""
     }
 
     private var subtitlePanel: some View {
@@ -1016,23 +1058,42 @@ struct PlayerView: View {
         }
     }
 
-    /// 加载同名外挂字幕：从 SMB 读出来 → 自动识别 UTF-8 / GBK(GB18030) → 转成 UTF-8 存本地 → 再挂给播放器
-    /// 原来直接把 SMB 地址丢给 VLC，GBK 的字幕会被当 UTF-8 解，中文全变成一串方块
+    /// 加载外挂字幕：
+    /// 1) 在视频同目录里找「同名前缀」的字幕（支持 xxx.srt / xxx.chs.srt / xxx.中文.srt / xxx.zh-CN.srt）
+    /// 2) 从 SMB 读出来，多编码试解（UTF-8 / GB18030 / Big5 / UTF-16）挑最像中文的
+    /// 3) 统一存成本地 UTF-8 再挂给 VLC，避免 GBK 被当 UTF-8 解出一串方块
     private func loadSubtitle(for item: FileItem) {
-        let stem = (item.path as NSString).deletingPathExtension
-        let cands = ["srt", "ass", "ssa", "vtt"].map { stem + "." + $0 }
+        let parent = (item.path as NSString).deletingLastPathComponent
+        let file = (item.path as NSString).lastPathComponent
+        let stem = (file as NSString).deletingPathExtension
         let pwd = model.password(for: server)
         Task {
-            for p in cands {
-                let ok = await SMBStore.shared.exists(server: server, password: pwd, path: p)
-                guard ok == true else { continue }
+            let files = (try? await SMBStore.shared.list(server: server, password: pwd, path: parent)) ?? []
+            let exts = ["srt", "ass", "ssa", "vtt"]
+            var cands = files.filter { it in
+                guard !it.isDirectory else { return false }
+                let n = it.name.lowercased()
+                guard exts.contains((it.name as NSString).pathExtension.lowercased()) else { return false }
+                return n.hasPrefix(stem.lowercased())
+            }
+            // 中文优先：chs / chi / zh / 中文 / sc / 简体
+            func zhScore(_ n: String) -> Int {
+                let l = n.lowercased()
+                if l.contains("chs") || l.contains("chi") || l.contains("zh") || l.contains("中文") || l.contains("简体") || l.contains("简中") { return 2 }
+                if l.contains("eng") || l.contains("英文") { return 0 }
+                return 1
+            }
+            cands.sort { zhScore($0.name) > zhScore($1.name) }
+
+            for f in cands {
                 do {
-                    let data = try await SMBStore.shared.readData(server: server, password: pwd, path: p, maxSize: 20 * 1024 * 1024)
+                    let data = try await SMBStore.shared.readData(server: server, password: pwd, path: f.path, maxSize: 20 * 1024 * 1024)
                     let text = PlayerView.decodeSubtitle(data)
+                    guard !text.isEmpty else { continue }
                     let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                         .appendingPathComponent("字幕缓存", isDirectory: true)
                     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                    let dest = dir.appendingPathComponent((p as NSString).lastPathComponent)
+                    let dest = dir.appendingPathComponent(f.name)
                     if let d = text.data(using: .utf8) {
                         try? d.write(to: dest, options: .atomic)
                         await MainActor.run { controller.addExternalSubtitle(dest) }
@@ -1043,12 +1104,52 @@ struct PlayerView: View {
         }
     }
 
+    /// 多编码试解 + 打分，挑最像正常中文的那一份（GBK/GB18030、Big5、UTF-16 都试）
     static func decodeSubtitle(_ data: Data) -> String {
-        if let s = String(data: data, encoding: .utf8), !s.contains("\u{FFFD}") { return s }
+        var body = data
+        // 去掉 UTF-8 BOM
+        if body.count >= 3 && body[0] == 0xEF && body[1] == 0xBB && body[2] == 0xBF {
+            body = body.subdata(in: 3..<body.count)
+        }
         let gb = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
-        if let s = String(data: data, encoding: String.Encoding(rawValue: gb)) { return s }
-        if let s = String(data: data, encoding: .utf16) { return s }
-        return String(data: data, encoding: .isoLatin1) ?? ""
+        let gbEnc = String.Encoding(rawValue: gb)
+
+        var candidates: [String] = []
+        if let s = String(data: body, encoding: .utf8) { candidates.append(s) }
+        if let s = String(data: body, encoding: gbEnc) { candidates.append(s) }
+        if let s = String(data: body, encoding: .big5) { candidates.append(s) }
+        if let s = String(data: body, encoding: .utf16LittleEndian) { candidates.append(s) }
+        if let s = String(data: body, encoding: .utf16) { candidates.append(s) }
+
+        var best = ""
+        var bestScore = -Double.greatestFiniteMagnitude
+        for c in candidates {
+            let score = subtitleScore(c)
+            if score > bestScore {
+                bestScore = score
+                best = c
+            }
+        }
+        if best.isEmpty { best = String(data: body, encoding: .isoLatin1) ?? "" }
+        return best
+    }
+
+    /// 中文越多分越高，替换符/控制字符越多分越低
+    static func subtitleScore(_ s: String) -> Double {
+        if s.isEmpty { return -1e9 }
+        var score = 0.0
+        for ch in s {
+            if ch == "\u{FFFD}" { score -= 8; continue }
+            guard let v = ch.unicodeScalars.first?.value else { continue }
+            if ch == "\n" || ch == "\r" || ch == "\t" { continue }
+            if v < 0x20 { score -= 6; continue }
+            if (0x4E00...0x9FFF).contains(v) { score += 3 }        // 汉字
+            else if (0x3000...0x303F).contains(v) { score += 2 }    // 中文标点
+            else if (0xFF00...0xFFEF).contains(v) { score += 1 }    // 全角字符
+            else if v < 0x80 { score += 1 }                          // ASCII
+            else { score += 0.5 }
+        }
+        return score
     }
 
     private func close() {
