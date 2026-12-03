@@ -11,6 +11,8 @@ packages:
   AMSMB2:
     url: https://github.com/amosavian/AMSMB2
     from: 4.0.0
+  KSPlayerDep:
+    path: Deps
 
 settings:
   base:
@@ -32,6 +34,8 @@ targets:
     dependencies:
       - package: AMSMB2
         product: AMSMB2
+      - package: KSPlayerDep
+        product: KSPlayerDep
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.fnshare.app
