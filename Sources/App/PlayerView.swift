@@ -884,6 +884,7 @@ struct PlayerView: View {
             }
             .buttonStyle(.plain)
 
+            toggleRow("HTTP 代理直出", isOn: $useFnPlay)
             toggleRow("后台音频", isOn: $bgAudio)
             toggleRow("超级解码", isOn: $superDecode)
             toggleRow("硬件解码", isOn: $hwDecode)
@@ -1097,14 +1098,49 @@ struct PlayerView: View {
         fnSubs = []
         let item = episodes[i]
 
-        // VLC 内核统一走共享直连（smb://）：VLCKit 自带 smb2 模块，Range/拖动都正常。
-        // 飞牛 HTTP 直出要自定义 Authorization 头，而 VLCKit 3.6 没有 http-header-fields 选项，
-        // 所以播放固定走 SMB；飞牛影视接口只用来拿现成字幕。
+        // 优先走「本地代理 + 飞牛 HTTP 直出」，和飞牛播放器同一条路：
+        // 代理补 Authorization 头，VLC 拿到的是纯 http 直链，顺序读能跑满局域网，4K 更稳。
+        // 直出不通（token 过期、条目没索引到、代理起不来）自动退回 smb:// 直连，不影响能播。
         controller.stateText = "准备中"
         controller.fallbackHandler = nil
-        openViaSMB(item: item, resume: resume, reason: nil)
+        if useFnPlay {
+            Task { await openViaProxy(item: item, resume: resume) }
+        } else {
+            openViaSMB(item: item, resume: resume, reason: nil)
+        }
         controller.setRate(rate)
         loadSubtitle(for: item)
+    }
+
+    /// 本地代理 + 飞牛影视 HTTP 直出（和飞牛播放器同等路径）
+    private func openViaProxy(item: FileItem, resume: Double) async {
+        guard let info = await FnMedia.shared.stream(for: item, server: server,
+                                                    password: model.password(for: server)),
+              let play = info.playURL else {
+            await MainActor.run { openViaSMB(item: item, resume: resume, reason: "影视条目不匹配") }
+            return
+        }
+        // 先用 1KB Range 探一下，确认服务端认这个 token（200/206 才继续）
+        let code = await FnMedia.shared.probe(url: play, token: info.token)
+        guard code == 200 || code == 206 else {
+            await MainActor.run { openViaSMB(item: item, resume: resume, reason: "直出探测 \(code)") }
+            return
+        }
+        guard let local = await FnLocalProxy.shared.start(host: info.host, token: info.token,
+                                                          guid: info.fileGUID) else {
+            await MainActor.run { openViaSMB(item: item, resume: resume, reason: "本地代理起不来") }
+            return
+        }
+        await MainActor.run {
+            fnFallbackTag = "HTTP 直出"
+            controller.fallbackHandler = { [self] in
+                openViaSMB(item: item, resume: resume, reason: "直出中断")
+            }
+            controller.openHTTP(local, token: "", size: info.size)
+            if resume > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { controller.seek(resume) }
+            }
+        }
     }
 
     /// SMB 直连兜底（原来的路径）
@@ -1272,6 +1308,7 @@ struct PlayerView: View {
 
     private func close() {
         controller.stop()
+        FnLocalProxy.shared.stop()
         dismiss()
     }
 }
