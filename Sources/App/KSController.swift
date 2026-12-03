@@ -72,6 +72,10 @@ final class KSController: NSObject, ObservableObject {
 
     /// 用户在拖进度条：这段时间不跟着播放器时间跑
     var isUserSeeking = false
+    /// 飞牛直出打不开时自动换共享直连（只触发一次，由播放页设置）
+    var fallbackHandler: (() -> Void)?
+    /// 当前这条是不是飞牛直出（只有直出失败才走兜底）
+    private var usingHTTP = false
     /// 硬件解码开关（个别 10bit/H.265 硬解会黑屏，关掉即可）
     var hwDecode = true
     /// 兼容旧界面：KSPlayer 自己会把字幕解成文字，不需要再指定编码
@@ -84,11 +88,13 @@ final class KSController: NSObject, ObservableObject {
 
     /// 飞牛影视 HTTP 直出：http://host:5666/v/api/v1/media/range/<media_guid>，带 Authorization 头
     func openHTTP(_ url: URL, token: String, size: Int64 = 0, autoplay: Bool = true) {
+        usingHTTP = true
         start(url: url, token: token, autoplay: autoplay)
     }
 
     /// 兜底：直接把 SMB 地址交给 FFmpeg（服务端支持 smb 协议时可用）
     func open(_ url: URL, autoplay: Bool = true, size: Int64 = 0) {
+        usingHTTP = false
         start(url: url, token: "", autoplay: autoplay)
     }
 
@@ -114,6 +120,13 @@ final class KSController: NSObject, ObservableObject {
         KSOptions.firstPlayerType = KSMEPlayer.self
         KSOptions.secondPlayerType = nil
         KSOptions.isSecondOpen = false
+        // 关键修复：KSPlayer 默认会把 iPhone 的系统 HTTP 代理写进 http_proxy 环境变量，
+        // FFmpeg 就会绕去代理连局域网 NAS，结果直接 avformat can't open input。
+        // 这里是局域网直连，永远不要走代理。
+        KSOptions.useSystemHTTPProxy = false
+        for k in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+            unsetenv(k)
+        }
 
         let options = KSOptions()
         // 关键：飞牛影视的取流接口必须带 Authorization 头
@@ -357,6 +370,16 @@ extension KSController: KSPlayerLayerDelegate {
 
     func player(layer: KSPlayerLayer, finish error: Error?) {
         if let error {
+            // 飞牛直出打不开（401 头没生效 / 代理 / Range 问题）时，立刻自动换共享直连，
+            // 不要让用户对着一片黑看到弹窗
+            if usingHTTP, let fb = fallbackHandler {
+                fallbackHandler = nil
+                usingHTTP = false
+                errorText = nil
+                stateText = "切换片源…"
+                fb()
+                return
+            }
             errorText = error.localizedDescription
             stateText = "播放失败"
         }

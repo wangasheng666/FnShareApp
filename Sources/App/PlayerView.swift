@@ -1009,13 +1009,34 @@ struct PlayerView: View {
         controller.stateText = useFnPlay ? "正在解析片源" : "准备中"
         Task {
             var info: FnMedia.FnStreamInfo? = nil
+            var probeCode = -1
             if useFnPlay {
-                info = await FnMedia.shared.stream(for: item, server: server, password: model.password(for: server))
+                let pwd = model.password(for: server)
+                info = await FnMedia.shared.stream(for: item, server: server, password: pwd)
+                // 直出地址先做一次轻量探测（只要 1KB）：401 说明 token 过期，重登后重来一次
+                if let st = info, let u = st.playURL {
+                    probeCode = await FnMedia.shared.probe(url: u, token: st.token)
+                    if probeCode == 401 || probeCode == 403 {
+                        FnMedia.shared.invalidate(host: server.host, user: server.user)
+                        info = await FnMedia.shared.stream(for: item, server: server, password: pwd)
+                        if let st2 = info, let u2 = st2.playURL {
+                            probeCode = await FnMedia.shared.probe(url: u2, token: st2.token)
+                        }
+                    }
+                    // 探测明确不通（401/404/5xx）就别硬等，直接共享直连
+                    if probeCode == 401 || probeCode == 403 || probeCode == 404 || probeCode >= 500 {
+                        info = nil
+                    }
+                }
             }
             await MainActor.run {
                 if let st = info, let u = st.playURL, !st.token.isEmpty {
                     fnAudios = st.audios
                     fnSubs = st.subtitles
+                    // 直出打开失败时立刻换共享直连（不等 10 秒）
+                    controller.fallbackHandler = {
+                        openViaSMB(item: item, resume: resume, reason: "影视直出失败")
+                    }
                     controller.openHTTP(u, token: st.token, size: st.size)
                     if resume > 0 {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
@@ -1044,6 +1065,7 @@ struct PlayerView: View {
                                        path: item.path,
                                        password: model.password(for: server)) else { return }
         fnFallbackTag = ""
+        controller.fallbackHandler = nil
         controller.open(url, size: item.size)
         if resume > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {

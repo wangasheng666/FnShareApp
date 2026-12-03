@@ -122,6 +122,29 @@ final class FnMedia {
         lock.lock(); tokens.removeValue(forKey: "\(host)|\(user)"); lock.unlock()
     }
 
+    /// token 失效时清掉这台服务器的 token 和已缓存片源，下次重新登录重新解析
+    func invalidate(host: String, user: String) {
+        lock.lock()
+        tokens.removeValue(forKey: "\(host)|\(user)")
+        mediaCache = mediaCache.filter { !$0.key.hasPrefix(host + "|") }
+        lock.unlock()
+    }
+
+    /// 探测直出地址是否可用：返回 HTTP 状态码（200/206 表示能播，401/403 表示 token 不行）
+    func probe(url: URL, token: String) async -> Int {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        req.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+        req.setValue(token, forHTTPHeaderField: "Authorization")
+        req.setValue("FnShare/1.0 (iPhone; iOS)", forHTTPHeaderField: "User-Agent")
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            return (resp as? HTTPURLResponse)?.statusCode ?? -1
+        } catch {
+            return -1
+        }
+    }
+
     // MARK: - 目录遍历
 
     private struct Item {
