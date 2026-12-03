@@ -407,7 +407,7 @@ struct PlayerView: View {
 
     /// 常显的通道标签：让你一眼看到这片是从哪条路取流、什么解码
     private var channelBadge: String {
-        let tag = fnFallbackTag.isEmpty ? "共享 · 软解" : fnFallbackTag
+        let tag = fnFallbackTag.isEmpty ? "共享 · VLC 软解" : fnFallbackTag
         var extra = controller.stateText
         if extra == "播放中" || extra == "准备中" || extra.isEmpty { extra = "" }
         return extra.isEmpty ? tag : "\(tag) · \(extra)"
@@ -1198,11 +1198,11 @@ struct PlayerView: View {
             return
         }
         await MainActor.run {
-            fnFallbackTag = "直连硬解"
+            fnFallbackTag = "直连 · 硬解"
             controller.cacheFraction = nil
             controller.backend = .av
-            controller.fallbackHandler = { [self] in
-                openViaSMB(item: item, resume: resume, reason: "系统播放器打不开")
+            controller.fallbackHandler = { [self] err in
+                openViaSMB(item: item, resume: resume, reason: "系统播放器打不开：\(err)")
             }
             FnLocalProxy.shared.note("系统播放器直连（硬解）")
             controller.openHTTP(play, token: ok.token, size: ok.size)
@@ -1218,7 +1218,7 @@ struct PlayerView: View {
         guard let url = FnUtils.smbURL(server: server,
                                        path: item.path,
                                        password: model.password(for: server)) else { return }
-        fnFallbackTag = "共享 · 软解"
+        fnFallbackTag = "共享 · VLC 软解"
         controller.cacheFraction = nil
         controller.fallbackHandler = nil
         controller.backend = .vlc

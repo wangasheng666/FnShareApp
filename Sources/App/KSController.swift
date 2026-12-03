@@ -50,7 +50,7 @@ final class KSController: NSObject, ObservableObject {
     @Published var trackToken = 0
 
     var isUserSeeking = false
-    var fallbackHandler: (() -> Void)?
+    var fallbackHandler: ((String) -> Void)?
     /// 走本地缓存代理时，由代理直接给「已缓存到整片哪」的比例（比 statistics 准，也能看到预读窗口）
     var cacheFraction: (() -> Double)?
     private var usingHTTP = false
@@ -79,6 +79,12 @@ final class KSController: NSObject, ObservableObject {
     private var avLastTick: CFTimeInterval = 0
     private var avLastBufSec: Double = 0
     private var avLoader: FnDirectLoader?
+    private var avRetried = false
+    private var retryingAV = false
+    private var avURL: URL?
+    private var avToken: String = ""
+    private var avSize: Int64 = 0
+    private var avLastError: String = ""
 
     override init() {
         super.init()
@@ -100,6 +106,7 @@ final class KSController: NSObject, ObservableObject {
 
     func openHTTP(_ url: URL, token: String, size: Int64 = 0, autoplay: Bool = true) {
         if backend == .av {
+            avRetried = false
             openWithAV(url, token: token, size: size, autoplay: autoplay)
             return
         }
@@ -434,10 +441,25 @@ final class KSController: NSObject, ObservableObject {
         avLastTick = CACurrentMediaTime()
         avLastBufSec = 0
 
-        // 系统播放器自己不带鉴权头，这里换成自定义 scheme + 拦截器，替它加 Authorization
-        let pair = FnDirectLoader.makeAsset(remote: url, token: token)
-        avLoader = pair.1
-        let item = AVPlayerItem(asset: pair.0)
+        avURL = url
+        avToken = token
+        avSize = size
+
+        // 系统播放器自己不带鉴权头。
+        // 第一手：给 AVURLAsset 塞私有但稳定的 header 注入键，URL 保持原生 http（兼容性最好）
+        // 第二手：换成自定义 scheme + 拦截器，替它逐段加 Authorization（第一手失败才用）
+        let asset: AVURLAsset
+        if avRetried {
+            let pair = FnDirectLoader.makeAsset(remote: url, token: token)
+            asset = pair.0
+            avLoader = pair.1
+        } else {
+            var h: [String: String] = ["User-Agent": "FnShare/1.0 (iPhone; iOS)"]
+            if !token.isEmpty { h["Authorization"] = token }
+            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": h])
+            avLoader = nil
+        }
+        let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 25
         item.audioTimePitchAlgorithm = .timeDomain
         let p = AVPlayer(playerItem: item)
@@ -519,17 +541,37 @@ final class KSController: NSObject, ObservableObject {
     }
 
     private func avFailed(_ msg: String?) {
+        avLastError = msg ?? "未知原因"
         guard !avFallbackFired else { return }
         avFallbackFired = true
+        // 第一手（原生 http + header 注入键）失败，先换第二手（自定义 scheme 拦截器）再试一次，
+        // 两次都失败才退回 SMB，并把系统播放器给的真实原因带出去
+        if !avRetried, !retryingAV {
+            retryingAV = true
+            let u = avURL, t = avToken, s = avSize
+            teardownAV()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                guard let self else { return }
+                self.avRetried = true
+                self.retryingAV = false
+                guard let u else { self.avFailedToSMB(); return }
+                self.openWithAV(u, token: t, size: s, autoplay: true)
+            }
+            return
+        }
+        avFailedToSMB()
+    }
+
+    private func avFailedToSMB() {
         if let fb = fallbackHandler {
             fallbackHandler = nil
             errorText = nil
             stateText = "切换片源…"
             teardownAV()
-            fb()
+            fb(avLastError)
         } else {
             stateText = "播放失败"
-            errorText = msg ?? "打不开片源"
+            errorText = avLastError.isEmpty ? "打不开片源" : avLastError
         }
     }
 
@@ -595,7 +637,7 @@ extension KSController: VLCMediaPlayerDelegate {
                     self.usingHTTP = false
                     self.errorText = nil
                     self.stateText = "切换片源…"
-                    fb()
+                    fb("VLC 打不开直链")
                 } else {
                     self.stateText = "播放失败"
                     self.errorText = "打不开片源（网络或格式不支持），可点重试"
