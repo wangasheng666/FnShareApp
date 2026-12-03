@@ -1,5 +1,6 @@
 import SwiftUI
 import MobileVLCKit
+import QuartzCore
 
 // MARK: - VLC 控制层
 
@@ -16,6 +17,8 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published var buffered: Double = 0
 
     var isUserSeeking = false
+    /// 上一次往 UI 推时间的时间戳（限流用）
+    private var lastUIPush: CFTimeInterval = 0
 
     override init() {
         super.init()
@@ -24,11 +27,17 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     func open(_ url: URL, autoplay: Bool = true) {
         let media = VLCMedia(url: url)
-        // SMB 直连播放：给够缓存才不卡；clock-jitter/synchro=0 在 SMB 上反而更容易抖
-        media.addOption(":network-caching=2000")
-        media.addOption(":file-caching=2000")
+        // SMB 直连播放：缓存要够（防断流），但也不能过大，否则每次定位都要等很久才出画面
+        media.addOption(":network-caching=1200")
+        media.addOption(":file-caching=1200")
+        // 固定时钟：不跟系统时钟漂移较劲，局域网/SMB 上明显更顺，不会周期性一顿一顿
+        media.addOption(":clock-jitter=0")
+        media.addOption(":clock-synchro=0")
         // 开硬件解码（GPU），软解 4K/H.265 会明显卡顿
         media.addOption(":avcodec-hw=any")
+        // 解码跟不上时丢晚到的帧，而不是整体卡住等它（观感更平滑）
+        media.addOption(":drop-late-frames")
+        media.addOption(":skip-frames")
         media.addOption(":no-video-title-show")
         // 内嵌字幕用系统字体，避免中文变成一串方块
         media.addOption(":freetype-font=PingFang SC")
@@ -62,6 +71,20 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     func seek(_ p: Double) { player.position = Float(max(0, min(1, p))) }
 
+    /// 边拖边跟手：拖动过程中低频真跳（由调用方限流），画面才会跟着手指走
+    func scrubTo(_ p: Double) {
+        let t = Float(max(0, min(1, p)))
+        // 位置差别太小就不跳，省掉一次无意义的 SMB 重新读
+        if abs(t - player.position) > 0.0015 { player.position = t }
+    }
+
+    /// 松手后的最终定位：先跳到目标点，再微调一下让解码器重新出图
+    func seekFinal(_ p: Double) {
+        let t = Float(max(0, min(1, p)))
+        player.position = t
+        if !player.isPlaying { player.play() }
+    }
+
     func setRate(_ r: Float) { player.rate = r }
 
     func setAspect(_ ratio: String?) {
@@ -89,6 +112,12 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     func mediaPlayerTimeChanged(_ aNotification: Notification) {
+        // VLC 这个回调一秒能来十几次，每次都往 @Published 里塞会让整个播放页重算，画面就一顿一顿。
+        // 限流到 10Hz，且值没变就不发布。
+        let now = CACurrentMediaTime()
+        if now - lastUIPush < 0.1 { return }
+        lastUIPush = now
+
         let pos = Double(player.position)
         let cur = player.time.stringValue
         let len = player.media?.length.stringValue ?? "00:00"
@@ -97,12 +126,13 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             buf = Double((player.value(forKey: "bufferingLevel") as? NSNumber)?.floatValue ?? 0)
         }
         DispatchQueue.main.async {
-            if !self.isUserSeeking { self.position = pos }
-            self.currentText = cur
-            self.totalText = len
+            if !self.isUserSeeking, abs(pos - self.position) > 0.0005 { self.position = pos }
+            if self.currentText != cur { self.currentText = cur }
+            if self.totalText != len { self.totalText = len }
             // VLC 的 bufferingLevel 是 0–100 的百分比，有少数版本给 0–1
             let b = buf > 1.0 ? buf / 100.0 : buf
-            self.buffered = max(self.buffered, min(1, max(0, b)))
+            let nb = max(self.buffered, min(1, max(0, b)))
+            if nb - self.buffered > 0.002 { self.buffered = nb }
         }
     }
 
@@ -283,6 +313,10 @@ struct PlayerView: View {
     @State private var seekTarget: Double?
     /// 开始横向拖动时的位置
     @State private var seekStartPos: Double?
+    /// 上一次「边拖边跳」的时间（限流 6Hz）
+    @State private var lastScrubSeek: CFTimeInterval = 0
+    /// 底栏滑条是否正在拖动
+    @State private var sliderEditing = false
     /// 长按倍速：真的按住多久倍速多久，松手才恢复
     @State private var boosting = false
     @State private var longPressTimer: Timer?
@@ -453,10 +487,22 @@ struct PlayerView: View {
                     // 横向滑动 = 快进 / 快退（全宽约 4 分钟）
                     let dur = controller.durationSeconds()
                     guard dur > 1 else { return }
-                    if seekStartPos == nil { seekStartPos = Double(controller.player.position) }
+                    if seekStartPos == nil {
+                        seekStartPos = Double(controller.player.position)
+                        // 一开始拖就标记为「用户在定位」，进度条别跟播放头抢
+                        controller.isUserSeeking = true
+                    }
                     let base = seekStartPos ?? 0
                     let delta = Double(w) / Double(max(1, UIScreen.main.bounds.width)) * 240.0
-                    seekTarget = min(1, max(0, base + delta / dur))
+                    let t = min(1, max(0, base + delta / dur))
+                    seekTarget = t
+                    seekValue = t
+                    // 跟手预览：最多 6Hz 真跳一次，画面跟着手指走又不至于把 SMB 拖死
+                    let now = CACurrentMediaTime()
+                    if now - lastScrubSeek > 0.16 {
+                        lastScrubSeek = now
+                        controller.scrubTo(t)
+                    }
                 } else if !showControls {
                     dragOffset = CGSize(width: 0, height: h * 0.35)
                 }
@@ -473,12 +519,21 @@ struct PlayerView: View {
                 let w = v.translation.width
                 let moved = max(abs(h), abs(w)) > 12
 
-                // 横向快进：松手才真正跳过去
+                // 拖了但没形成定位（比如时长还没解析出来），把定位标记清掉，进度条恢复跟随
+                if seekTarget == nil, controller.isUserSeeking {
+                    controller.isUserSeeking = false
+                    seekStartPos = nil
+                }
+
+                // 横向快进：松手做最终精确定位
                 if let t = seekTarget {
-                    controller.seek(t)
+                    controller.seekFinal(t)
                     seekValue = t
                     seekTarget = nil
                     seekStartPos = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                        controller.isUserSeeking = false
+                    }
                     return
                 }
 
@@ -625,10 +680,20 @@ struct PlayerView: View {
                     .padding(.horizontal, 14)
 
                     Slider(value: $seekValue, in: 0...1, onEditingChanged: { editing in
+                        sliderEditing = editing
                         controller.isUserSeeking = editing
-                        if !editing { controller.seek(seekValue) }
+                        if !editing { controller.seekFinal(seekValue) }
                     })
                     .tint(.white)
+                    .onChange(of: seekValue) { _, v in
+                        // 拖滑条时也跟手出画面（限流，别把 SMB 拖垮）
+                        guard sliderEditing else { return }
+                        let now = CACurrentMediaTime()
+                        if now - lastScrubSeek > 0.16 {
+                            lastScrubSeek = now
+                            controller.scrubTo(v)
+                        }
+                    }
                 }
                 Text(controller.totalText)
                     .font(.system(size: 11)).monospacedDigit()
