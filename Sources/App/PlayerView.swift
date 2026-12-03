@@ -890,6 +890,16 @@ struct PlayerView: View {
             toggleRow("硬件解码", isOn: $hwDecode)
             toggleRow("长按倍速", isOn: $longPressBoost)
 
+            // 实时缓存状态（能直接看出到底有没有在下载）
+            TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+                Text(FnLocalProxy.shared.statusText)
+                    .font(.system(size: 11, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.55))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 4)
+            }
+
             Button {
                 panel = .none
                 reopenCurrent()

@@ -1,17 +1,9 @@
 import Foundation
 import Network
 
-/// 本地缓存代理（飞牛 HTTP 直出 + 以播放位置为起点的滚动预读窗口）。
-///
-/// 行为：
-/// 1. VLC 播 `http://127.0.0.1:<port>/m/<key>`，这个地址由本机代理提供；
-/// 2. 代理收到 VLC 的 `Range: bytes=A-` 请求，就从 A 开始向 NAS 顺序读，边读边写进沙盒缓存文件，
-///    同时把读到的数据回给 VLC。所以「缓存条从白点往前长」，拖动进度条后是**从新位置重新开始**，
-///    不会从文件头重下；
-/// 3. 预读不跟着 VLC 停下来：VLC 断开后代理继续往前读（最多 aheadLimit 字节），
-///    播放头前面始终有一段已经落在本地磁盘的数据；
-/// 4. 后续请求若落在已缓存区间，直接从缓存文件回，不再走 NAS（本地秒开）；
-/// 5. 退出播放页时 `stop()` 把缓存文件删掉，不占空间。
+/// 本地缓存代理（飞牛 HTTP 直出 + 独立下载线程 + 多段区间缓存）。
+/// 与飞牛/夸克播放器同一思路：独立下载线程把播放头前方的数据灌进沙盒缓存文件，
+/// 区间表记录已下载段（永久保留），VLC 请求命中区间就直接读本地，未命中就从播放头重新下。
 final class FnLocalProxy {
 
     static let shared = FnLocalProxy()
@@ -23,23 +15,21 @@ final class FnLocalProxy {
         let total: Int64
     }
 
-    /// 每次回给 VLC 的最大块（太小请求太频繁，太大起播等待变长）
-    static let block: Int64 = 4 * 1024 * 1024
-    /// 播放头前方最多预读到多少字节
-    static let aheadLimit: Int64 = 320 * 1024 * 1024
+    static let block: Int64 = 2 * 1024 * 1024
+    static let chunk: Int64 = 8 * 1024 * 1024
+    static let ahead: Int64 = 600 * 1024 * 1024
+    static let workers = 3
 
     fileprivate let queue = DispatchQueue(label: "fn.localproxy")
     fileprivate var routes: [String: Route] = [:]
     private var listener: NWListener?
     private var port: Int = 0
 
-    /// 当前窗口已缓存到的位置（相对整片的 0–1），给进度条灰条用
     private(set) var cachedFraction: Double = 0
+    private(set) var statusText = "未启用"
 
-    fileprivate var activeKey: String?
-    fileprivate var activeWindow: CacheWindow?
-
-    // MARK: - 启停
+    fileprivate var cache: MediaCache?
+    private var cacheKey: String?
 
     func start(host: String, token: String, guid: String, total: Int64) async -> URL? {
         await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
@@ -56,43 +46,41 @@ final class FnLocalProxy {
         }
     }
 
-    /// 精确通知灰条变化（预读每推进一块就刷一次）
-    fileprivate func refreshFraction() {
-        guard let w = activeWindow else { return }
-        cachedFraction = w.fraction
-    }
-
     func stop() {
         queue.async {
             self.listener?.cancel()
             self.listener = nil
             self.port = 0
             self.routes.removeAll()
-            self.activeWindow?.teardown(deleteFile: true)
-            self.activeWindow = nil
-            self.activeKey = nil
+            self.cache?.shutdown(delete: true)
+            self.cache = nil
+            self.cacheKey = nil
             self.cachedFraction = 0
+            self.statusText = "未启用"
         }
     }
 
-    // MARK: - 缓存窗口
-
-    /// 取（必要时新建 / 重定位）当前缓存窗口。a 不在已缓存区间就从 a 重新开始读
-    fileprivate func window(key: String, route: Route, from a: Int64) -> CacheWindow {
-        if let w = activeWindow, activeKey == key, w.pending(a) {
-            w.touch()
-            return w
+    fileprivate func ensure(route: Route, key: String, at a: Int64) -> MediaCache {
+        if let c = cache, cacheKey == key {
+            c.touchPlayhead(a)
+            refresh()
+            return c
         }
-        activeWindow?.teardown(deleteFile: true)
-        let w = CacheWindow(key: key, route: route)
-        w.startReader(from: a)
-        activeWindow = w
-        activeKey = key
-        cachedFraction = w.fraction
-        return w
+        cache?.shutdown(delete: true)
+        let c = MediaCache(key: key, route: route)
+        c.openFile()
+        cache = c
+        cacheKey = key
+        c.touchPlayhead(a)
+        refresh()
+        return c
     }
 
-    // MARK: - 监听
+    fileprivate func refresh() {
+        guard let c = cache else { return }
+        cachedFraction = c.fraction
+        statusText = c.status
+    }
 
     private final class BootState { var settled = false }
 
@@ -141,36 +129,51 @@ final class FnLocalProxy {
     }
 }
 
-// MARK: - 一个缓存窗口：从 start 开始顺序读 NAS，写本地文件
+fileprivate final class Fetch {
+    let start: Int64
+    let len: Int64
+    var written: Int64 = 0
+    var conn: NWConnection?
+    var headDone = false
+    var headBuf = Data()
+    var finished = false
 
-fileprivate final class CacheWindow {
+    init(start: Int64, len: Int64) {
+        self.start = start
+        self.len = len
+    }
+}
+
+fileprivate final class MediaCache {
 
     let key: String
     let route: FnLocalProxy.Route
     let fileURL: URL
     private var writeHandle: FileHandle?
     private var readHandle: FileHandle?
-    /// 窗口起点（字节）
-    private(set) var start: Int64 = 0
-    /// 从 start 开始已经写进文件的字节数
-    private(set) var filled: Int64 = 0
-    private(set) var eof = false
 
-    private var reader: NWConnection?
-    private var headDone = false
-    private var headBuf = Data()
-    private var lastTouch = Date()
+    private(set) var segments: [Range<Int64>] = []
+    private(set) var playhead: Int64 = 0
+    private var fetchPos: Int64 = 0
+    private var eof = false
+    private var fetches: [Fetch] = []
 
-    /// 已缓存到整片的哪个位置（0–1）
+    private var hits = 0
+    private var misses = 0
+
+    var maxCachedEnd: Int64 { segments.map(\.upperBound).max() ?? 0 }
+
     var fraction: Double {
         guard route.total > 0 else { return 0 }
-        return min(1, Double(start + filled) / Double(route.total))
+        return min(1, Double(maxCachedEnd) / Double(route.total))
     }
 
-    private var aheadLimit: Int64 {
-        // 总大小未知时按默认上限走，否则窗口会是 0 字节、一个字节都读不进来
-        if route.total <= 0 { return FnLocalProxy.aheadLimit }
-        return min(FnLocalProxy.aheadLimit, max(0, route.total - start))
+    var status: String {
+        let mb = { (v: Int64) -> String in String(format: "%.0f", Double(v) / 1048576.0) }
+        let total = route.total > 0 ? mb(route.total) : "?"
+        let req = hits + misses
+        let rate = req > 0 ? Int(Double(hits) / Double(req) * 100) : 0
+        return "缓存 \(mb(maxCachedEnd))MB / \(total)MB · 命中 \(rate)% · 并发 \(fetches.count)"
     }
 
     init(key: String, route: FnLocalProxy.Route) {
@@ -182,145 +185,178 @@ fileprivate final class CacheWindow {
         self.fileURL = dir.appendingPathComponent("\(key).cache")
     }
 
-    func touch() { lastTouch = Date() }
-
-    /// a 是否落在已缓存区间内（可读）
-    func covers(_ a: Int64) -> Bool {
-        a >= start && a < start + filled
-    }
-
-    /// a 是否落在窗口里（含正被预读填进来的尾部），顺序播放时不要重置窗口
-    func pending(_ a: Int64) -> Bool {
-        a >= start && a <= start + filled
-    }
-
-    // MARK: 起预读
-
-    func startReader(from a: Int64) {
-        stopReader()
+    func openFile() {
         try? FileManager.default.removeItem(at: fileURL)
         FileManager.default.createFile(atPath: fileURL.path, contents: nil)
-        writeHandle = try? FileHandle(forWritingTo: fileURL)
-        readHandle = nil
-        start = a
-        filled = 0
-        eof = false
-        headDone = false
-        headBuf = Data()
-        touch()
+        writeHandle = try? FileHandle(forUpdating: fileURL)
+        readHandle = try? FileHandle(forReadingFrom: fileURL)
+    }
 
+    func shutdown(delete: Bool) {
+        fetches.forEach { $0.conn?.cancel() }
+        fetches.removeAll()
+        try? writeHandle?.close()
+        try? readHandle?.close()
+        writeHandle = nil
+        readHandle = nil
+        if delete { try? FileManager.default.removeItem(at: fileURL) }
+    }
+
+    func touchPlayhead(_ a: Int64) {
+        playhead = a
+        if !covered(a) { fetchPos = a }
+        pump()
+    }
+
+    private func covered(_ a: Int64) -> Bool {
+        segments.contains { $0.contains(a) }
+    }
+
+    private func pump() {
+        guard writeHandle != nil else { return }
+        let limit: Int64 = route.total > 0
+            ? min(route.total, playhead + FnLocalProxy.ahead)
+            : playhead + FnLocalProxy.ahead
+        while fetches.count < FnLocalProxy.workers, fetchPos < limit, !eof {
+            if let seg = segments.first(where: { $0.contains(fetchPos) }) {
+                fetchPos = seg.upperBound
+                continue
+            }
+            startFetch(at: fetchPos, len: FnLocalProxy.chunk)
+            fetchPos += FnLocalProxy.chunk
+        }
+    }
+
+    private func startFetch(at s: Int64, len: Int64) {
         guard let port = NWEndpoint.Port(rawValue: 5666) else { return }
+        var realLen = len
+        if route.total > 0 { realLen = min(len, max(1, route.total - s)) }
+
+        let f = Fetch(start: s, len: realLen)
+        fetches.append(f)
+
         let conn = NWConnection(host: NWEndpoint.Host(route.host), port: port, using: .tcp)
-        reader = conn
+        f.conn = conn
         var req = "GET /v/api/v1/media/range/\(route.guid) HTTP/1.1\r\n"
         req += "Host: \(route.host):5666\r\n"
         req += "Authorization: \(route.token)\r\n"
         req += "User-Agent: FnShare/1.0 (iPhone; iOS)\r\n"
         req += "Accept: */*\r\n"
-        req += "Range: bytes=\(a)-\r\n"
+        req += "Range: bytes=\(s)-\(s + realLen - 1)\r\n"
         req += "Connection: close\r\n\r\n"
 
-        conn.stateUpdateHandler = { [weak self] s in
+        conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
-            switch s {
+            switch state {
             case .ready:
                 conn.send(content: Data(req.utf8), completion: .contentProcessed { err in
-                    if err != nil { self.eof = true; self.stopReader() } else { self.readMore() }
+                    if err != nil { self.finishFetch(f) } else { self.readFetch(f) }
                 })
             case .failed, .cancelled:
-                self.eof = true
+                self.finishFetch(f)
             default: break
             }
         }
         conn.start(queue: FnLocalProxy.shared.queue)
     }
 
-    func stopReader() {
-        reader?.cancel()
-        reader = nil
-    }
-
-    func teardown(deleteFile: Bool) {
-        stopReader()
-        try? writeHandle?.close()
-        try? readHandle?.close()
-        writeHandle = nil
-        readHandle = nil
-        if deleteFile { try? FileManager.default.removeItem(at: fileURL) }
-    }
-
-    // MARK: 读 NAS 并写盘
-
-    private func readMore() {
-        guard let reader else { return }
-        if filled >= aheadLimit { stopReader(); return }
-
-        reader.receive(minimumIncompleteLength: 1, maximumLength: 128 * 1024) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
+    private func readFetch(_ f: Fetch) {
+        guard let conn = f.conn, !f.finished else { return }
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 128 * 1024) { [weak self] data, _, isComplete, error in
+            guard let self, !f.finished else { return }
             if let d = data, !d.isEmpty {
-                if self.headDone {
-                    self.append(d)
+                if f.headDone {
+                    self.append(f, d)
                 } else {
-                    self.headBuf.append(d)
-                    if let sep = self.headBuf.range(of: Data([13, 10, 13, 10])) {
-                        let head = self.headBuf.subdata(in: 0..<sep.lowerBound)
-                        let body = self.headBuf.subdata(in: sep.upperBound..<self.headBuf.count)
-                        self.headBuf.removeAll()
-                        let text = String(decoding: head, as: UTF8.self)
-                        // 401/403/404 之类直接停，交给上层回退 SMB
-                        if !(text.hasPrefix("HTTP/1.1 206") || text.hasPrefix("HTTP/1.1 200")
-                             || text.hasPrefix("HTTP/1.0 206") || text.hasPrefix("HTTP/1.0 200")) {
-                            self.eof = true
-                            self.stopReader()
+                    f.headBuf.append(d)
+                    if let sep = f.headBuf.range(of: Data([13, 10, 13, 10])) {
+                        let head = f.headBuf.subdata(in: 0..<sep.lowerBound)
+                        let body = f.headBuf.subdata(in: sep.upperBound..<f.headBuf.count)
+                        f.headBuf.removeAll()
+                        let txt = String(decoding: head, as: UTF8.self)
+                        guard txt.hasPrefix("HTTP/1.1 206") || txt.hasPrefix("HTTP/1.1 200")
+                                || txt.hasPrefix("HTTP/1.0 206") || txt.hasPrefix("HTTP/1.0 200") else {
+                            self.finishFetch(f)
                             return
                         }
-                        self.headDone = true
-                        if !body.isEmpty { self.append(body) }
-                    } else if self.headBuf.count > 32 * 1024 {
-                        self.eof = true
-                        self.stopReader()
+                        f.headDone = true
+                        if !body.isEmpty { self.append(f, body) }
+                    } else if f.headBuf.count > 32 * 1024 {
+                        self.finishFetch(f)
                         return
                     }
                 }
             }
-            if isComplete || error != nil {
-                self.eof = true
-                self.stopReader()
-                return
-            }
-            if self.filled >= self.aheadLimit { self.stopReader(); return }
-            self.readMore()
+            if isComplete || error != nil { self.finishFetch(f); return }
+            if f.written >= f.len { self.finishFetch(f); return }
+            self.readFetch(f)
         }
     }
 
-    private func append(_ d: Data) {
-        let room = aheadLimit - filled
-        guard room > 0 else { stopReader(); return }
-        let chunk = d.count > Int(room) ? d.prefix(Int(room)) : d
-        writeHandle?.write(Data(chunk))
-        filled += Int64(chunk.count)
-        FnLocalProxy.shared.refreshFraction()
-        if filled >= aheadLimit { stopReader() }
+    private func append(_ f: Fetch, _ d: Data) {
+        guard let wh = writeHandle else { return }
+        var data = d
+        let room = f.len - f.written
+        if room <= 0 { return }
+        if Int64(data.count) > room { data = data.prefix(Int(room)) }
+        let at = f.start + f.written
+        do {
+            try wh.seek(toOffset: UInt64(at))
+            wh.write(data)
+        } catch {
+            finishFetch(f)
+            return
+        }
+        f.written += Int64(data.count)
+        addSegment(at..<(at + Int64(data.count)))
+        FnLocalProxy.shared.refresh()
+        if f.written >= f.len { finishFetch(f) }
     }
 
-    // MARK: 从缓存文件里取数据
+    private func finishFetch(_ f: Fetch) {
+        guard !f.finished else { return }
+        f.finished = true
+        f.conn?.cancel()
+        fetches.removeAll { $0 === f }
+        if route.total > 0, maxCachedEnd >= route.total { eof = true }
+        FnLocalProxy.shared.refresh()
+        pump()
+    }
 
-    func readBlock(from a: Int64, max len: Int64) -> Data? {
-        guard covers(a) else { return nil }
-        let rel = a - start
-        if readHandle == nil { readHandle = try? FileHandle(forReadingFrom: fileURL) }
-        guard let rh = readHandle else { return nil }
-        let available = filled - rel
+    private func addSegment(_ r: Range<Int64>) {
+        guard !r.isEmpty else { return }
+        segments.append(r)
+        segments.sort { $0.lowerBound < $1.lowerBound }
+        var merged: [Range<Int64>] = []
+        for s in segments {
+            if let last = merged.last, s.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, s.upperBound)
+            } else {
+                merged.append(s)
+            }
+        }
+        segments = merged
+    }
+
+    func read(at a: Int64, want: Int64) -> Data? {
+        guard let seg = segments.first(where: { $0.contains(a) }), seg.upperBound > a else {
+            misses += 1
+            return nil
+        }
+        let len = min(want, seg.upperBound - a)
+        guard len > 0, let rh = readHandle else { misses += 1; return nil }
         do {
-            try rh.seek(toOffset: UInt64(rel))
-            return rh.readData(ofLength: Int(min(len, available)))
+            try rh.seek(toOffset: UInt64(a))
+            let d = rh.readData(ofLength: Int(len))
+            if d.isEmpty { misses += 1; return nil }
+            hits += 1
+            return d
         } catch {
+            misses += 1
             return nil
         }
     }
 }
-
-// MARK: - 单条 VLC 连接：解析 Range → 等窗口填够 → 从本地缓存回一块
 
 private final class ProxyConnection {
 
@@ -372,7 +408,6 @@ private final class ProxyConnection {
             return
         }
 
-        // Range: bytes=A- / bytes=A-B，没有就当成从头
         var a: Int64 = 0
         var end: Int64 = -1
         if let rl = lines.first(where: { $0.lowercased().hasPrefix("range:") }) {
@@ -386,6 +421,7 @@ private final class ProxyConnection {
             }
         }
         let want = (end > 0 && end >= a) ? min(end - a + 1, FnLocalProxy.block) : FnLocalProxy.block
+
         if method == "HEAD" {
             sendHead(from: a, want: want, total: route.total)
             return
@@ -393,16 +429,13 @@ private final class ProxyConnection {
         serve(route: route, key: k, from: a, want: want)
     }
 
-    /// VLC 有时先发 HEAD 探长度，只回头、不回 body
     private func sendHead(from a: Int64, want: Int64, total: Int64) {
         let remaining = total > 0 ? max(0, total - a) : want
         let len = min(want, remaining)
         var head = "HTTP/1.1 206 Partial Content\r\n"
         head += "Content-Type: application/octet-stream\r\n"
         head += "Content-Length: \(len)\r\n"
-        if total > 0 {
-            head += "Content-Range: bytes \(a)-\(a + max(0, len - 1))/\(total)\r\n"
-        }
+        if total > 0 { head += "Content-Range: bytes \(a)-\(a + max(0, len - 1))/\(total)\r\n" }
         head += "Accept-Ranges: bytes\r\n"
         head += "Connection: close\r\n\r\n"
         closing = true
@@ -411,28 +444,21 @@ private final class ProxyConnection {
         })
     }
 
-    /// 等窗口把 [a, a+want) 填够，再从缓存文件回一块（206）
     private func serve(route: FnLocalProxy.Route, key: String, from a: Int64, want: Int64, tries: Int = 0) {
         if route.total > 0 && a >= route.total {
             sendPlain(status: "416 Range Not Satisfiable", text: "eof")
             return
         }
-        let w = proxy.window(key: key, route: route, from: a)
-        let filledTo = w.start + w.filled
-        let needTo = (route.total > 0) ? min(a + want, route.total) : a + want
-
-        if filledTo >= needTo || (w.eof && filledTo > a) {
-            guard let data = w.readBlock(from: a, max: min(want, max(1, filledTo - a))) else {
-                if tries > 2 { sendPlain(status: "503 Service Unavailable", text: "window moved"); return }
-                serve(route: route, key: key, from: a, want: want, tries: tries + 1)
-                return
-            }
+        let c = proxy.ensure(route: route, key: key, at: a)
+        if let data = c.read(at: a, want: want) {
             sendData(data, from: a, total: route.total)
             return
         }
-        // 还没填够：等预读追上（50ms 一次，最多 8 秒）
-        guard tries < 160 else { sendPlain(status: "504 Gateway Timeout", text: "preload slow"); return }
-        queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+        guard tries < 320 else {
+            sendPlain(status: "504 Gateway Timeout", text: "download slow")
+            return
+        }
+        queue.asyncAfter(deadline: .now() + 0.025) { [weak self] in
             self?.serve(route: route, key: key, from: a, want: want, tries: tries + 1)
         }
     }
@@ -467,4 +493,3 @@ private final class ProxyConnection {
         client.cancel()
     }
 }
-
