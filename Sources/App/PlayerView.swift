@@ -1,10 +1,23 @@
 import SwiftUI
 import UIKit
 import QuartzCore
+import AVKit
 // MARK: - 播放器界面
 
 enum PlayerPanel: Equatable {
-    case none, audio, subtitle, quality, settings, episodes
+    case none, audio, subtitle, quality, settings, episodes, speed
+}
+
+/// 投屏按钮：直接上系统的 AirPlay 选设备面板，点了真能投到支持的电视/盒子
+struct AirPlayButton: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let v = AVRoutePickerView()
+        v.tintColor = .white
+        v.activeTintColor = .white
+        v.prioritizesVideoDevices = true
+        return v
+    }
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }
 
 struct PlayerView: View {
@@ -68,6 +81,8 @@ struct PlayerView: View {
     @State private var dlSpeed: String = ""
     /// 上下滑动切集时画面的跟手位移
     @State private var dragOffset: CGSize = .zero
+    /// 铺满画面（点顶栏那个「全屏」按钮切换原始比例 / 铺满）
+    @State private var fillScreen = false
 
     init(server: ServerConfig, episodes: [FileItem], startIndex: Int) {
         self.server = server
@@ -99,7 +114,7 @@ struct PlayerView: View {
                         .background(Color.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .shadow(color: .black, radius: 2, x: 1, y: 1)
                         .padding(.horizontal, 24)
-                        .padding(.bottom, showControls ? 150 : 60)
+                        .padding(.bottom, showControls ? 110 : 50)
                 }
                 .allowsHitTesting(false)
             }
@@ -111,30 +126,32 @@ struct PlayerView: View {
                 .gesture(playGesture)
 
             if showControls && !locked {
-                leftRail
                 VStack(spacing: 0) {
                     topBar
                     if panel != .none { panelArea }
                     Spacer()
                     bottomBar
                 }
+                sideLock
             }
 
             if locked && lockButtonVisible {
-                VStack {
+                HStack {
                     Spacer()
                     Button {
                         locked = false
                         lockButtonVisible = false
                         showControls = true
                     } label: {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 16))
-                            .foregroundStyle(.white)
-                            .padding(12)
-                            .background(.black.opacity(0.5), in: Circle())
+                        ZStack {
+                            Circle().fill(Color.black.opacity(0.55)).frame(width: 44, height: 44)
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 18))
+                                .foregroundStyle(.white)
+                        }
                     }
-                    .padding(.bottom, 40)
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 14)
                 }
             }
 
@@ -389,174 +406,203 @@ struct PlayerView: View {
     // MARK: 顶栏
 
     private var topBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 2) {
             Button { close() } label: {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 20, weight: .semibold))
+                Image(systemName: "arrow.left")
+                    .font(.system(size: 19, weight: .regular))
                     .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(current?.name ?? "—")
-                    .font(.system(size: 15, weight: .medium))
+            Text(current?.name ?? "—")
+                .font(.system(size: 17, weight: .regular))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 8)
+
+            // 投屏（AirPlay 真实选设备）
+            AirPlayButton()
+                .frame(width: 34, height: 34)
+
+            // 原始比例 / 铺满
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { fillScreen.toggle() }
+                controller.setAspect(fillScreen ? "-1" : nil)
+                model.toast(fillScreen ? "铺满画面" : "原始比例")
+            } label: {
+                Image(systemName: fillScreen
+                      ? "arrow.down.right.and.arrow.up.left"
+                      : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(.white)
-                    .lineLimit(1)
-                Text("第 \(index + 1) / \(episodes.count) 集")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.6))
+                    .frame(width: 38, height: 40)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
-            Spacer()
-
-            Button { panel = (panel == .episodes ? .none : .episodes) } label: {
-                Image(systemName: "list.bullet")
-                    .font(.system(size: 17))
+            // 更多（播放设置 / 下载 / 硬解…）
+            Button { panel = (panel == .settings ? .none : .settings) } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 19, weight: .medium))
                     .foregroundStyle(.white)
-                    .frame(width: 36, height: 36)
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 6)
+        .padding(.horizontal, 6)
+        .padding(.top, 4)
         .background(
-            LinearGradient(colors: [.black.opacity(0.72), .clear], startPoint: .top, endPoint: .bottom)
+            LinearGradient(colors: [.black.opacity(0.62), .clear], startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
         )
     }
 
-    // MARK: 左侧竖排
-
-    private var leftRail: some View {
-        VStack(spacing: 14) {
-            railButton(icon: "bolt.fill", title: "流畅播") {
-                model.toast("已切到流畅模式，重新进入播放器生效")
-            }
-            railButton(icon: "lock.fill", title: "锁屏") {
+    /// 画面右侧居中的那颗「锁」
+    private var sideLock: some View {
+        HStack {
+            Spacer()
+            Button {
                 withAnimation(.easeInOut(duration: 0.18)) {
                     locked = true
                     showControls = false
-                    // 锁上后锁按钮一起隐藏，点画面才会再出现
                     lockButtonVisible = false
                 }
+            } label: {
+                ZStack {
+                    Circle().fill(Color.black.opacity(0.55)).frame(width: 44, height: 44)
+                    Image(systemName: "lock.open.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(.white)
+                }
             }
-            railButton(icon: "arrow.down.circle", title: downloading ? "下载中" : "下载") {
-                downloadCurrent()
-            }
-            Spacer()
+            .buttonStyle(.plain)
+            .padding(.trailing, 14)
         }
-        .padding(.top, 70)
-        .padding(.leading, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .allowsHitTesting(showControls)
-    }
-
-    private func railButton(icon: String, title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 3) {
-                Image(systemName: icon).font(.system(size: 16))
-                Text(title).font(.system(size: 10))
-            }
-            .foregroundStyle(.white.opacity(0.92))
-            .frame(width: 46, height: 46)
-            .background(.black.opacity(0.34), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(.plain)
     }
 
     // MARK: 底栏
 
     private var bottomBar: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Text(controller.currentText)
-                    .font(.system(size: 11)).monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.85))
-                VStack(spacing: 2) {
-                    // 已缓存进度（灰色那条）
-                    GeometryReader { g in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(Color.white.opacity(0.16))
-                            Capsule().fill(Color.white.opacity(0.45))
-                                .frame(width: max(0, g.size.width * controller.buffered))
-                        }
-                    }
-                    .frame(height: 3)
-                    .padding(.horizontal, 14)
+                Text(unifiedTime)
+                    .font(.system(size: 13, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineLimit(1)
+                    .fixedSize()
 
-                    Slider(value: $seekValue, in: 0...1, onEditingChanged: { editing in
-                        sliderEditing = editing
-                        controller.isUserSeeking = editing
-                        if !editing { controller.seekFinal(seekValue) }
-                    })
-                    .tint(.white)
-                    .onChange(of: seekValue) { _, v in
-                        // 拖滑条时也跟手出画面（限流，别把 SMB 拖垮）
-                        guard sliderEditing else { return }
-                        let now = CACurrentMediaTime()
-                        if now - lastScrubSeek > 0.16 {
-                            lastScrubSeek = now
-                            controller.scrubTo(v)
-                        }
-                    }
-                }
-                Text(controller.totalText)
-                    .font(.system(size: 11)).monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.85))
-            }
+                blueProgressBar
 
-            HStack(spacing: 0) {
-                Button { play(at: index - 1) } label: {
-                    Image(systemName: "backward.end.fill").font(.system(size: 18))
-                }
-                .disabled(index <= 0)
-                .opacity(index <= 0 ? 0.4 : 1)
-                .frame(width: 54)
-
-                Button { controller.toggle() } label: {
-                    Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 26))
-                        .frame(width: 64, height: 44)
-                }
-                .frame(width: 64)
-
-                Button { play(at: index + 1) } label: {
-                    Image(systemName: "forward.end.fill").font(.system(size: 18))
-                }
-                .disabled(index >= episodes.count - 1)
-                .opacity(index >= episodes.count - 1 ? 0.4 : 1)
-                .frame(width: 54)
-
-                Spacer(minLength: 4)
-
-                textItem(currentLanguageLabel.isEmpty ? "语言" : currentLanguageLabel) { panel = .audio }
-                textItem(rate == 1 ? "倍速" : "\(fmtRate(rate))x") { cycleRate() }
-                textItem("字幕") { panel = .subtitle }
-                textItem(quality) { panel = .quality }
-                Button { panel = .settings } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 16))
+                Button { panel = (panel == .episodes ? .none : .episodes) } label: {
+                    Image(systemName: "list.bullet.rectangle")
+                        .font(.system(size: 17))
                         .foregroundStyle(.white.opacity(0.92))
-                        .frame(width: 32, height: 32)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
-            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+
+            HStack(spacing: 0) {
+                Button { controller.toggle() } label: {
+                    Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 26))
+                        .foregroundStyle(.white)
+                        .frame(width: 46, height: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 8)
+
+                textItem(rate == 1 ? "1X" : "\(fmtRate(rate))X") { panel = .speed }
+                textItem("音频") { panel = .audio }
+                textItem("字幕") { panel = .subtitle }
+                textItem("原画") { panel = .quality }
+            }
+            .padding(.horizontal, 14)
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 22)
-        .background(LinearGradient(colors: [.clear, .black.opacity(0.86)], startPoint: .top, endPoint: .bottom))
+        .padding(.top, 6)
+        .padding(.bottom, 10)
+        .background(
+            LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom)
+                .allowsHitTesting(false)
+        )
+    }
+
+    /// 飞牛那种细长蓝条：底色是总时长，浅色是已缓存，蓝条是播放进度，白点是播放头
+    private var blueProgressBar: some View {
+        GeometryReader { geo in
+            let w = max(1, geo.size.width)
+            let x = max(0, min(w, w * seekValue))
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.22)).frame(height: 3)
+                Capsule().fill(Color.white.opacity(0.5))
+                    .frame(width: max(0, w * controller.buffered), height: 3)
+                Capsule().fill(FnColor.blue)
+                    .frame(width: x, height: 3)
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 14, height: 14)
+                    .offset(x: max(0, min(w - 14, x - 7)))
+            }
+            .frame(height: 16)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { v in
+                        let p = max(0, min(1, v.location.x / w))
+                        sliderEditing = true
+                        controller.isUserSeeking = true
+                        seekValue = p
+                        // 跟手：最多 6Hz 真跳一次，画面跟着手指走又不把 SMB 拖死
+                        let now = CACurrentMediaTime()
+                        if now - lastScrubSeek > 0.16 {
+                            lastScrubSeek = now
+                            controller.scrubTo(p)
+                        }
+                    }
+                    .onEnded { v in
+                        let p = max(0, min(1, v.location.x / w))
+                        seekValue = p
+                        controller.seekFinal(p)
+                        sliderEditing = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                            controller.isUserSeeking = false
+                        }
+                    }
+            )
+        }
+        .frame(height: 16)
+    }
+
+    /// 播放器里统一用 时:分:秒，和飞牛一样显示成 00:28:26/01:50:00
+    private func hms(_ t: String) -> String {
+        let parts = t.split(separator: ":")
+        if parts.count == 2 { return "00:\(t)" }
+        if parts.count == 1 { return "00:00:\(t)" }
+        return t
+    }
+
+    private var unifiedTime: String {
+        "\(hms(controller.currentText))/\(hms(controller.totalText))"
     }
 
     private func textItem(_ t: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(t)
-                .font(.system(size: 13))
-                .foregroundStyle(.white.opacity(0.92))
-                .padding(.horizontal, 7)
-                .frame(height: 32)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.white.opacity(0.95))
+                .padding(.horizontal, 10)
+                .frame(height: 40)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -605,6 +651,7 @@ struct PlayerView: View {
                 case .quality: qualityPanel
                 case .settings: settingsPanel
                 case .episodes: episodesPanel
+                case .speed: speedPanel
                 case .none: EmptyView()
                 }
             }
@@ -617,14 +664,37 @@ struct PlayerView: View {
 
     private var panelTitle: String {
         switch panel {
-        case .audio: return "请选择当前视频"
+        case .audio: return "音频"
         case .subtitle: return "字幕"
-        case .quality: return "画质与音效"
+        case .quality: return "画质"
         case .settings: return "播放设置"
         case .episodes: return "选集"
+        case .speed: return "倍速"
         case .none: return ""
         }
     }
+
+    /// 倍速面板：1X / 1.25X / 1.5X / 2X …（和飞牛一样点 1X 弹出）
+    private var speedPanel: some View {
+        VStack(spacing: 0) {
+            ForEach(speedOptions, id: \.self) { r in
+                panelRow(text: r == 1 ? "1X（正常）" : "\(fmtRate(r))X", active: rate == r) {
+                    rate = r
+                    controller.setRate(r)
+                    panel = .none
+                    model.toast("\(fmtRate(r)) 倍速")
+                }
+            }
+            Text("长按画面可以临时 2 倍速，松开恢复")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.45))
+                .padding(.horizontal, 14)
+                .padding(.top, 6)
+        }
+        .padding(.bottom, 8)
+    }
+
+    private let speedOptions: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 2, 3]
 
     private var audioPanel: some View {
         VStack(spacing: 0) {
@@ -765,18 +835,25 @@ struct PlayerView: View {
 
     private var qualityPanel: some View {
         VStack(spacing: 0) {
-            ForEach(qualityOptions, id: \.self) { q in
-                panelRow(text: q, active: quality == q) {
-                    quality = q
-                    panel = .none
-                    model.toast("原片无损直连播放，不切换片源")
+            panelRow(text: "原画（文件原始画质）", active: true) { panel = .none }
+            // 不假装能转码：服务端没开转码，这几档只会换地址播不动，所以做成不可点
+            ForEach(["超清 1080P", "高清 720P", "流畅 480P"], id: \.self) { q in
+                HStack(spacing: 8) {
+                    Text(q)
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white.opacity(0.35))
+                    Spacer()
+                    Text("需 NAS 开转码")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.3))
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3)
             }
-            Divider().background(Color.white.opacity(0.1)).padding(.vertical, 4)
-            ForEach(["标准音效", "至臻影音", "清晰人声", "超重低音", "立体环绕"], id: \.self) { s in
-                panelRow(text: s, active: sound == s) { sound = s }
-            }
-            Text("始终按原始文件直链播放，清晰度就是片源本身的清晰度")
+            Text("当前固定按原文件直链播放，画面就是片源本身的清晰度")
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.45))
                 .padding(.horizontal, 14)
@@ -789,8 +866,24 @@ struct PlayerView: View {
 
     private var settingsPanel: some View {
         VStack(spacing: 0) {
-            toggleRow("飞牛影视直出", isOn: $useFnPlay)
-            toggleRow("投屏", isOn: $castOn)
+            Button {
+                panel = .none
+                downloadCurrent()
+            } label: {
+                HStack {
+                    Text(downloading ? "下载中 \(Int(dlProgress * 100))%" : "下载当前视频")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white.opacity(0.9))
+                    Spacer()
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white.opacity(0.7))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            .buttonStyle(.plain)
+
             toggleRow("后台音频", isOn: $bgAudio)
             toggleRow("超级解码", isOn: $superDecode)
             toggleRow("硬件解码", isOn: $hwDecode)
