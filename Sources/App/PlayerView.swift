@@ -1139,7 +1139,10 @@ struct PlayerView: View {
         var info = await FnMedia.shared.stream(for: item, server: server,
                                                password: model.password(for: server))
         guard var ok = info, let play = ok.playURL else {
-            await MainActor.run { openViaSMB(item: item, resume: resume, reason: "影视条目没匹配到") }
+            await MainActor.run {
+                openViaSMB(item: item, resume: resume,
+                           reason: "影视条目没匹配到（\(FnMedia.shared.lastReason)）")
+            }
             return
         }
         // 先用 1KB Range 探一下，确认服务端认这个 token（200/206 才继续）

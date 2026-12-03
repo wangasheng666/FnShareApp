@@ -20,6 +20,8 @@ final class FnMedia {
     private var tokens: [String: String] = [:]
     private var mediaCache: [String: FnStreamInfo] = [:]
     private let lock = NSLock()
+    /// 上一次匹配失败的原因（界面上直接显示，方便定位）
+    private(set) var lastReason = ""
 
     // MARK: - 数据结构
 
@@ -242,6 +244,27 @@ final class FnMedia {
         return nil
     }
 
+    /// 从方括号里拆出每一段（[超能查派][2015][国英双语] → 超能查派 / 2015 / 国英双语）
+    private func bracketTokens(_ s: String) -> [String] {
+        var out: [String] = []
+        var cur = ""
+        var inside = false
+        for ch in s {
+            switch ch {
+            case "[", "【", "(":
+                if inside { out.append(cur); cur = "" }
+                inside = true
+            case "]", "】", ")":
+                if inside { out.append(cur); cur = "" }
+                inside = false
+            default:
+                if inside { cur.append(ch) }
+            }
+        }
+        if inside { out.append(cur) }
+        return out.filter { !$0.isEmpty }
+    }
+
     /// 候选条目（按可信度打分）
     private struct Cand {
         let guid: String
@@ -272,6 +295,10 @@ final class FnMedia {
             let tn = norm(it.title)
             if tn.count >= 2, fileNorm.contains(tn) || stemNorm == tn {
                 out.append(Cand(guid: it.guid, type: it.type, score: 400 + tn.count)); continue
+            }
+            // 3b. 方括号里那一段就是标题（[超能查派][2015][国英双语]… 这种最常见）
+            if tn.count >= 2, bracketTokens(fileName).contains(where: { norm($0) == tn }) {
+                out.append(Cand(guid: it.guid, type: it.type, score: 460 + tn.count)); continue
             }
         }
         return out.sorted { $0.score > $1.score }
@@ -429,14 +456,19 @@ final class FnMedia {
         lock.unlock()
         if let c = cached { return c }
 
-        guard let token = try? await login(host: host, user: server.user, password: password) else { return nil }
+        guard let token = try? await login(host: host, user: server.user, password: password) else {
+            lastReason = "登录飞牛影视失败"
+            return nil
+        }
 
         // 1. 先按「文件名 / 标题」在全库里找条目（飞牛里 Movie/TV 条目的 path 是空的，只能这样对）
         let items = await allTopItems(host: host, token: token)
+        if items.isEmpty { lastReason = "影视库列表为空" }
         let cands = candidates(from: items, fileName: item.name, smbPath: item.path)
         for c in cands.prefix(8) {
             if let info = await mediaInfo(host: host, token: token, guid: c.guid, fileName: item.name) {
                 lock.lock(); mediaCache[key] = info; lock.unlock()
+                lastReason = ""
                 return info
             }
         }
@@ -445,7 +477,14 @@ final class FnMedia {
         if let itemGUID = await findItemGUID(host: host, token: token, smbPath: item.path, fileName: item.name),
            let info = await mediaInfo(host: host, token: token, guid: itemGUID, fileName: item.name) {
             lock.lock(); mediaCache[key] = info; lock.unlock()
+            lastReason = ""
             return info
+        }
+
+        if cands.isEmpty {
+            lastReason = "库里没这号条目：\(item.name)"
+        } else {
+            lastReason = "命中 \(cands.count) 条候选但取不到文件：\(item.name)"
         }
         return nil
     }
