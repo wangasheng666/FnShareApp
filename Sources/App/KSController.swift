@@ -728,7 +728,7 @@ final class FnDirectLoader: NSObject, AVAssetResourceLoaderDelegate {
                 let type = mime.isEmpty || mime == "application/octet-stream"
                     ? FnDirectLoader.guessMime(self.remote)
                     : mime
-                if let ut = UTType(mimeType: type) { info.contentType = ut }
+                if let ut = UTType(mimeType: type) { info.contentType = ut.identifier }
                 loadingRequest.finishLoading()
             }
             task.resume()
