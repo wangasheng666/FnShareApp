@@ -90,6 +90,9 @@ struct PlayerView: View {
     @State private var fadeIn: Double = 1
     /// 铺满画面（点顶栏那个「全屏」按钮切换原始比例 / 铺满）
     @State private var fillScreen = false
+    /// 真实安全区（刘海 / 底部横条）：整页忽略安全区后 GeometryProxy 里拿到的是 0，
+    /// 只能从窗口取，顶栏底栏靠它让位，以及横竖屏切换后重新取一次
+    @State private var chromeInsets: UIEdgeInsets = .zero
 
     init(server: ServerConfig, episodes: [FileItem], startIndex: Int) {
         self.server = server
@@ -142,12 +145,13 @@ struct PlayerView: View {
 
             if showControls && !locked {
                 VStack(spacing: 0) {
-                    topBar(topInset: geo.safeAreaInsets.top)
+                    topBar(topInset: max(chromeInsets.top, geo.safeAreaInsets.top))
                     if panel != .none { panelArea }
                     Spacer(minLength: 0)
-                    bottomBar
+                    bottomBar(bottomInset: max(chromeInsets.bottom, geo.safeAreaInsets.bottom))
                 }
-                .ignoresSafeArea(.container, edges: .bottom)
+                // 左右不再贴满屏：横屏多留一点、竖屏少留一点
+                .padding(.horizontal, isLandscapeNow ? 18 : 10)
                 sideLock
             }
 
@@ -260,7 +264,12 @@ struct PlayerView: View {
             .opacity(fadeIn)
         }
         .statusBarHidden(true)
-        .task { startIfNeeded() }
+        .task {
+            startIfNeeded()
+            refreshChrome()
+        }
+        // 旋转完窗口尺寸会变，这时候重新取一次安全区（刘海高度、底部横条高度都会变）
+        .onChange(of: geo.size) { _, _ in refreshChrome() }
         // 轨道解析完成（音轨/字幕菜单可以刷新了）
         .onChange(of: controller.trackToken) { _, _ in
             if !controller.audioTrackList().isEmpty {
@@ -511,6 +520,15 @@ struct PlayerView: View {
         return UIScreen.main.bounds.width > UIScreen.main.bounds.height
     }
 
+    /// 从窗口拿真实安全区（整页忽略安全区后 GeometryProxy 里是 0）
+    private func refreshChrome() {
+        guard let scene = activeScene else { return }
+        let win = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first
+        guard let w = win else { return }
+        let ins = w.safeAreaInsets
+        if ins != chromeInsets { chromeInsets = ins }
+    }
+
     /// 真的把窗口转过去（iOS 16+ 只能走 requestGeometryUpdate，老办法 setValue 已经失效）
     private func toggleOrientation() {
         guard let scene = activeScene else { return }
@@ -572,8 +590,8 @@ struct PlayerView: View {
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 6)
-        // 整页忽略安全区后，顶栏要自己让开刘海/灵动岛
-        .padding(.top, 4 + topInset)
+        // 整页忽略安全区后，顶栏自己让开刘海/灵动岛，再往下一点点
+        .padding(.top, 6 + topInset)
         .background(
             LinearGradient(colors: [.black.opacity(0.62), .clear], startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea(edges: .top)
@@ -600,13 +618,13 @@ struct PlayerView: View {
                 }
             }
             .buttonStyle(.plain)
-            .padding(.trailing, 14)
+            .padding(.trailing, isLandscapeNow ? 24 : 18)
         }
     }
 
     // MARK: 底栏
 
-    private var bottomBar: some View {
+    private func bottomBar(bottomInset: CGFloat) -> some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Text(unifiedTime)
@@ -648,7 +666,7 @@ struct PlayerView: View {
             .padding(.horizontal, 14)
         }
         .padding(.top, 6)
-        .padding(.bottom, 16)
+        .padding(.bottom, 16 + bottomInset)
     }
 
     /// 飞牛那种细长蓝条：底色是总时长，浅色是已缓存，蓝条是播放进度，白点是播放头
