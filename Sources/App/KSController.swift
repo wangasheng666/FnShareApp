@@ -139,8 +139,8 @@ final class KSController: NSObject, ObservableObject {
         }
         usingHTTP = true
         let media = VLCMedia(url: url)
-        media.addOption(":network-caching=2000")
-        media.addOption(":file-caching=2000")
+        media.addOption(":network-caching=3000")
+        media.addOption(":file-caching=3000")
         media.addOption(":http-reconnect")
         media.addOption(":http-user-agent=Mozilla/5.0 (iPhone; iOS)")
         applyCommon(media)
@@ -152,8 +152,8 @@ final class KSController: NSObject, ObservableObject {
         teardownAV()
         usingHTTP = false
         let media = VLCMedia(url: url)
-        media.addOption(":network-caching=3000")
-        media.addOption(":file-caching=1000")
+        media.addOption(":network-caching=4000")
+        media.addOption(":file-caching=3500")
         applyCommon(media)
         start(media, size: size, autoplay: autoplay)
     }
@@ -562,7 +562,7 @@ final class KSController: NSObject, ObservableObject {
         avLastBufSec = 0
 
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 25
+        item.preferredForwardBufferDuration = 10
         item.audioTimePitchAlgorithm = .timeDomain
         let p = AVPlayer(playerItem: item)
         p.automaticallyWaitsToMinimizeStalling = true
@@ -593,7 +593,8 @@ final class KSController: NSObject, ObservableObject {
                 }
             }
         }
-        avTimeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 1000),
+        // 0.2s 刷一次界面就够：0.1s 会让整个播放页每秒重建 10 次，画面跟着掉帧
+        avTimeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.2, preferredTimescale: 1000),
                                                    queue: .main) { [weak self] t in
             guard let self else { return }
             let secs = t.seconds

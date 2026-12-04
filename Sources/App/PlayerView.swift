@@ -459,8 +459,8 @@ struct PlayerView: View {
                 let up = h < 0
                 let target = up ? index + 1 : index - 1
 
-                // 抖音式轻推：位移超过 60pt 或甩手预测量超过 110pt 就换集（原来要滑 1/5 屏，太费劲）
-                let flicked = abs(h) > 60 || abs(predicted) > 110
+                // 抖音式轻推：位移超过 40pt 或甩手预测量超过 80pt 就换集（越轻越跟手）
+                let flicked = abs(h) > 40 || abs(predicted) > 80
 
                 // 没滑够 / 没有相邻集：弹回原位，同时把临时状态清干净，下一次滑动照样能用
                 guard flicked, episodes.indices.contains(target) else {
@@ -471,19 +471,19 @@ struct PlayerView: View {
                     return
                 }
 
-                // 滑够了：画面快速滑出 → 换片 → 淡入回来（比原来更短更跟手）
+                // 滑够了：画面快速滑出 → 换片 → 淡入回来，整套 0.3s 内结束，手指不用等
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 isSwitching = true
-                withAnimation(.easeOut(duration: 0.16)) {
-                    dragOffset = CGSize(width: 0, height: up ? -screenH * 0.55 : screenH * 0.55)
+                withAnimation(.easeOut(duration: 0.12)) {
+                    dragOffset = CGSize(width: 0, height: up ? -screenH * 0.42 : screenH * 0.42)
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [self] in
                     fadeIn = 0
                     dragOffset = .zero
                     if up { playNext() } else { playPrevious() }
-                    withAnimation(.easeIn(duration: 0.26)) { fadeIn = 1 }
-                    // 动画窗口结束后彻底解锁，避免连滑时状态卡住
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [self] in
+                    withAnimation(.easeIn(duration: 0.18)) { fadeIn = 1 }
+                    // 0.2s 就解锁：连滑（滑到底再往回滑）不会卡住
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [self] in
                         isSwitching = false
                     }
                 }
