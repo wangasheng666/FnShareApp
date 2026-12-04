@@ -95,6 +95,12 @@ final class KSController: NSObject, ObservableObject {
     override init() {
         super.init()
         player.delegate = self
+        // 音频会话只在启动时配一次：默认的 .soloAmbient 会跟着侧边静音开关一起静音，
+        // 表现就是「同一个片子有时有声、有时一点声音都没有」。
+        // 播放过程中绝不再重复激活（重复激活反而会把 AVPlayer 的音频打断）。
+        let s = AVAudioSession.sharedInstance()
+        try? s.setCategory(.playback, mode: .moviePlayback, options: [])
+        try? s.setActive(true)
     }
 
     static let subtitleFont: String = {
@@ -553,6 +559,8 @@ final class KSController: NSObject, ObservableObject {
         item.audioTimePitchAlgorithm = .timeDomain
         let p = AVPlayer(playerItem: item)
         p.automaticallyWaitsToMinimizeStalling = true
+        p.isMuted = false
+        p.volume = 1
         avPlayer = p
         avItem = item
         attachIfPossible()
@@ -568,12 +576,7 @@ final class KSController: NSObject, ObservableObject {
                 switch it.status {
                 case .readyToPlay:
                     if it.duration.isNumeric, it.duration.seconds > 0 { self.duration = it.duration.seconds }
-                    // 系统播放器偶尔不自动选音轨（表现为画面有声轨但完全没声音），这里补选第一条
-                    if let g = it.asset.mediaSelectionGroup(forMediaCharacteristic: .audible),
-                       it.currentMediaSelection.selectedMediaOption(in: g) == nil,
-                       let opt = g.options.first {
-                        it.select(opt, in: g)
-                    }
+                    self.ensureAVAudio(it)
                     self.stateText = self.isPlaying ? "播放中" : "已就绪"
                     self.trackToken += 1
                 case .failed:
@@ -635,6 +638,20 @@ final class KSController: NSObject, ObservableObject {
                 self?.isPlaying = false
             }
         }
+    }
+
+    /// 系统播放器 + SMB 直读时，MP4 里的 AAC 音轨偶尔解析不全：画面正常、声音全无。
+    /// 这里补选音轨；实在选不上就转软解 —— 宁可软解，也不要「有画面没声音」。
+    private func ensureAVAudio(_ it: AVPlayerItem) {
+        guard let g = it.asset.mediaSelectionGroup(forMediaCharacteristic: .audible),
+              !g.options.isEmpty else { return }
+        if let cur = it.currentMediaSelection.selectedMediaOption(in: g), cur.isPlayable { return }
+        if let opt = g.options.first(where: { $0.isPlayable }) { it.select(opt, in: g) }
+        if it.currentMediaSelection.selectedMediaOption(in: g)?.isPlayable == true { return }
+        guard !avFallbackFired else { return }
+        avFallbackFired = true
+        avLastError = "系统播放器选不上音轨（该文件音轨为 AAC），转软解保证有声音"
+        avFailedToSMB()
     }
 
     private func avFailed(_ msg: String?) {
