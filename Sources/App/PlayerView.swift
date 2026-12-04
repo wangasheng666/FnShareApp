@@ -28,6 +28,7 @@ struct AirPlayButton: UIViewRepresentable {
 struct PlayerView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
     let server: ServerConfig
     let episodes: [FileItem]
@@ -97,6 +98,8 @@ struct PlayerView: View {
     @State private var isSwitching = false
     /// 软解彻底打不开时，是否已经兜底过一次（防止硬解失败又跳回软解的死循环）
     @State private var vlcGiveUpUsed = false
+    /// 刚把这一集交给外部 VLC 未回：用来判断"是回调回来的"还是"自己切回来的"
+    @State private var vlcHandoff = false
     /// 铺满画面（点顶栏那个「全屏」按钮切换原始比例 / 铺满）
     @State private var fillScreen = false
     /// 真实安全区（刘海 / 底部横条）：整页忽略安全区后 GeometryProxy 里拿到的是 0，
@@ -308,9 +311,26 @@ struct PlayerView: View {
         }
         .onAppear { controller.setRate(rate) }
         // 从 VLC 跳回来了：暂停着留在这儿，等用户按播放继续
-        .onReceive(NotificationCenter.default.publisher(for: .fnVLCReturn)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .fnVLCReturn)) { note in
+            vlcHandoff = false
             showControls = true
-            model.toast("已从 VLC 返回，按播放继续")
+            let u = note.object as? URL
+            let path = (u?.host ?? "") + (u?.path ?? "")
+            if path.contains("error") {
+                model.toast("VLC 打不开这一集，已回到播放页")
+            } else {
+                model.toast("VLC 播完了，已跳回来，按播放继续")
+            }
+        }
+        // VLC 只有「播放结束」才回调；用户中途手动关掉 VLC 是不会回调的，
+        // 这时只能靠我们自己在回到前台时收尾，别让人以为卡住了
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active, vlcHandoff else { return }
+            vlcHandoff = false
+            showControls = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                model.toast("已回到播放页（VLC 中途关掉不会自动回调）")
+            }
         }
         .onChange(of: hwDecode) { _, v in
             controller.hwDecode = v
@@ -1103,7 +1123,7 @@ struct PlayerView: View {
             }
             .buttonStyle(.plain)
 
-            Text("跳到 VLC 后画面由它接管，播完 / 退出会自动跳回这里。需要先在 App Store 装 VLC（免费）。VLC 能读 SMB，账号密码已带在链接里。")
+            Text("跳到 VLC 后画面由它接管：播完会自动跳回这里；中途手动关掉 VLC 时 iOS 不允许它强制拉起我们（这是系统限制），切回来时这一集和进度都还在。需要先在 App Store 装 VLC（免费），账号密码已带在链接里。")
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.45))
                 .fixedSize(horizontal: false, vertical: true)
@@ -1407,23 +1427,27 @@ struct PlayerView: View {
             return s.addingPercentEncoding(withAllowedCharacters: unreserved) ?? s
         }
 
-        let success = "fnshare://x-callback-url/vlcFinished?name=\(enc(item.name))"
-        let failure = "fnshare://x-callback-url/vlcError"
+        let success = "fnshare://vlc-done"
+        let failure = "fnshare://vlc-error"
 
         // 用「常规写法」那个候选：路径里的 ！？# 空格 括号都已经被转义，
         // VLC 解一次就能拼回真实文件名；真读不到时用户可在 VLC 里手动换一条地址
         let raw = candidates[0].absoluteString
 
+        // 注意：只把媒体地址编码，回调地址必须原样给 VLC。
+        // 之前把 x-success 也一起百分号编码，VLC 不一定会解回来，那就谁都跳不回来。
         guard let stream = URL(string:
             "vlc-x-callback://x-callback-url/stream?url=\(enc(raw))"
-            + "&x-success=\(enc(success))"
-            + "&x-error=\(enc(failure))") else {
+            + "&x-success=\(success)"
+            + "&x-error=\(failure)"
+            + "&x-source=\(enc("飞牛共享"))") else {
             model.toast("生成 VLC 链接失败")
             return
         }
 
         // 走之前先把内置播放器暂停，回来时不会两路声音叠在一起
         if controller.isPlaying { controller.toggle() }
+        vlcHandoff = true
         model.toast("正在用 VLC 打开：\(item.name)")
 
         UIApplication.shared.open(stream, options: [:]) { ok in
