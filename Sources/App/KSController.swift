@@ -97,6 +97,9 @@ final class KSController: NSObject, ObservableObject {
     /// 软解失败时自动重试一次用的现场（SMB 偶发握手失败很常见，重开一次就好）
     private var lastURL: URL?
     private var vlcRetryUsed = false
+    /// 同一个文件的多种 URL 写法，逐个试
+    private var openCandidates: [URL] = []
+    private var candidateIndex = 0
 
     /// 这一集是否已知“硬解会无声”，需要直接软解
     func needsSoftDecode(path: String) -> Bool { softOnlyPaths.contains(path) }
@@ -151,11 +154,23 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func open(_ url: URL, autoplay: Bool = true, size: Int64 = 0, retry: Bool = false) {
+        open(urls: [url], autoplay: autoplay, size: size, retry: retry)
+    }
+
+    /// 同一个文件可能有几种 URL 写法（名字里的特殊字符各有各的坑），打不开就自动换下一种
+    func open(urls: [URL], autoplay: Bool = true, size: Int64 = 0, retry: Bool = false) {
+        guard let first = urls.first else { return }
+        openCandidates = urls
+        candidateIndex = 0
+        if !retry { vlcRetryUsed = false }
+        startVLCOpen(first, size: size, autoplay: autoplay)
+    }
+
+    private func startVLCOpen(_ url: URL, size: Int64, autoplay: Bool) {
         backend = .vlc
         teardownAV()
         usingHTTP = false
         lastURL = url
-        if !retry { vlcRetryUsed = false }
         let media = VLCMedia(url: url)
         media.addOption(":network-caching=4000")
         media.addOption(":file-caching=6000")
@@ -759,15 +774,25 @@ extension KSController: VLCMediaPlayerDelegate {
                     self.stateText = "切换片源…"
                     fb("VLC 打不开直链")
                 } else {
-                    // SMB 偶发打不开（连上又掉、握手超时）：自动重开一次，别让用户自己点重试
-                    if !self.vlcRetryUsed, let u = self.lastURL {
+                    let sz = self.expectedBytes
+                    // ① 还有别的写法没试过：接着换下一种（名字里 ！？#%&+ 空格 括号 常常就卡在这）
+                    if self.candidateIndex + 1 < self.openCandidates.count {
+                        self.candidateIndex += 1
+                        let next = self.openCandidates[self.candidateIndex]
+                        self.stateText = "换一种方式打开…"
+                        self.errorText = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                            guard let self else { return }
+                            self.startVLCOpen(next, size: sz, autoplay: true)
+                        }
+                    // ② 写法都试过了：SMB 偶发握手失败，同一个再重开一次
+                    } else if !self.vlcRetryUsed, let u = self.lastURL {
                         self.vlcRetryUsed = true
                         self.stateText = "重新打开…"
                         self.errorText = nil
-                        let sz = self.expectedBytes
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                             guard let self, self.lastURL == u else { return }
-                            self.open(u, autoplay: true, size: sz, retry: true)
+                            self.startVLCOpen(u, size: sz, autoplay: true)
                         }
                     } else {
                         self.stateText = "播放失败"

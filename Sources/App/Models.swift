@@ -113,18 +113,45 @@ enum FnUtils {
 
     /// 把共享内路径拼成 SMB URL：smb://user:pass@host:port/share/path
     static func smbURL(server: ServerConfig, path: String, password: String) -> URL? {
+        smbURLCandidates(server: server, path: path, password: password).first
+    }
+
+    /// 同一个文件给出几种「编码写法」。文件夹名/文件名里带 ！…？#%&+ 空格 括号 等特殊字符时，
+    /// 不同写法喂给 VLC 的 smb 模块结果不一样，所以一次性都准备好，打不开就换下一种。
+    static func smbURLCandidates(server: ServerConfig, path: String, password: String) -> [URL] {
         let encUser = server.user.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed) ?? server.user
         let encPass = password.addingPercentEncoding(withAllowedCharacters: .urlPasswordAllowed) ?? password
-        let encShare = server.share.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? server.share
-        let encPath = path.split(separator: "/").map {
-            String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0)
-        }.joined(separator: "/")
         var auth = ""
         if !server.user.isEmpty {
             auth = encUser + (password.isEmpty ? "" : ":" + encPass) + "@"
         }
         let portPart = (server.port == 445) ? "" : ":\(server.port)"
-        return URL(string: "smb://\(auth)\(server.host)\(portPart)/\(encShare)/\(encPath)")
+        let base = "smb://\(auth)\(server.host)\(portPart)"
+
+        var out: [URL] = []
+        func push(_ s: String) {
+            guard let u = URL(string: s) else { return }
+            let key = u.absoluteString
+            if !out.contains(where: { $0.absoluteString == key }) { out.append(u) }
+        }
+        func enc(_ comp: String, _ set: CharacterSet) -> String {
+            comp.addingPercentEncoding(withAllowedCharacters: set) ?? comp
+        }
+        func joinEnc(_ set: CharacterSet) -> String {
+            path.split(separator: "/").map { enc(String($0), set) }.joined(separator: "/")
+        }
+
+        // ① 常规写法：路径按 RFC 路径允许集编码
+        push("\(base)/\(enc(server.share, .urlPathAllowed))/\(joinEnc(.urlPathAllowed))")
+
+        // ② 严格写法：除了字母数字和 -._~ 全部编码（对付 ！？#%&+ 空格 括号，以及名字里的 % 号）
+        let strict = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        push("\(base)/\(enc(server.share, strict))/\(joinEnc(strict))")
+
+        // ③ 原名直接拼：交给 URL 自己规范化，有些版本反而只有这种能读到中文
+        push("\(base)/\(server.share)/\(path)")
+
+        return out
     }
 
     static func parentPath(_ path: String) -> String {

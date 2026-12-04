@@ -1470,15 +1470,17 @@ struct PlayerView: View {
     /// SMB 直连兜底（原来的路径）
     private func openViaSMB(item: FileItem, resume: Double, reason: String?, token: Int? = nil) {
         FnLocalProxy.shared.note(reason == nil ? "SMB 直连中（不走缓存）" : "回退 SMB：\(reason ?? "")")
-        guard let url = FnUtils.smbURL(server: server,
-                                       path: item.path,
-                                       password: model.password(for: server)) else { return }
+        // 文件夹名/文件名里可能有 ！…？#%&+ 空格 括号 甚至很长，一次给出几种编码写法，打不开自动换
+        let urls = FnUtils.smbURLCandidates(server: server,
+                                            path: item.path,
+                                            password: model.password(for: server))
+        guard !urls.isEmpty else { return }
         fnFallbackTag = "共享 · VLC 软解"
         fallbackWhy = reason ?? ""
         controller.cacheFraction = nil
         controller.fallbackHandler = nil
         controller.backend = .vlc
-        controller.open(url, size: item.size)
+        controller.open(urls: urls, size: item.size)
         probeDecodeInfo(item: item)
         let tok = token ?? controller.openToken
         if resume > 0 {
