@@ -421,6 +421,27 @@ struct PlayerView: View {
         return extra.isEmpty ? tag : "\(tag) · \(extra)"
     }
 
+    // MARK: 横竖屏
+
+    private var activeScene: UIWindowScene? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+    }
+
+    private var isLandscapeNow: Bool {
+        if let s = activeScene { return s.interfaceOrientation.isLandscape }
+        return UIScreen.main.bounds.width > UIScreen.main.bounds.height
+    }
+
+    /// 真的把窗口转过去（iOS 16+ 只能走 requestGeometryUpdate，老办法 setValue 已经失效）
+    private func toggleOrientation() {
+        guard let scene = activeScene else { return }
+        let target: UIInterfaceOrientationMask = scene.interfaceOrientation.isLandscape ? .portrait : .landscapeRight
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
+        UIViewController.attemptRotationToDeviceOrientation()
+    }
+
     private var topBar: some View {
         HStack(spacing: 2) {
             Button { close() } label: {
@@ -451,15 +472,11 @@ struct PlayerView: View {
             AirPlayButton()
                 .frame(width: 34, height: 34)
 
-            // 原始比例 / 铺满
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) { fillScreen.toggle() }
-                controller.setAspect(fillScreen ? "-1" : nil)
-                model.toast(fillScreen ? "铺满画面" : "原始比例")
-            } label: {
-                Image(systemName: fillScreen
-                      ? "arrow.down.right.and.arrow.up.left"
-                      : "arrow.up.left.and.arrow.down.right")
+            // 横竖屏切换（真的会转，不是摆设）
+            Button { toggleOrientation() } label: {
+                Image(systemName: isLandscapeNow
+                      ? "rectangle.portrait.rotate"
+                      : "rectangle.landscape.rotate")
                     .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(.white)
                     .frame(width: 38, height: 40)
@@ -635,54 +652,59 @@ struct PlayerView: View {
 
     @ViewBuilder
     private var panelArea: some View {
-        HStack {
-            Spacer()
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text(panelTitle)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.white)
-                    Spacer()
-                    if panel == .subtitle {
-                        Toggle("", isOn: $subtitleOn)
-                            .labelsHidden()
-                            .tint(FnColor.blue)
-                            .onChange(of: subtitleOn) { _, on in
-                                if on {
-                                    let id = subIndex >= 0 ? subIndex : (controller.subtitleTrackList().first?.id ?? -1)
-                                    guard id >= 0 else { subtitleOn = false; return }
-                                    controller.setSubtitleTrackID(id)
-                                    subIndex = id
-                                } else {
-                                    controller.setSubtitleTrackID(-1)
-                                    subIndex = -1
+        // 面板高度封顶在可用空间内，列表超出就滚动：
+        // 之前 14 条音轨直接把整块撑到全屏，把视频挤没了
+        GeometryReader { g in
+            HStack(alignment: .top, spacing: 0) {
+                Spacer(minLength: 0)
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Text(panelTitle)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        if panel == .subtitle {
+                            Toggle("", isOn: $subtitleOn)
+                                .labelsHidden()
+                                .tint(FnColor.blue)
+                                .onChange(of: subtitleOn) { _, on in
+                                    if on {
+                                        let id = subIndex >= 0 ? subIndex : (controller.subtitleTrackList().first?.id ?? -1)
+                                        guard id >= 0 else { subtitleOn = false; return }
+                                        controller.setSubtitleTrackID(id)
+                                        subIndex = id
+                                    } else {
+                                        controller.setSubtitleTrackID(-1)
+                                        subIndex = -1
+                                    }
                                 }
-                            }
+                        }
                     }
-                    Button { panel = .none } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.white.opacity(0.7))
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
 
-                switch panel {
-                case .audio: audioPanel
-                case .subtitle: subtitlePanel
-                case .quality: qualityPanel
-                case .settings: settingsPanel
-                case .episodes: episodesPanel
-                case .speed: speedPanel
-                case .none: EmptyView()
+                    ScrollView(showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            switch panel {
+                            case .audio: audioPanel
+                            case .subtitle: subtitlePanel
+                            case .quality: qualityPanel
+                            case .settings: settingsPanel
+                            case .episodes: episodesPanel
+                            case .speed: speedPanel
+                            case .none: EmptyView()
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
+                .frame(width: min(300, max(190, g.size.width - 56)))
+                .frame(maxHeight: max(150, g.size.height))
+                .background(Color(hex: 0x161618).opacity(0.94), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.trailing, 10)
+                .padding(.top, 8)
             }
-            .frame(width: 300)
-            .background(Color(hex: 0x161618).opacity(0.94), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .padding(.trailing, 10)
-            .padding(.top, 8)
         }
     }
 
