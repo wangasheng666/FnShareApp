@@ -459,8 +459,8 @@ struct PlayerView: View {
                 let up = h < 0
                 let target = up ? index + 1 : index - 1
 
-                // 抖音式轻推：位移超过 40pt 或甩手预测量超过 80pt 就换集（越轻越跟手）
-                let flicked = abs(h) > 40 || abs(predicted) > 80
+                // 抖音式轻推：位移超过 32pt 或甩手预测量超过 64pt 就换集
+                let flicked = abs(h) > 32 || abs(predicted) > 64
 
                 // 没滑够 / 没有相邻集：弹回原位，同时把临时状态清干净，下一次滑动照样能用
                 guard flicked, episodes.indices.contains(target) else {
@@ -481,9 +481,9 @@ struct PlayerView: View {
                     fadeIn = 0
                     dragOffset = .zero
                     if up { playNext() } else { playPrevious() }
-                    withAnimation(.easeIn(duration: 0.18)) { fadeIn = 1 }
-                    // 0.2s 就解锁：连滑（滑到底再往回滑）不会卡住
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [self] in
+                    withAnimation(.easeIn(duration: 0.14)) { fadeIn = 1 }
+                    // 0.16s 就解锁：连滑（滑到底再往回滑）不会卡住
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [self] in
                         isSwitching = false
                     }
                 }

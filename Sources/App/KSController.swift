@@ -94,6 +94,9 @@ final class KSController: NSObject, ObservableObject {
     /// 系统播放器读不出音轨的片子（同一次启动内记住，直接走软解，不再试硬解）
     private var softOnlyPaths = Set<String>()
     private var lastOpenPath: String = ""
+    /// 软解失败时自动重试一次用的现场（SMB 偶发握手失败很常见，重开一次就好）
+    private var lastURL: URL?
+    private var vlcRetryUsed = false
 
     /// 这一集是否已知“硬解会无声”，需要直接软解
     func needsSoftDecode(path: String) -> Bool { softOnlyPaths.contains(path) }
@@ -147,10 +150,12 @@ final class KSController: NSObject, ObservableObject {
         start(media, size: size, autoplay: autoplay)
     }
 
-    func open(_ url: URL, autoplay: Bool = true, size: Int64 = 0) {
+    func open(_ url: URL, autoplay: Bool = true, size: Int64 = 0, retry: Bool = false) {
         backend = .vlc
         teardownAV()
         usingHTTP = false
+        lastURL = url
+        if !retry { vlcRetryUsed = false }
         let media = VLCMedia(url: url)
         media.addOption(":network-caching=4000")
         media.addOption(":file-caching=6000")
@@ -160,6 +165,7 @@ final class KSController: NSObject, ObservableObject {
 
     private func applyCommon(_ media: VLCMedia) {
         media.addOption(":avcodec-hw=\(hwDecode ? "any" : "none")")
+        media.addOption(":avcodec-threads=0")
         media.addOption(":drop-late-frames")
         media.addOption(":no-video-title-show")
         media.addOption(":freetype-font=\(KSController.subtitleFont)")
@@ -753,8 +759,20 @@ extension KSController: VLCMediaPlayerDelegate {
                     self.stateText = "切换片源…"
                     fb("VLC 打不开直链")
                 } else {
-                    self.stateText = "播放失败"
-                    self.errorText = "打不开片源（网络或格式不支持），可点重试"
+                    // SMB 偶发打不开（连上又掉、握手超时）：自动重开一次，别让用户自己点重试
+                    if !self.vlcRetryUsed, let u = self.lastURL {
+                        self.vlcRetryUsed = true
+                        self.stateText = "重新打开…"
+                        self.errorText = nil
+                        let sz = self.expectedBytes
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                            guard let self, self.lastURL == u else { return }
+                            self.open(u, autoplay: true, size: sz, retry: true)
+                        }
+                    } else {
+                        self.stateText = "播放失败"
+                        self.errorText = "打不开片源（网络或格式不支持），可点重试"
+                    }
                 }
             case .stopped:
                 self.stateText = "已停止"
