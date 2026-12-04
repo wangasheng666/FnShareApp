@@ -205,11 +205,8 @@ struct HomeView: View {
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) { showFuncBar.toggle() }
                 } label: {
-                    Image(systemName: "internaldrive.fill")
-                        .font(.system(size: 15))
-                        .foregroundStyle(FnColor.blueLight)
-                        .frame(width: 31, height: 31)
-                        .background(FnColor.softBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    FnLogoTitle(height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 

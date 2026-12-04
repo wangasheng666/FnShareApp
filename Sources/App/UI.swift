@@ -347,6 +347,23 @@ struct FnToast: View {
     }
 }
 
+// MARK: - 导航条 Logo
+
+/// 横版 Logo「文件夹 + 播放三角 + 文件共享」：透明底 PNG，放在白色导航条上。
+/// 只按高度缩放、宽度等比跟随，任何屏幕尺寸都不会被拉扁
+struct FnLogoTitle: View {
+    var height: CGFloat = 24
+
+    var body: some View {
+        Image("Logo")
+            .resizable()
+            .interpolation(.high)
+            .scaledToFit()
+            .frame(height: height)
+            .accessibilityLabel("文件共享")
+    }
+}
+
 // MARK: - 卡片
 
 struct FnFileCard: View {
