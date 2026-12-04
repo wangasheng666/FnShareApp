@@ -95,6 +95,20 @@ final class KSController: NSObject, ObservableObject {
     override init() {
         super.init()
         player.delegate = self
+        // 来电 / 其他 App 抢走音频会话后，回来要重新激活，否则整条视频都没声
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self else { return }
+            let raw = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) ?? 0
+            if raw == AVAudioSession.InterruptionType.ended.rawValue {
+                self.activateAudioSession()
+                self.player.audio?.volume = KSController.volumeGain
+            }
+        }
+        nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.activateAudioSession()
+        }
     }
 
     static let subtitleFont: String = {
@@ -166,6 +180,7 @@ final class KSController: NSObject, ObservableObject {
         if player.isPlaying || player.media != nil {
             player.stop()
         }
+        activateAudioSession()
         expectedBytes = size
         position = 0
         buffered = 0
@@ -183,6 +198,39 @@ final class KSController: NSObject, ObservableObject {
         player.media = media
         attachIfPossible()
         if autoplay { player.play() }
+        applyAudioTuning()
+    }
+
+    // MARK: 声音（很多人声小的片子听不清 / 偶尔整条没声）
+
+    /// VLC 默认音量 100，这里统一抬到 1.35 倍，人声偏小的片子也能听清
+    static let volumeGain: Int32 = 135
+
+    /// iOS 音频会话必须是 .playback：默认的 .soloAmbient 会被静音开关掐掉，
+    /// 别的 App 一出声也会把我们的会话踢掉，表现就是「有的片子突然没声音」
+    func activateAudioSession() {
+        let s = AVAudioSession.sharedInstance()
+        do {
+            try s.setCategory(.playback, mode: .moviePlayback, options: [])
+            try s.setActive(true)
+        } catch {
+            // 会话抢不到就算了，不打断播放
+        }
+    }
+
+    /// 开播后把音量和音轨补齐：没自动选到音轨的片子，手动挑第一条
+    private func applyAudioTuning() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self else { return }
+            self.player.audio?.volume = KSController.volumeGain
+            guard self.backend == .vlc else { return }
+            let ids = self.audioTrackIDs()
+            guard let first = ids.first else { return }
+            let cur = self.currentAudio()
+            if cur < 0 || !ids.contains(cur) {
+                _ = self.callIntSetter("setCurrentAudioTrackIndex:", value: first)
+            }
+        }
     }
 
     func stop() {
@@ -480,6 +528,7 @@ final class KSController: NSObject, ObservableObject {
 
     private func openWithAV(_ url: URL, token: String, size: Int64, autoplay: Bool) {
         teardownAV()
+        activateAudioSession()
         avFallbackFired = false
         expectedBytes = size
         position = 0
