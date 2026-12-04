@@ -347,7 +347,7 @@ struct BrowseView: View {
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) { menuOpen.toggle() }
                 } label: {
-                    FnLogoTitle(height: 24)
+                    FnLogoTitle(height: FnPad.isPad ? 24 : 27)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

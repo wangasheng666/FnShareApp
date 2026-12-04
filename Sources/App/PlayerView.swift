@@ -142,7 +142,7 @@ struct PlayerView: View {
 
             if showControls && !locked {
                 VStack(spacing: 0) {
-                    topBar
+                    topBar(topInset: geo.safeAreaInsets.top)
                     if panel != .none { panelArea }
                     Spacer(minLength: 0)
                     bottomBar
@@ -290,6 +290,9 @@ struct PlayerView: View {
             model.toast(v ? "已改用硬件解码" : "已改用软件解码")
         }
         } // GeometryReader
+        // 关键：整页忽略安全区，GeometryReader 才会量到「整块屏幕」而不是被安全区切掉一块。
+        // 之前画面在横屏往左偏、竖屏往上偏，就是因为取景框被安全区挤小了、左上角又从安全区原点起算
+        .ignoresSafeArea()
     }
 
     private func timeText(_ p: Double) -> String {
@@ -516,7 +519,7 @@ struct PlayerView: View {
         UIViewController.attemptRotationToDeviceOrientation()
     }
 
-    private var topBar: some View {
+    private func topBar(topInset: CGFloat) -> some View {
         HStack(spacing: 2) {
             Button { close() } label: {
                 Image(systemName: "arrow.left")
@@ -569,7 +572,8 @@ struct PlayerView: View {
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 6)
-        .padding(.top, 4)
+        // 整页忽略安全区后，顶栏要自己让开刘海/灵动岛
+        .padding(.top, 4 + topInset)
         .background(
             LinearGradient(colors: [.black.opacity(0.62), .clear], startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea(edges: .top)
