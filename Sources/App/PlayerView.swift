@@ -1225,7 +1225,13 @@ struct PlayerView: View {
         controller.stateText = "准备中"
         controller.fallbackHandler = nil
         if useFnPlay {
-            Task { await openViaProxy(item: item, resume: resume) }
+            // MP4/MOV 这类苹果原生容器：直接拿 SMB 区间喂给系统播放器 → 真硬解
+            let ext = (item.name as NSString).pathExtension.lowercased()
+            if ["mp4", "m4v", "mov"].contains(ext) {
+                openViaSMBHard(item: item, resume: resume)
+            } else {
+                openViaSMB(item: item, resume: resume, reason: nil)
+            }
         } else {
             openViaSMB(item: item, resume: resume, reason: nil)
         }
@@ -1281,6 +1287,35 @@ struct PlayerView: View {
             controller.openHTTP(play, token: ok.token, size: ok.size)
             if resume > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { controller.seek(resume) }
+            }
+        }
+    }
+
+    /// SMB 直读 + 系统播放器（AVPlayer）硬解：不走 HTTP、不依赖飞牛影视
+    private func openViaSMBHard(item: FileItem, resume: Double) {
+        fnFallbackTag = "共享 · 硬解"
+        fallbackWhy = ""
+        controller.cacheFraction = nil
+        controller.backend = .av
+        controller.fallbackHandler = { [self] err in
+            openViaSMB(item: item, resume: resume, reason: "系统播放器打不开：\(err)")
+        }
+        controller.openSMBAV(server: server,
+                             password: model.password(for: server),
+                             path: item.path,
+                             size: item.size)
+        probeDecodeInfo(item: item)
+        if resume > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                controller.seek(resume)
+            }
+        }
+        // 看门狗：8 秒还没画面就退回 VLC，避免一直转圈
+        let file = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [self] in
+            if controller.backend == .av,
+               controller.stateText == "正在打开" || controller.stateText == "准备中" {
+                openViaSMB(item: file, resume: resume, reason: "SMB 直读 8 秒没出画面")
             }
         }
     }

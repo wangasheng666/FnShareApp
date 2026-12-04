@@ -89,7 +89,7 @@ final class KSController: NSObject, ObservableObject {
     private var avSpeed: Double = 0
     private var avLastTick: CFTimeInterval = 0
     private var avLastBufSec: Double = 0
-    private var avLoader: FnDirectLoader?
+    private var avLoader: AnyObject?
     private var avLastError: String = ""
 
     override init() {
@@ -483,8 +483,37 @@ final class KSController: NSObject, ObservableObject {
 
         // 系统播放器自己不带鉴权头：换成自定义 scheme + 拦截器，逐段加 Authorization 后喂回去
         let pair = FnDirectLoader.makeAsset(remote: url, token: token, size: size)
-        let asset = pair.0
         avLoader = pair.1
+        startAV(asset: pair.0, size: size, autoplay: autoplay)
+    }
+
+    /// SMB 直连 + 系统播放器硬解：不用 HTTP 直链，拦截器直接用 AMSMB2 按区间读
+    func openSMBAV(server: ServerConfig, password: String, path: String,
+                   size: Int64, autoplay: Bool = true) {
+        backend = .av
+        let pair = FnSMBLoader.makeAsset(server: server, password: password,
+                                         path: path, size: size)
+        avLoader = pair.1
+        startAV(asset: pair.0, size: size, autoplay: autoplay)
+    }
+
+    private func startAV(asset: AVURLAsset, size: Int64, autoplay: Bool) {
+        teardownAV()
+        avFallbackFired = false
+        expectedBytes = size
+        position = 0
+        buffered = 0
+        duration = 0
+        finished = false
+        errorText = nil
+        stateText = "正在打开"
+        isPlaying = false
+        currentText = "00:00"
+        totalText = "00:00"
+        avSpeed = 0
+        avLastTick = CACurrentMediaTime()
+        avLastBufSec = 0
+
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 25
         item.audioTimePitchAlgorithm = .timeDomain
@@ -569,7 +598,7 @@ final class KSController: NSObject, ObservableObject {
     }
 
     private func avFailed(_ msg: String?) {
-        let d = FnDirectLoader.diag
+        let d = [FnDirectLoader.diag, FnSMBLoader.diag].filter { !$0.isEmpty }.joined(separator: " / ")
         avLastError = (msg ?? "未知原因") + (d.isEmpty ? "" : "（\(d)）")
         guard !avFallbackFired else { return }
         avFallbackFired = true
