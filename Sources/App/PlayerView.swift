@@ -93,6 +93,8 @@ struct PlayerView: View {
     /// 真实安全区（刘海 / 底部横条）：整页忽略安全区后 GeometryProxy 里拿到的是 0，
     /// 只能从窗口取，顶栏底栏靠它让位，以及横竖屏切换后重新取一次
     @State private var chromeInsets: UIEdgeInsets = .zero
+    /// 每次转屏/换尺寸 +1，选集面板靠它重新把当前集滚到中间
+    @State private var layoutEpoch = 0
 
     init(server: ServerConfig, episodes: [FileItem], startIndex: Int) {
         self.server = server
@@ -522,6 +524,7 @@ struct PlayerView: View {
 
     /// 从窗口拿真实安全区（整页忽略安全区后 GeometryProxy 里是 0）
     private func refreshChrome() {
+        layoutEpoch += 1
         guard let scene = activeScene else { return }
         let win = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first
         guard let w = win else { return }
@@ -666,7 +669,8 @@ struct PlayerView: View {
             .padding(.horizontal, 14)
         }
         .padding(.top, 6)
-        .padding(.bottom, 16 + bottomInset)
+        // 横屏时底栏贴到最下边（横屏 Home 条在正中，两边文字不受影响）；竖屏让开底部横条
+        .padding(.bottom, isLandscapeNow ? 6 : 16 + bottomInset)
     }
 
     /// 飞牛那种细长蓝条：底色是总时长，浅色是已缓存，蓝条是播放进度，白点是播放头
@@ -1174,16 +1178,24 @@ struct PlayerView: View {
             .onAppear {
                 scrollEpisodesToCurrent(proxy)
             }
+            // 横竖屏切换、面板变高变矮后重新居中，保证一眼就看到正在播的那一集
+            .onChange(of: layoutEpoch) { _, _ in
+                scrollEpisodesToCurrent(proxy)
+            }
         }
     }
 
     private func scrollEpisodesToCurrent(_ proxy: ScrollViewProxy) {
         guard episodes.indices.contains(index) else { return }
         let target = episodes[index].id
-        // 等面板布局完再滚，否则算出来的位置是 0
+        // 等面板布局完再滚，否则算出来的位置是 0；横屏切换后尺寸要变，多次补滚
+        proxy.scrollTo(target, anchor: .center)
         DispatchQueue.main.async {
             proxy.scrollTo(target, anchor: .center)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                proxy.scrollTo(target, anchor: .center)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 proxy.scrollTo(target, anchor: .center)
             }
         }
