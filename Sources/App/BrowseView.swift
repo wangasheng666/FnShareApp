@@ -143,7 +143,7 @@ struct BrowseView: View {
     }
 
     private var cols: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: 9, alignment: .top), count: 3)
+        Array(repeating: GridItem(.flexible(), spacing: 9, alignment: .top), count: FnPad.gridColumns)
     }
 
     private var currentPath: String { stack.last ?? path }
@@ -1124,8 +1124,8 @@ struct BrowseView: View {
 
     /// 下拉栏整块高度（收起时靠它把面板整块藏到白色导航条后面）
     private var menuPanelHeight: CGFloat {
-        let rows = max(1, (menuItems.count + 3) / 4)
-        return CGFloat(rows) * 28 + CGFloat(max(0, rows - 1)) * 6 + 16
+        let rows = FnPad.menuRows(menuItems.count)
+        return CGFloat(rows) * FnPad.menuButtonHeight + CGFloat(max(0, rows - 1)) * 6 + 16
     }
 
     private func load() async {

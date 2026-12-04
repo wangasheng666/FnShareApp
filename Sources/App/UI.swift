@@ -586,12 +586,33 @@ struct FnMenuItem {
     let action: () -> Void
 }
 
+/// 平板专用排版参数。iPhone 上全部保持原样（3 列卡片 / 菜单 4 个一行 / 按钮高 28），
+/// 只有 iPad 会切到 6 列卡片、菜单 8 个一行并限宽，避免整块被拉满屏导致按钮又扁又宽。
+enum FnPad {
+    static var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+    /// 卡片网格列数
+    static var gridColumns: Int { isPad ? 6 : 3 }
+    /// 下拉面板每行按钮数
+    static var menuPerRow: Int { isPad ? 8 : 4 }
+    /// 下拉面板最大宽度（平板不再横向拉满）
+    static var menuMaxWidth: CGFloat { isPad ? 760 : .infinity }
+    /// 下拉面板按钮高度
+    static var menuButtonHeight: CGFloat { isPad ? 34 : 28 }
+    /// 下拉面板字号
+    static var menuFontSize: CGFloat { isPad ? 13 : 11 }
+    /// 下拉面板行数（收起时按行数把整块藏起来，必须和面板自己的换行规则一致）
+    static func menuRows(_ count: Int) -> Int {
+        let per = menuPerRow
+        return max(1, (count + per - 1) / per)
+    }
+}
+
 struct FnMenuPanel: View {
     let items: [FnMenuItem]
 
     /// 网页实测（layoutBar）：按钮高 28、字号 11px、白色底 + 1px #3498db 蓝边 + 4px 圆角；
     /// 底板是灰色半透明（rgba(100,100,100,.70)），上边直角、下边 10px 圆角，四周留 8px。
-    private let perRow = 4
+    private var perRow: Int { FnPad.menuPerRow }
     private let gap: CGFloat = 6
 
     private var rows: [[FnMenuItem]] {
@@ -609,14 +630,15 @@ struct FnMenuPanel: View {
                     }
                     if pair.element.count < perRow {
                         ForEach(0 ..< (perRow - pair.element.count), id: \.self) { _ in
-                            Color.clear.frame(maxWidth: .infinity, maxHeight: 28)
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: FnPad.menuButtonHeight)
                         }
                     }
                 }
             }
         }
         .padding(8)
-        .frame(maxWidth: .infinity)
+        // 平板限宽：按钮不再被拉伸成一整条，面板居中显示
+        .frame(maxWidth: FnPad.menuMaxWidth)
         .background(
             UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 10,
                                    bottomTrailingRadius: 10, topTrailingRadius: 0,
@@ -638,13 +660,13 @@ struct FnMenuPanel: View {
         let off = item.disabled
         return Button(action: item.action) {
             Text(item.title)
-                .font(.system(size: 11))
+                .font(.system(size: FnPad.menuFontSize))
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 // 禁用态：灰字 + 灰底 + 灰边，一眼能看出「暂时不能点」
                 .foregroundStyle(off ? Color(hex: 0x9AA3AE) : (isBlue ? Color.white : FnColor.blueLight))
                 .frame(maxWidth: .infinity)
-                .frame(height: 28)
+                .frame(height: FnPad.menuButtonHeight)
                 .background(off ? Color(hex: 0xE6E8EC)
                                 : (isBlue ? FnColor.blueLight : Color.white),
                             in: RoundedRectangle(cornerRadius: 4, style: .continuous))
