@@ -14,6 +14,8 @@ struct HomeView: View {
     @State private var path: [FolderRoute] = []
     @State private var shareDates: [UUID: Date] = [:]
     @State private var topTick = 0
+    /// 栅格实际宽度：卡片高度按每格宽度等比算
+    @State private var gridW: CGFloat = 0
     @State private var sidebarOpen = false
     @State private var highlightServer: UUID?
     // 导航条高度写死（搜索行 31 + 上边距 14 + 路径行 40 + 10 + 6 = 101）：
@@ -44,6 +46,13 @@ struct HomeView: View {
                             .padding(.horizontal, 10)
                             .padding(.top, 0)
                             .padding(.bottom, 16)
+                            .background(
+                                GeometryReader { g in
+                                    Color.clear
+                                        .onAppear { gridW = g.size.width }
+                                        .onChange(of: g.size.width) { _, n in gridW = n }
+                                }
+                            )
 
                             if visibleServers.isEmpty {
                                 emptyView
@@ -156,7 +165,7 @@ struct HomeView: View {
         let rows = FnPad.menuRows(funcItems.count)
         return CGFloat(rows) * FnPad.menuButtonHeight
             + CGFloat(max(0, rows - 1)) * FnPad.menuGap
-            + FnPad.menuPadding * 2
+            + FnPad.menuVPadding * 2
     }
 
     /// 首页「前进」：回到刚刚退出来的那个 SMB 目录
@@ -280,6 +289,13 @@ struct HomeView: View {
 
     // MARK: 共享卡片
 
+    /// 每一格卡片的实际宽度（栅格宽度 - 左右 padding - 列间距）
+    private var cardWidth: CGFloat {
+        let n = CGFloat(FnPad.gridColumns)
+        guard gridW > 0 else { return 0 }
+        return max(60, (gridW - 20 - 9 * (n - 1)) / n)
+    }
+
     @ViewBuilder
     private func shareCard(_ server: ServerConfig) -> some View {
         let start = server.remotePath.isEmpty ? "/" : server.remotePath
@@ -293,7 +309,8 @@ struct HomeView: View {
                    highlight: highlightServer == server.id,
                    onTitleTap: {
                        if selectMode { toggleSelect(server.id) } else { editTarget = server }
-                   })
+                   },
+                   cardWidth: cardWidth)
             .contentShape(Rectangle())
             .onTapGesture {
                 if selectMode {

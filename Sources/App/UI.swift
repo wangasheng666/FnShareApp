@@ -367,6 +367,9 @@ struct FnFileCard: View {
     var onTitleLongPress: () -> Void = {}
     var onDelete: () -> Void = {}
     var onRename: () -> Void = {}
+    /// 这一格的实际宽度（由外层的栅格量出来传进来）：高度按它等比例算，
+    /// 平板排 6 列时整张卡片就是手机那套比例等比放大/缩小，不会变形
+    var cardWidth: CGFloat = 0
 
     @State private var cover: UIImage?
     @State private var loaded = false
@@ -378,9 +381,12 @@ struct FnFileCard: View {
     /// 被 [] 包裹的文件名按普通卡片处理（和文件夹一样大）。
     private var isBracketName: Bool { item.name.contains("[") || item.name.contains("]") }
     private var compactVideo: Bool { item.isVideo && !isBracketName }
-    /// 封面宽高比（宽 / 高）：普通卡 120×145、视频小卡 120×80。
-    /// 卡片高度由这个比例跟着宽度算出来，平板排 6 列时整体等比缩放，不会被压扁
-    private var coverRatio: CGFloat { compactVideo ? 1.5 : 0.83 }
+    /// 封面宽高比（宽 / 高）：普通卡 120×145、视频小卡 120×80
+    private var coverRatio: CGFloat { compactVideo ? 1.5 : 0.81 }
+    /// 量不到宽度时按手机 3 列时的真实卡片宽度兜底
+    private var baseWidth: CGFloat { cardWidth > 0 ? cardWidth : 120 }
+    private var coverHeight: CGFloat { baseWidth / coverRatio }
+    private var cardHeight: CGFloat { coverHeight + (compactVideo ? 44 : 50) }
     private var titleSize: CGFloat { compactVideo ? 13 : 14 }
     private var metaSize: CGFloat { compactVideo ? 11 : 10 }
 
@@ -396,8 +402,8 @@ struct FnFileCard: View {
             VStack(spacing: 0) {
                 ZStack(alignment: .bottom) {
                     coverArea
-                        .aspectRatio(coverRatio, contentMode: .fit)
                         .frame(maxWidth: .infinity)
+                        .frame(height: coverHeight)
                         .clipped()
 
                     // 网页：点文字栏后，封面下沿上方浮出两个 36px 黑色半透明圆钮（左右各 8px）
@@ -441,6 +447,7 @@ struct FnFileCard: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
+        .frame(height: cardHeight)
         .background(Color.white)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
@@ -598,8 +605,10 @@ enum FnPad {
     static var menuPerRow: Int { isPad ? 8 : 4 }
     /// 下拉面板最大宽度：都铺满（平板也不留两侧空白），靠内部 padding 收边
     static var menuMaxWidth: CGFloat { .infinity }
-    /// 下拉面板内边距（平板留得更宽，按钮不贴边）
+    /// 下拉面板内边距（左右）：平板留得更宽，按钮不贴边
     static var menuPadding: CGFloat { isPad ? 22 : 8 }
+    /// 下拉面板上下内边距：平板要比左右小一点，不显得太空
+    static var menuVPadding: CGFloat { isPad ? 10 : 8 }
     /// 下拉面板按钮间距
     static var menuGap: CGFloat { isPad ? 10 : 6 }
     /// 下拉面板按钮高度
@@ -642,7 +651,8 @@ struct FnMenuPanel: View {
                 }
             }
         }
-        .padding(FnPad.menuPadding)
+        .padding(.horizontal, FnPad.menuPadding)
+        .padding(.vertical, FnPad.menuVPadding)
         // 面板左右贴住屏幕两边，只在内部留边距，按钮不再被拉成一整条
         .frame(maxWidth: FnPad.menuMaxWidth)
         .background(

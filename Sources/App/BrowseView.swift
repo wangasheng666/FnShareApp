@@ -37,6 +37,8 @@ struct BrowseView: View {
     @State private var forward: [String] = []
 
     @State private var all: [FileItem] = []
+    /// 栅格实际可用宽度：卡片高度按「这格有多宽」等比算，平板 6 列也不会变形
+    @State private var gridW: CGFloat = 0
     @State private var loading = false
     @State private var err: String?
     @State private var page = 1
@@ -577,6 +579,13 @@ struct BrowseView: View {
                         .padding(.horizontal, 10)
                         .padding(.top, 0)
                         .coordinateSpace(name: "grid")
+                        .background(
+                            GeometryReader { g in
+                                Color.clear
+                                    .onAppear { gridW = g.size.width }
+                                    .onChange(of: g.size.width) { _, n in gridW = n }
+                            }
+                        )
                         // 框选时显示一个虚线框（仅用于确认框选范围，不影响命中）
                         if let r = marqueeRect, r.width > 1 || r.height > 1 {
                             GeometryReader { g in
@@ -653,9 +662,15 @@ struct BrowseView: View {
         focusTick &+= 1
     }
 
+    /// 每一格卡片的实际宽度（栅格宽度 - 列间距），卡片按这个宽度算高度
+    private var cardWidth: CGFloat {
+        let n = CGFloat(FnPad.gridColumns)
+        guard gridW > 0 else { return 0 }
+        return max(60, (gridW - 20 - 9 * (n - 1)) / n)
+    }
+
     @ViewBuilder
-    private func cell(_ item: FileItem) -> some View {
-        FnFileCard(item: item,
+    private func cell(_ item: FileItem) -> some View {        FnFileCard(item: item,
                    server: server!,
                    password: pwd,
                    selected: selected.contains(item.path),
@@ -680,7 +695,8 @@ struct BrowseView: View {
                        promptPlaceholder = "新名称"
                        promptSeed = item.name
                        showPrompt = true
-                   })
+                   },
+                   cardWidth: cardWidth)
             .contentShape(Rectangle())
             .onTapGesture {
                 if selectMode {
@@ -1132,7 +1148,7 @@ struct BrowseView: View {
         let rows = FnPad.menuRows(menuItems.count)
         return CGFloat(rows) * FnPad.menuButtonHeight
             + CGFloat(max(0, rows - 1)) * FnPad.menuGap
-            + FnPad.menuPadding * 2
+            + FnPad.menuVPadding * 2
     }
 
     private func load() async {
