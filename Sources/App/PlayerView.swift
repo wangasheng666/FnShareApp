@@ -772,7 +772,9 @@ struct PlayerView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                .frame(width: min(300, max(190, g.size.width - 56)))
+                .frame(width: FnPad.isPad
+                       ? min(420, max(260, g.size.width * 0.38))
+                       : min(300, max(190, g.size.width - 56)))
                 .frame(maxHeight: max(150, g.size.height))
                 .background(Color(hex: 0x161618).opacity(0.94), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -1145,7 +1147,8 @@ struct PlayerView: View {
                 }
                 .padding(.vertical, 4)
             }
-            .frame(maxHeight: 320)
+            // 平板屏幕高很多，选集能多摆好几条，这里放开高度，只有手机才掐在 320
+            .frame(maxHeight: FnPad.isPad ? 620 : 320)
             .onAppear {
                 scrollEpisodesToCurrent(proxy)
             }

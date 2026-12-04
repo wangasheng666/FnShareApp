@@ -154,7 +154,9 @@ struct HomeView: View {
     /// 下拉栏整块高度（收起时靠它把面板整块藏到白色导航条后面）
     private var menuPanelHeight: CGFloat {
         let rows = FnPad.menuRows(funcItems.count)
-        return CGFloat(rows) * FnPad.menuButtonHeight + CGFloat(max(0, rows - 1)) * 6 + 16
+        return CGFloat(rows) * FnPad.menuButtonHeight
+            + CGFloat(max(0, rows - 1)) * FnPad.menuGap
+            + FnPad.menuPadding * 2
     }
 
     /// 首页「前进」：回到刚刚退出来的那个 SMB 目录

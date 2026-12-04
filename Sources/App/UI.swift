@@ -378,8 +378,9 @@ struct FnFileCard: View {
     /// 被 [] 包裹的文件名按普通卡片处理（和文件夹一样大）。
     private var isBracketName: Bool { item.name.contains("[") || item.name.contains("]") }
     private var compactVideo: Bool { item.isVideo && !isBracketName }
-    private var coverHeight: CGFloat { compactVideo ? 80 : 145 }
-    private var cardHeight: CGFloat { compactVideo ? 124 : 195 }
+    /// 封面宽高比（宽 / 高）：普通卡 120×145、视频小卡 120×80。
+    /// 卡片高度由这个比例跟着宽度算出来，平板排 6 列时整体等比缩放，不会被压扁
+    private var coverRatio: CGFloat { compactVideo ? 1.5 : 0.83 }
     private var titleSize: CGFloat { compactVideo ? 13 : 14 }
     private var metaSize: CGFloat { compactVideo ? 11 : 10 }
 
@@ -393,10 +394,23 @@ struct FnFileCard: View {
     var body: some View {
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
-                coverArea
-                    .frame(maxWidth: .infinity)
-                    .frame(height: coverHeight)
-                    .clipped()
+                ZStack(alignment: .bottom) {
+                    coverArea
+                        .aspectRatio(coverRatio, contentMode: .fit)
+                        .frame(maxWidth: .infinity)
+                        .clipped()
+
+                    // 网页：点文字栏后，封面下沿上方浮出两个 36px 黑色半透明圆钮（左右各 8px）
+                    if actionsOpen {
+                        HStack(spacing: 0) {
+                            roundButton("trash.fill", action: onDelete)
+                            Spacer(minLength: 0)
+                            roundButton("pencil", action: onRename)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 8)
+                    }
+                }
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.name)
@@ -426,19 +440,7 @@ struct FnFileCard: View {
                     .padding(6)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-
-            // 网页：点文字栏后，封面下沿上方浮出两个 36px 黑色半透明圆钮（左右各 8px）
-            if actionsOpen {
-                HStack(spacing: 0) {
-                    roundButton("trash.fill", action: onDelete)
-                    Spacer(minLength: 0)
-                    roundButton("pencil", action: onRename)
-                }
-                .padding(.horizontal, 8)
-                .offset(y: coverHeight - 49)
-            }
         }
-        .frame(height: cardHeight)
         .background(Color.white)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
@@ -594,8 +596,12 @@ enum FnPad {
     static var gridColumns: Int { isPad ? 6 : 3 }
     /// 下拉面板每行按钮数
     static var menuPerRow: Int { isPad ? 8 : 4 }
-    /// 下拉面板最大宽度（平板不再横向拉满）
-    static var menuMaxWidth: CGFloat { isPad ? 760 : .infinity }
+    /// 下拉面板最大宽度：都铺满（平板也不留两侧空白），靠内部 padding 收边
+    static var menuMaxWidth: CGFloat { .infinity }
+    /// 下拉面板内边距（平板留得更宽，按钮不贴边）
+    static var menuPadding: CGFloat { isPad ? 22 : 8 }
+    /// 下拉面板按钮间距
+    static var menuGap: CGFloat { isPad ? 10 : 6 }
     /// 下拉面板按钮高度
     static var menuButtonHeight: CGFloat { isPad ? 34 : 28 }
     /// 下拉面板字号
@@ -613,7 +619,7 @@ struct FnMenuPanel: View {
     /// 网页实测（layoutBar）：按钮高 28、字号 11px、白色底 + 1px #3498db 蓝边 + 4px 圆角；
     /// 底板是灰色半透明（rgba(100,100,100,.70)），上边直角、下边 10px 圆角，四周留 8px。
     private var perRow: Int { FnPad.menuPerRow }
-    private let gap: CGFloat = 6
+    private var gap: CGFloat { FnPad.menuGap }
 
     private var rows: [[FnMenuItem]] {
         stride(from: 0, to: items.count, by: perRow).map {
@@ -636,8 +642,8 @@ struct FnMenuPanel: View {
                 }
             }
         }
-        .padding(8)
-        // 平板限宽：按钮不再被拉伸成一整条，面板居中显示
+        .padding(FnPad.menuPadding)
+        // 面板左右贴住屏幕两边，只在内部留边距，按钮不再被拉成一整条
         .frame(maxWidth: FnPad.menuMaxWidth)
         .background(
             UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 10,

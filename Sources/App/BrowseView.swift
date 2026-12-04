@@ -762,10 +762,15 @@ struct BrowseView: View {
         selected = next
     }
 
-    /// 标题栏高度：普通卡封面 145、视频卡封面 80（与 FnFileCard 的 coverHeight 一致）
+    /// 封面高度：跟着卡片实际宽度按比例算（普通卡 0.83、视频卡 1.5 的宽高比），
+    /// 平板上卡片变宽、封面变高，这里的判定线也要跟着变，否则框选会误判成点在标题上
     private func coverHeight(of item: FileItem) -> CGFloat {
         let bracket = item.name.contains("[") || item.name.contains("]")
-        return (item.isVideo && !bracket) ? 80 : 145
+        let ratio: CGFloat = (item.isVideo && !bracket) ? 1.5 : 0.83
+        guard let r = frames[item.path], r.width > 0 else {
+            return (item.isVideo && !bracket) ? 80 : 145
+        }
+        return r.width / ratio
     }
 
     /// 这个点是不是落在某张卡片的标题栏（文件名 / 大小那一块）上
@@ -1125,7 +1130,9 @@ struct BrowseView: View {
     /// 下拉栏整块高度（收起时靠它把面板整块藏到白色导航条后面）
     private var menuPanelHeight: CGFloat {
         let rows = FnPad.menuRows(menuItems.count)
-        return CGFloat(rows) * FnPad.menuButtonHeight + CGFloat(max(0, rows - 1)) * 6 + 16
+        return CGFloat(rows) * FnPad.menuButtonHeight
+            + CGFloat(max(0, rows - 1)) * FnPad.menuGap
+            + FnPad.menuPadding * 2
     }
 
     private func load() async {
