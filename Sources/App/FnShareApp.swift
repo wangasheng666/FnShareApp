@@ -34,6 +34,11 @@ struct FnShareApp: App {
             .animation(.easeInOut(duration: 0.2), value: model.backupVisible)
             .preferredColorScheme(.light)
             .tint(FnColor.blue)
+            // VLC 播完/退出时用 x-callback-url 跳回本 App（fnshare://...），
+            // 这里只把事件广播出去，播放页自己接住并提示
+            .onOpenURL { url in
+                NotificationCenter.default.post(name: .fnVLCReturn, object: url)
+            }
         }
     }
 }

@@ -4,6 +4,11 @@ import QuartzCore
 import AVKit
 // MARK: - 播放器界面
 
+extension Notification.Name {
+    /// 从外接 VLC 跳回来（由 FnShareApp 的 onOpenURL 广播）
+    static let fnVLCReturn = Notification.Name("FnVLCReturn")
+}
+
 enum PlayerPanel: Equatable {
     case none, audio, subtitle, quality, settings, episodes, speed
 }
@@ -302,6 +307,11 @@ struct PlayerView: View {
             if finished { playNext() }
         }
         .onAppear { controller.setRate(rate) }
+        // 从 VLC 跳回来了：暂停着留在这儿，等用户按播放继续
+        .onReceive(NotificationCenter.default.publisher(for: .fnVLCReturn)) { _ in
+            showControls = true
+            model.toast("已从 VLC 返回，按播放继续")
+        }
         .onChange(of: hwDecode) { _, v in
             controller.hwDecode = v
             reopenCurrent()
@@ -1074,6 +1084,32 @@ struct PlayerView: View {
             toggleRow("硬件解码", isOn: $hwDecode)
             toggleRow("长按倍速", isOn: $longPressBoost)
 
+            // 外接 VLC：内置播放器打不开 / 没声音时，把这一集整个交给 VLC 去放
+            Button {
+                panel = .none
+                openInVLC()
+            } label: {
+                HStack {
+                    Text("用 VLC 播放这一集")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white.opacity(0.9))
+                    Spacer()
+                    Image(systemName: "arrow.up.forward.app")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white.opacity(0.7))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            .buttonStyle(.plain)
+
+            Text("跳到 VLC 后画面由它接管，播完 / 退出会自动跳回这里。需要先在 App Store 装 VLC（免费）。VLC 能读 SMB，账号密码已带在链接里。")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.45))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
+
             if !decodeLine.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("编码参数（从文件头实测）")
@@ -1338,6 +1374,62 @@ struct PlayerView: View {
                 await MainActor.run {
                     self.downloading = false
                     model.toast("下载失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    // MARK: - 外接 VLC
+
+    /// 把当前这一集交给 VLC：vlc-x-callback://x-callback-url/stream?url=<smb地址>&x-success=fnshare://...
+    /// VLC 播完（或用户点返回）会打开 x-success，我们的 App 就被拉回来了。
+    private func openInVLC() {
+        guard let item = current else { return }
+
+        // 只探协议本身，不带参数，避免被当成真的一次播放
+        guard let probe = URL(string: "vlc-x-callback://x-callback-url/stream"),
+              UIApplication.shared.canOpenURL(probe) else {
+            model.toast("还没装 VLC：去 App Store 搜「VLC」免费装一个，再回来点这里")
+            return
+        }
+
+        let pwd = model.password(for: server)
+        let candidates = FnUtils.smbURLCandidates(server: server, path: item.path, password: pwd)
+        guard !candidates.isEmpty else {
+            model.toast("这一集没有可用的地址")
+            return
+        }
+
+        // x-callback-url 的参数值要整体百分号编码，VLC 会解一次再交给 SMB 模块解一次
+        func enc(_ s: String) -> String {
+            let unreserved = CharacterSet(charactersIn:
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+            return s.addingPercentEncoding(withAllowedCharacters: unreserved) ?? s
+        }
+
+        let success = "fnshare://x-callback-url/vlcFinished?name=\(enc(item.name))"
+        let failure = "fnshare://x-callback-url/vlcError"
+
+        // 用「常规写法」那个候选：路径里的 ！？# 空格 括号都已经被转义，
+        // VLC 解一次就能拼回真实文件名；真读不到时用户可在 VLC 里手动换一条地址
+        let raw = candidates[0].absoluteString
+
+        guard let stream = URL(string:
+            "vlc-x-callback://x-callback-url/stream?url=\(enc(raw))"
+            + "&x-success=\(enc(success))"
+            + "&x-error=\(enc(failure))") else {
+            model.toast("生成 VLC 链接失败")
+            return
+        }
+
+        // 走之前先把内置播放器暂停，回来时不会两路声音叠在一起
+        if controller.isPlaying { controller.toggle() }
+        model.toast("正在用 VLC 打开：\(item.name)")
+
+        UIApplication.shared.open(stream, options: [:]) { ok in
+            if !ok {
+                DispatchQueue.main.async {
+                    model.toast("跳转 VLC 失败，确认已安装并更新到最新版")
                 }
             }
         }

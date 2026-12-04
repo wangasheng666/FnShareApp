@@ -71,6 +71,14 @@ targets:
         UIStatusBarHidden: false
         UIBackgroundModes:
           - audio
+        # 外接 VLC：跳过去播放，播完由 VLC 用 x-callback-url 跳回本 App
+        CFBundleURLTypes:
+          - CFBundleURLName: com.fnshare.app
+            CFBundleURLSchemes:
+              - fnshare
+        LSApplicationQueriesSchemes:
+          - vlc-x-callback
+          - vlc
 
 schemes:
   FnShare:
