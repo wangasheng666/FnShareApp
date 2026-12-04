@@ -41,6 +41,8 @@ struct PlayerView: View {
     /// 从文件头读出来的真实编码参数：H264 High10 · 10bit · 4:2:0 · L4.1 · 1920×1080
     @State private var decodeLine = ""
     @State private var decodeReason = ""
+    /// 退回共享时记下真实原因（直连超时 / 容器不支持…），面板里要显示出来
+    @State private var fallbackWhy = ""
     @State private var subIndex = -1
     /// 字幕字号（画面底部字幕用）
     @State private var subFontSize: Double = 18
@@ -419,6 +421,16 @@ struct PlayerView: View {
         var extra = controller.stateText
         if extra == "播放中" || extra == "准备中" || extra.isEmpty { extra = "" }
         return extra.isEmpty ? tag : "\(tag) · \(extra)"
+    }
+
+    /// 为什么是软解：优先说参数级原因，参数没问题就说卡在哪条路上
+    private var softReasonText: String {
+        if !decodeReason.isEmpty { return decodeReason }
+        if fnFallbackTag.contains("硬解") { return "" }
+        if !fallbackWhy.isEmpty {
+            return "这套参数（8bit 4:2:0 H264）系统播放器本来能硬解，是直连没跑通（\(fallbackWhy)），退回共享后 VLC 只能软解"
+        }
+        return "没走进系统播放器（容器或取流不支持），VLC 只剩软解这条路"
     }
 
     // MARK: 横竖屏
@@ -955,15 +967,17 @@ struct PlayerView: View {
                     Text(decodeLine)
                         .font(.system(size: 12, weight: .medium)).monospacedDigit()
                         .foregroundStyle(.white.opacity(0.85))
-                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Text(channelBadge)
                         .font(.system(size: 11))
                         .foregroundStyle(.white.opacity(0.5))
-                    if !decodeReason.isEmpty {
-                        Text("所以软解：\(decodeReason)")
+                    if !softReasonText.isEmpty {
+                        Text("为什么软解：\(softReasonText)")
                             .font(.system(size: 11))
                             .foregroundStyle(.orange.opacity(0.9))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -1278,6 +1292,7 @@ struct PlayerView: View {
                                        path: item.path,
                                        password: model.password(for: server)) else { return }
         fnFallbackTag = "共享 · VLC 软解"
+        fallbackWhy = reason ?? ""
         controller.cacheFraction = nil
         controller.fallbackHandler = nil
         controller.backend = .vlc
