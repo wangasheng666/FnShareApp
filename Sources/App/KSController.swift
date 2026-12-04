@@ -153,7 +153,7 @@ final class KSController: NSObject, ObservableObject {
         usingHTTP = false
         let media = VLCMedia(url: url)
         media.addOption(":network-caching=4000")
-        media.addOption(":file-caching=3500")
+        media.addOption(":file-caching=6000")
         applyCommon(media)
         start(media, size: size, autoplay: autoplay)
     }
@@ -203,17 +203,16 @@ final class KSController: NSObject, ObservableObject {
     /// VLC 音量默认 100，稍微抬一点让人声更清楚（不猛拉，避免破音）
     static let volumeGain: Int32 = 118
 
-    /// 开播后补齐音量和音轨：没自动选到音轨的片子，手动挑第一条
+    /// 开播后补齐音量和音轨：只在「根本选不到音轨」时补一次。
+    /// 千万别在已经正常出声时再切一次音轨 —— 切轨会让解码器重启，画面就会「卡一下再继续」。
     private func applyAudioTuning() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self, self.backend == .vlc else { return }
             self.player.audio?.volume = KSController.volumeGain
+            guard self.currentAudio() < 0 else { return }
             let ids = self.audioTrackIDs()
             guard let first = ids.first else { return }
-            let cur = self.currentAudio()
-            if cur < 0 || !ids.contains(cur) {
-                _ = self.callIntSetter("setCurrentAudioTrackIndex:", value: first)
-            }
+            _ = self.callIntSetter("setCurrentAudioTrackIndex:", value: first)
         }
     }
 
