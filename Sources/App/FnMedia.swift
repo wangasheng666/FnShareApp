@@ -187,7 +187,7 @@ final class FnMedia {
         try await itemList(host: host, token: token, body: "{\"page\":1,\"page_size\":500}")
     }
 
-    /// 用「路径尾部」匹配：飞牛里的 path 形如 /vol1/1000/xunlei/Video/xunlei/非硬盘影音库/电影，
+    /// 用「路径尾部」匹配：飞牛里的 path 形如 /vol1/1000/<共享名>/Video/<共享名>/影音库/电影，
      /// 我们在 App 里只拿到共享内的 /非硬盘影音库/电影/xxx.mkv，所以从尾部往前比。
     private func tailMatch(_ itemPath: String, _ parts: [String]) -> Int? {
         let comps = itemPath.split(separator: "/").map(String.init)

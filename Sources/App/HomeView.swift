@@ -348,9 +348,9 @@ struct AddServerView: View {
     var onDone: (AppModel, ServerConfig) -> Void
 
     @State private var name = ""
-    @State private var host = "192.168.31.162"
+    @State private var host = ""
     @State private var port = "445"
-    @State private var user = "wang"
+    @State private var user = ""
     @State private var password = ""
     @State private var showPicker = false
     @State private var alertText: String?
@@ -360,11 +360,11 @@ struct AddServerView: View {
             Form {
                 Section("共享信息") {
                     TextField("显示名称（可留空）", text: $name)
-                    TextField("服务器地址", text: $host)
+                    TextField("服务器地址（如 192.168.x.x）", text: $host)
                         .keyboardType(.decimalPad)
                         .textInputAutocapitalization(.never)
                     TextField("端口", text: $port).keyboardType(.numberPad)
-                    TextField("账号", text: $user).textInputAutocapitalization(.never)
+                    TextField("SMB 用户名", text: $user).textInputAutocapitalization(.never)
                     SecureField("密码", text: $password)
                 }
 
@@ -649,7 +649,7 @@ struct SharePickerView: View {
 
             if showManual {
                 Section("手动填写共享名") {
-                    TextField("共享名，或 共享名/子目录，例如 xunlei/电视剧", text: $manual)
+                    TextField("共享名，或 共享名/子目录，例如 共享名/电视剧", text: $manual)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     Button("用这个路径保存") {

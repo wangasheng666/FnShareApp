@@ -64,7 +64,7 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     /// 飞牛影视 HTTP 直出播放（替掉 SMB）：地址形如
-    /// http://192.168.31.162:5666/v/api/v1/media/range/<media_guid>，必须带 Authorization 头。
+    /// http://<NAS 局域网 IP>:5666/v/api/v1/media/range/<media_guid>，必须带 Authorization 头。
     func openHTTP(_ url: URL, token: String, size: Int64 = 0, autoplay: Bool = true) {
         let media = VLCMedia(url: url)
         expectedBytes = size

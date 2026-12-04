@@ -6,10 +6,10 @@ import UIKit
 struct ServerConfig: Codable, Identifiable, Hashable {
     var id: UUID = UUID()
     var name: String              // 显示名，例如「硬盘隐私1」
-    var host: String              // 192.168.31.162
+    var host: String              // NAS 的局域网 IP，如 192.168.x.x
     var port: Int = 445           // 一般不用改
-    var share: String             // 外接存储-st3000dm001-1er166
-    var user: String = ""         // wang
+    var share: String             // SMB 共享文件夹名
+    var user: String = ""         // SMB 用户名
     var remotePath: String = "/"  // 共享内的起始目录
     var isDefault: Bool = false
     var colorTag: Int = 0
@@ -65,18 +65,12 @@ enum Models {
 
     /// 「保存时选择共享目录」的候选共享名（SMB 共享名大小写不敏感，探测时逐个试连）
     static let candidateShares = [
-        "外接存储-ST3000DM001-1ER166",
-        "外接存储-ST3000VM002-1ET166",
-        "xunlei",
-        "远程挂载-夸克网盘_坚韧不拔的青松",
-        "远程挂载-百度网盘_5事半功倍",
-        "远程挂载-webdav_wang_192.168.31.162_dav",
-        "权限转换",
-        "来自：百度网盘",
-        "影视",
-        "Download",
         "Public",
-        "照片"
+        "Download",
+        "影视",
+        "照片",
+        "共享文件夹",
+        "Share"
     ]
 }
 
