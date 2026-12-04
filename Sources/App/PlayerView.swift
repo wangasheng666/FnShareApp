@@ -90,6 +90,8 @@ struct PlayerView: View {
     @State private var fadeIn: Double = 1
     /// 切集动画进行中：这段时间不接新手势，避免连滑时状态错乱
     @State private var isSwitching = false
+    /// 软解彻底打不开时，是否已经兜底过一次（防止硬解失败又跳回软解的死循环）
+    @State private var vlcGiveUpUsed = false
     /// 铺满画面（点顶栏那个「全屏」按钮切换原始比例 / 铺满）
     @State private var fillScreen = false
     /// 真实安全区（刘海 / 底部横条）：整页忽略安全区后 GeometryProxy 里拿到的是 0，
@@ -1361,6 +1363,8 @@ struct PlayerView: View {
         // 直出不通（token 过期、条目没索引到、代理起不来）自动退回 smb:// 直连，不影响能播。
         controller.stateText = "准备中"
         controller.fallbackHandler = nil
+        controller.onVLCGiveUp = nil
+        vlcGiveUpUsed = false
         if useFnPlay {
             // MP4/MOV 这类苹果原生容器：直接拿 SMB 区间喂给系统播放器 → 真硬解
             let ext = (item.name as NSString).pathExtension.lowercased()
@@ -1480,6 +1484,18 @@ struct PlayerView: View {
         controller.cacheFraction = nil
         controller.fallbackHandler = nil
         controller.backend = .vlc
+        // 软解连打开都失败（名字超长/字符太怪，地址怎么拼都对不上）：改用内置 SMB 读取 + 硬解
+        let curTok = token ?? controller.openToken
+        controller.onVLCGiveUp = { [self] in
+            guard controller.openToken == curTok else { return }
+            if vlcGiveUpUsed {
+                controller.stateText = "播放失败"
+                controller.errorText = "这个文件打不开（名字太长或字符不支持），可点重试"
+                return
+            }
+            vlcGiveUpUsed = true
+            openViaRawSMB(item: item, resume: resume, token: curTok)
+        }
         controller.open(urls: urls, size: item.size)
         probeDecodeInfo(item: item)
         let tok = token ?? controller.openToken
@@ -1490,6 +1506,29 @@ struct PlayerView: View {
             }
         }
         if let r = reason { model.toast("\(r)，已退回共享直连") }
+    }
+
+    /// 最后一道兜底：用应用内 SMB（AMSMB2）按**原始名字**读，完全不经过 URL 编码和地址解析。
+    /// 这条路只能用系统播放器（硬解），所以只在前面的软解彻底打不开时才启用。
+    private func openViaRawSMB(item: FileItem, resume: Double, token: Int) {
+        fnFallbackTag = "共享 · 硬解（内置读取）"
+        fallbackWhy = "软解打不开，改用内置 SMB 读取"
+        controller.cacheFraction = nil
+        controller.onVLCGiveUp = nil
+        controller.backend = .av
+        // 硬解也失败就直接报错，不再跳回软解，否则会来回死循环
+        controller.fallbackHandler = nil
+        controller.openSMBAV(server: server,
+                             password: model.password(for: server),
+                             path: item.path,
+                             size: item.size)
+        probeDecodeInfo(item: item)
+        if resume > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                guard controller.openToken == token else { return }
+                controller.seek(resume)
+            }
+        }
     }
 
     private func probeDecodeInfo(item: FileItem) {

@@ -62,6 +62,8 @@ final class KSController: NSObject, ObservableObject {
         return p < seekTargetPos - 0.03
     }
     var fallbackHandler: ((String) -> Void)?
+    /// 软解连「打开」都做不到时（名字太长/编码怪异），交给外层用应用内 SMB 读 + 硬解兜底
+    var onVLCGiveUp: (() -> Void)?
     /// 走本地缓存代理时，由代理直接给「已缓存到整片哪」的比例（比 statistics 准，也能看到预读窗口）
     var cacheFraction: (() -> Double)?
     private var usingHTTP = false
@@ -238,6 +240,7 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func stop() {
+        onVLCGiveUp = nil
         teardownAV()
         player.stop()
         player.media = nil
@@ -794,6 +797,12 @@ extension KSController: VLCMediaPlayerDelegate {
                             guard let self, self.lastURL == u else { return }
                             self.startVLCOpen(u, size: sz, autoplay: true)
                         }
+                    } else if let cb = self.onVLCGiveUp {
+                        // 三种写法 + 重开一次全失败：交给应用内 SMB 读取（不经过任何字符串编码）
+                        self.onVLCGiveUp = nil
+                        self.stateText = "换用内置读取…"
+                        self.errorText = nil
+                        cb()
                     } else {
                         self.stateText = "播放失败"
                         self.errorText = "打不开片源（网络或格式不支持），可点重试"
