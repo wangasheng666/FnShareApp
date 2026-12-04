@@ -119,9 +119,8 @@ actor SMBStore {
     func readRange(server: ServerConfig, password: String, path: String,
                    offset: UInt64, length: Int) async throws -> Data {
         let c = try await client(server, password: password)
-        let h = try await c.openFile(atPath: path)
-        defer { Task { try? await h.close() } }
-        return try await h.read(offset: offset, length: length)
+        return try await c.contents(atPath: path, range: offset..<(offset + UInt64(max(1, length))),
+                                    progress: nil)
     }
 
     func readData(server: ServerConfig, password: String, path: String, maxSize: Int64 = 40 * 1024 * 1024) async throws -> Data {
