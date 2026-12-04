@@ -378,8 +378,8 @@ struct PlayerView: View {
                         lastScrubSeek = now
                         controller.scrubTo(t)
                     }
-                } else if !showControls && !locked && !isLandscapeNow {
-                    // 竖屏 + 控制层隐藏：画面 1:1 跟手（抖音式），松手再看滑没滑够
+                } else if !showControls && !locked {
+                    // 控制层隐藏：画面 1:1 跟手（抖音式），松手再看滑没滑够（横竖屏都可用）
                     dragOffset = CGSize(width: 0, height: h)
                 }
             }
@@ -427,8 +427,8 @@ struct PlayerView: View {
                     return
                 }
 
-                // 拖动：只有「竖屏、控制层隐藏、未锁屏」才允许上下切换
-                guard !showControls, !locked, !isLandscapeNow else {
+                // 拖动：只有「控制层隐藏、未锁屏」才允许上下切换（横竖屏都可用）
+                guard !showControls, !locked else {
                     withAnimation(.easeOut(duration: 0.15)) { dragOffset = .zero }
                     return
                 }
