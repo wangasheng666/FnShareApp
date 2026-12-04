@@ -88,6 +88,8 @@ struct PlayerView: View {
     @State private var dragOffset: CGSize = .zero
     /// 切集后淡入（抖音式：滑走 → 换片 → 淡回来）
     @State private var fadeIn: Double = 1
+    /// 切集动画进行中：这段时间不接新手势，避免连滑时状态错乱
+    @State private var isSwitching = false
     /// 铺满画面（点顶栏那个「全屏」按钮切换原始比例 / 铺满）
     @State private var fillScreen = false
     /// 真实安全区（刘海 / 底部横条）：整页忽略安全区后 GeometryProxy 里拿到的是 0，
@@ -374,6 +376,8 @@ struct PlayerView: View {
                 }
                 cancelLongPressTimer()
                 guard !locked else { return }
+                // 切集动画进行中先不接新手势，免得两次滑动叠在一起卡住
+                guard !isSwitching else { return }
 
                 if abs(w) > abs(h) {
                     // 横向滑动 = 快进 / 快退（全宽约 4 分钟）
@@ -455,26 +459,33 @@ struct PlayerView: View {
                 let up = h < 0
                 let target = up ? index + 1 : index - 1
 
-                // 没滑够 / 没有相邻集：弹回原位
-                guard abs(h) > screenH * 0.22 || abs(predicted) > screenH * 0.5,
-                      episodes.indices.contains(target) else {
+                // 抖音式轻推：位移超过 60pt 或甩手预测量超过 110pt 就换集（原来要滑 1/5 屏，太费劲）
+                let flicked = abs(h) > 60 || abs(predicted) > 110
+
+                // 没滑够 / 没有相邻集：弹回原位，同时把临时状态清干净，下一次滑动照样能用
+                guard flicked, episodes.indices.contains(target) else {
                     if abs(h) > 40, !episodes.indices.contains(target) {
                         model.toast(up ? "已经是最后一集" : "已经是第一集")
                     }
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { dragOffset = .zero }
+                    withAnimation(.interpolatingSpring(stiffness: 240, damping: 26)) { dragOffset = .zero }
                     return
                 }
 
-                // 滑够了：画面整块滑出 → 换片 → 淡入回来
+                // 滑够了：画面快速滑出 → 换片 → 淡入回来（比原来更短更跟手）
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                withAnimation(.easeOut(duration: 0.2)) {
-                    dragOffset = CGSize(width: 0, height: up ? -screenH : screenH)
+                isSwitching = true
+                withAnimation(.easeOut(duration: 0.16)) {
+                    dragOffset = CGSize(width: 0, height: up ? -screenH * 0.55 : screenH * 0.55)
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [self] in
                     fadeIn = 0
                     dragOffset = .zero
                     if up { playNext() } else { playPrevious() }
-                    withAnimation(.easeIn(duration: 0.3)) { fadeIn = 1 }
+                    withAnimation(.easeIn(duration: 0.26)) { fadeIn = 1 }
+                    // 动画窗口结束后彻底解锁，避免连滑时状态卡住
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [self] in
+                        isSwitching = false
+                    }
                 }
             }
     }
@@ -1334,6 +1345,10 @@ struct PlayerView: View {
         guard episodes.indices.contains(i) else { return }
         // 每换一次片源领一个新 token：老的异步回调（8 秒看门狗、AV 失败兜底）看到 token 变了就不再动播放器
         let tok = controller.beginOpen()
+        // 换片时把跟手/淡入这些临时状态归位，避免上一轮的动画残留把新画面挡住
+        dragOffset = .zero
+        if fadeIn < 1 { fadeIn = 1 }
+        isSwitching = false
         index = i
         seekValue = resume
         firstFrame = false
