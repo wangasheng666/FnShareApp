@@ -115,6 +115,15 @@ actor SMBStore {
     }
 
     // MARK: 读文件（封面 / 字幕 / 小图）
+    /// 按字节区间读一小段（用于读片头/片尾的 moov，不用把几十 G 的片子整份读下来）
+    func readRange(server: ServerConfig, password: String, path: String,
+                   offset: UInt64, length: Int) async throws -> Data {
+        let c = try await client(server, password: password)
+        let h = try await c.openFile(atPath: path)
+        defer { Task { try? await h.close() } }
+        return try await h.read(offset: offset, length: length)
+    }
+
     func readData(server: ServerConfig, password: String, path: String, maxSize: Int64 = 40 * 1024 * 1024) async throws -> Data {
         let c = try await client(server, password: password)
         if let attrs = try? await c.attributesOfItem(atPath: path) {

@@ -38,6 +38,9 @@ struct PlayerView: View {
     @State private var lockButtonVisible = true
     @State private var panel: PlayerPanel = .none
     @State private var subtitleOn = false
+    /// 从文件头读出来的真实编码参数：H264 High10 · 10bit · 4:2:0 · L4.1 · 1920×1080
+    @State private var decodeLine = ""
+    @State private var decodeReason = ""
     @State private var subIndex = -1
     /// 字幕字号（画面底部字幕用）
     @State private var subFontSize: Double = 18
@@ -922,6 +925,29 @@ struct PlayerView: View {
             toggleRow("硬件解码", isOn: $hwDecode)
             toggleRow("长按倍速", isOn: $longPressBoost)
 
+            if !decodeLine.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("编码参数（从文件头实测）")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.45))
+                    Text(decodeLine)
+                        .font(.system(size: 12, weight: .medium)).monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(channelBadge)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.5))
+                    if !decodeReason.isEmpty {
+                        Text("所以软解：\(decodeReason)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.orange.opacity(0.9))
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
+
             // 实时缓存状态（能直接看出到底有没有在下载）
             TimelineView(.periodic(from: .now, by: 0.5)) { _ in
                 HStack(spacing: 8) {
@@ -1234,10 +1260,27 @@ struct PlayerView: View {
         controller.fallbackHandler = nil
         controller.backend = .vlc
         controller.open(url, size: item.size)
+        probeDecodeInfo(item: item)
         if resume > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { controller.seek(resume) }
         }
         if let r = reason { model.toast("\(r)，已退回共享直连") }
+    }
+
+    private func probeDecodeInfo(item: FileItem) {
+        decodeLine = "读取编码参数…"
+        decodeReason = ""
+        let pwd = model.password(for: server)
+        let path = item.path
+        let size = item.size
+        Task {
+            guard let r = await VideoProbe.describe(server: server, password: pwd, path: path, size: size) else {
+                decodeLine = "容器里没读到 avcC（可能是 MKV/封装不规范）"
+                return
+            }
+            decodeLine = r.0
+            decodeReason = r.1 ?? ""
+        }
     }
 
     private func playNext() {
