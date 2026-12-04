@@ -170,6 +170,70 @@ enum FnUtils {
     }
 }
 
+// MARK: - 播放方式（内置 / 外接 VLC）
+
+enum FnPlayMode {
+    /// true = 点视频直接跳 VLC；false = 走内置播放器
+    static let storageKey = "fn.playMode.external"
+
+    /// 默认外接。第一次用（键不存在）返回 true。
+    static var isExternal: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: storageKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: storageKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: storageKey) }
+    }
+
+    /// 刚从 VLC 跳出去的那一集路径：回到 App 时用它做「高亮 + 滚到中间」
+    static let pendingPathKey = "fn.vlc.pendingPath"
+    static var pendingPath: String? {
+        get { UserDefaults.standard.string(forKey: pendingPathKey) }
+        set {
+            if let v = newValue { UserDefaults.standard.set(v, forKey: pendingPathKey) }
+            else { UserDefaults.standard.removeObject(forKey: pendingPathKey) }
+        }
+    }
+}
+
+/// 把一集交给外部 VLC 播放。所有拼链接的脏活集中在这里，列表页和播放页共用。
+enum FnVLC {
+    /// 没装 VLC 时 canOpenURL 返回 false（Info.plist 里已登记 vlc-x-callback 白名单）
+    static var installed: Bool {
+        guard let probe = URL(string: "vlc-x-callback://x-callback-url/stream") else { return false }
+        return UIApplication.shared.canOpenURL(probe)
+    }
+
+    /// x-callback-url 的参数值整体百分号编码：只留 unreserved，其余全转
+    private static func enc(_ s: String) -> String {
+        let unreserved = CharacterSet(charactersIn:
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        return s.addingPercentEncoding(withAllowedCharacters: unreserved) ?? s
+    }
+
+    /// 跳转。返回 false 表示没装 VLC 或链接拼不出来。
+    /// 成功后把 path 记进 FnPlayMode.pendingPath，供回来时高亮定位。
+    @discardableResult
+    static func play(server: ServerConfig, path: String, password: String) -> Bool {
+        guard installed else { return false }
+        let candidates = FnUtils.smbURLCandidates(server: server, path: path, password: password)
+        guard let first = candidates.first else { return false }
+
+        // 只编码媒体地址；回调地址必须原样给 VLC，否则它解不回来就跳不回我们
+        let success = "fnshare://vlc-done"
+        let failure = "fnshare://vlc-error"
+        guard let url = URL(string:
+            "vlc-x-callback://x-callback-url/stream?url=\(enc(first.absoluteString))"
+            + "&x-success=\(success)"
+            + "&x-error=\(failure)"
+            + "&x-source=\(enc("飞牛共享"))") else { return false }
+
+        FnPlayMode.pendingPath = path
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        return true
+    }
+}
+
 // MARK: - 图片缓存（封面）
 
 final class ImageCache {

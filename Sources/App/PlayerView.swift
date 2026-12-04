@@ -1403,59 +1403,24 @@ struct PlayerView: View {
 
     /// 把当前这一集交给 VLC：vlc-x-callback://x-callback-url/stream?url=<smb地址>&x-success=fnshare://...
     /// VLC 播完（或用户点返回）会打开 x-success，我们的 App 就被拉回来了。
+    /// 拼链接的逻辑统一在 FnVLC 里，列表页那条路径用的是同一套。
     private func openInVLC() {
         guard let item = current else { return }
 
-        // 只探协议本身，不带参数，避免被当成真的一次播放
-        guard let probe = URL(string: "vlc-x-callback://x-callback-url/stream"),
-              UIApplication.shared.canOpenURL(probe) else {
+        guard FnVLC.installed else {
             model.toast("还没装 VLC：去 App Store 搜「VLC」免费装一个，再回来点这里")
-            return
-        }
-
-        let pwd = model.password(for: server)
-        let candidates = FnUtils.smbURLCandidates(server: server, path: item.path, password: pwd)
-        guard !candidates.isEmpty else {
-            model.toast("这一集没有可用的地址")
-            return
-        }
-
-        // x-callback-url 的参数值要整体百分号编码，VLC 会解一次再交给 SMB 模块解一次
-        func enc(_ s: String) -> String {
-            let unreserved = CharacterSet(charactersIn:
-                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
-            return s.addingPercentEncoding(withAllowedCharacters: unreserved) ?? s
-        }
-
-        let success = "fnshare://vlc-done"
-        let failure = "fnshare://vlc-error"
-
-        // 用「常规写法」那个候选：路径里的 ！？# 空格 括号都已经被转义，
-        // VLC 解一次就能拼回真实文件名；真读不到时用户可在 VLC 里手动换一条地址
-        let raw = candidates[0].absoluteString
-
-        // 注意：只把媒体地址编码，回调地址必须原样给 VLC。
-        // 之前把 x-success 也一起百分号编码，VLC 不一定会解回来，那就谁都跳不回来。
-        guard let stream = URL(string:
-            "vlc-x-callback://x-callback-url/stream?url=\(enc(raw))"
-            + "&x-success=\(success)"
-            + "&x-error=\(failure)"
-            + "&x-source=\(enc("飞牛共享"))") else {
-            model.toast("生成 VLC 链接失败")
             return
         }
 
         // 走之前先把内置播放器暂停，回来时不会两路声音叠在一起
         if controller.isPlaying { controller.toggle() }
         vlcHandoff = true
-        model.toast("正在用 VLC 打开：\(item.name)")
 
-        UIApplication.shared.open(stream, options: [:]) { ok in
-            if !ok {
-                DispatchQueue.main.async {
-                    model.toast("跳转 VLC 失败，确认已安装并更新到最新版")
-                }
-            }
+        if FnVLC.play(server: server, path: item.path, password: model.password(for: server)) {
+            model.toast("正在用 VLC 打开：\(item.name)")
+        } else {
+            vlcHandoff = false
+            model.toast("跳转 VLC 失败，确认已安装并更新到最新版")
         }
     }
 

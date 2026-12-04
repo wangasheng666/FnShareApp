@@ -29,6 +29,8 @@ struct ConflictCtx: Equatable {
 struct BrowseView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
+    /// 点视频用「内置播放」还是「外接 VLC」。默认外接，选择会持久保存。
+    @AppStorage(FnPlayMode.storageKey) private var externalPlay: Bool = true
     let serverID: UUID
     let path: String
 
@@ -252,6 +254,21 @@ struct BrowseView: View {
         .fullScreenCover(item: $playTarget, onDismiss: { refocusLastOpened() }) { t in
             PlayerView(server: t.server, episodes: t.episodes, startIndex: t.start)
                 .environmentObject(model)
+        }
+        // 从外接 VLC 跳回来：把刚播的那一集高亮并滚到屏幕中间
+        .onReceive(NotificationCenter.default.publisher(for: .fnVLCReturn)) { note in
+            if let p = FnPlayMode.pendingPath {
+                lastOpenedPath = p
+                FnPlayMode.pendingPath = nil
+            }
+            // 等这一帧布局稳定再定位（刚从后台回来时列表可能还在重排版）
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                refocusLastOpened()
+            }
+            let u = note.object as? URL
+            if (u?.host ?? "").contains("error") {
+                model.toast("VLC 打不开这一集，已回到列表")
+            }
         }
         .fullScreenCover(item: $previewItem, onDismiss: { refocusLastOpened() }) { item in
             ImagePreview(server: server!, password: pwd,
@@ -508,6 +525,14 @@ struct BrowseView: View {
             shortcutName = ""
             shortcutContent = ""
             showAddShortcut = true
+        })
+        // 播放方式切换：名字显示当前生效的那个，点一下换成另一个
+        // 外接=蓝底白字（当前在用外接），内置=白底蓝字
+        items.append(FnMenuItem(title: externalPlay ? "外接播放" : "内置播放",
+                                style: externalPlay ? .blue : .white,
+                                disabled: false) {
+            externalPlay.toggle()
+            model.toast(externalPlay ? "点视频将跳转 VLC 播放" : "点视频将用内置播放器播放")
         })
         return items
     }
@@ -1223,6 +1248,17 @@ struct BrowseView: View {
             if model.coverPickMode {
                 actionsOpenPath = nil
                 pickTarget = item
+                return
+            }
+            // 外接播放：直接交给 VLC，不进内置播放页
+            if externalPlay {
+                lastOpenedPath = item.path
+                if let s = server,
+                   FnVLC.play(server: s, path: item.path, password: model.password(for: s)) {
+                    model.toast("正在用 VLC 打开：\(item.name)")
+                } else {
+                    model.toast("没找到 VLC：去 App Store 免费装一个，或在功能栏切回「内置播放」")
+                }
                 return
             }
             let videos = shownList.filter { $0.isVideo }
