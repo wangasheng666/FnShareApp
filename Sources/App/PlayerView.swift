@@ -95,6 +95,9 @@ struct PlayerView: View {
     @State private var chromeInsets: UIEdgeInsets = .zero
     /// 每次转屏/换尺寸 +1，选集面板靠它重新把当前集滚到中间
     @State private var layoutEpoch = 0
+    /// 面板 / 选集列表的真实内容高度（让面板贴着内容长，别空一大块）
+    @State private var panelContentH: CGFloat = 0
+    @State private var episodesContentH: CGFloat = 0
 
     init(server: ServerConfig, episodes: [FileItem], startIndex: Int) {
         self.server = server
@@ -796,12 +799,21 @@ struct PlayerView: View {
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        // 量出这一屏真实内容有多高，面板就长多高，不再留一大块空底
+                        .background(
+                            GeometryReader { gg in
+                                Color.clear.preference(key: PanelContentHKey.self, value: gg.size.height)
+                            }
+                        )
+                    }
+                    .frame(height: min(max(panelContentH, 44), max(120, g.size.height - 100)))
+                    .onPreferenceChange(PanelContentHKey.self) { h in
+                        if abs(h - panelContentH) > 0.5 { panelContentH = h }
                     }
                 }
                 .frame(width: FnPad.isPad
                        ? min(420, max(260, g.size.width * 0.38))
                        : min(300, max(190, g.size.width - 56)))
-                .frame(maxHeight: max(150, g.size.height))
                 .background(Color(hex: 0x161618).opacity(0.94), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .padding(.trailing, 10)
@@ -1172,9 +1184,18 @@ struct PlayerView: View {
                     }
                 }
                 .padding(.vertical, 4)
+                // 量出全部剧集真实高度，面板只占这么多（超上限才滚动）
+                .background(
+                    GeometryReader { gg in
+                        Color.clear.preference(key: EpisodesContentHKey.self, value: gg.size.height)
+                    }
+                )
             }
             // 平板屏幕高很多，选集能多摆好几条，这里放开高度，只有手机才掐在 320
-            .frame(maxHeight: FnPad.isPad ? 620 : 320)
+            .frame(height: min(max(episodesContentH, 44), FnPad.isPad ? 620 : 320))
+            .onPreferenceChange(EpisodesContentHKey.self) { h in
+                if abs(h - episodesContentH) > 0.5 { episodesContentH = h }
+            }
             .onAppear {
                 scrollEpisodesToCurrent(proxy)
             }
@@ -1311,6 +1332,8 @@ struct PlayerView: View {
 
     private func play(at i: Int, resume: Double = 0) {
         guard episodes.indices.contains(i) else { return }
+        // 每换一次片源领一个新 token：老的异步回调（8 秒看门狗、AV 失败兜底）看到 token 变了就不再动播放器
+        let tok = controller.beginOpen()
         index = i
         seekValue = resume
         firstFrame = false
@@ -1327,12 +1350,12 @@ struct PlayerView: View {
             // MP4/MOV 这类苹果原生容器：直接拿 SMB 区间喂给系统播放器 → 真硬解
             let ext = (item.name as NSString).pathExtension.lowercased()
             if ["mp4", "m4v", "mov"].contains(ext) {
-                openViaSMBHard(item: item, resume: resume)
+                openViaSMBHard(item: item, resume: resume, token: tok)
             } else {
-                openViaSMB(item: item, resume: resume, reason: nil)
+                openViaSMB(item: item, resume: resume, reason: nil, token: tok)
             }
         } else {
-            openViaSMB(item: item, resume: resume, reason: nil)
+            openViaSMB(item: item, resume: resume, reason: nil, token: tok)
         }
         controller.setRate(rate)
         loadSubtitle(for: item)
@@ -1391,13 +1414,16 @@ struct PlayerView: View {
     }
 
     /// SMB 直读 + 系统播放器（AVPlayer）硬解：不走 HTTP、不依赖飞牛影视
-    private func openViaSMBHard(item: FileItem, resume: Double) {
+    private func openViaSMBHard(item: FileItem, resume: Double, token: Int? = nil) {
+        let tok = token ?? controller.openToken
         fnFallbackTag = "共享 · 硬解"
         fallbackWhy = ""
         controller.cacheFraction = nil
         controller.backend = .av
         controller.fallbackHandler = { [self] err in
-            openViaSMB(item: item, resume: resume, reason: "系统播放器打不开：\(err)")
+            // 已经被新的切集取代就不管了，否则会把上一个视频又拉回来
+            guard controller.openToken == tok else { return }
+            openViaSMB(item: item, resume: resume, reason: "系统播放器打不开：\(err)", token: tok)
         }
         controller.openSMBAV(server: server,
                              password: model.password(for: server),
@@ -1406,21 +1432,23 @@ struct PlayerView: View {
         probeDecodeInfo(item: item)
         if resume > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                guard controller.openToken == tok else { return }
                 controller.seek(resume)
             }
         }
         // 看门狗：8 秒还没画面就退回 VLC，避免一直转圈
         let file = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [self] in
+            guard controller.openToken == tok else { return }
             if controller.backend == .av,
                controller.stateText == "正在打开" || controller.stateText == "准备中" {
-                openViaSMB(item: file, resume: resume, reason: "SMB 直读 8 秒没出画面")
+                openViaSMB(item: file, resume: resume, reason: "SMB 直读 8 秒没出画面", token: tok)
             }
         }
     }
 
     /// SMB 直连兜底（原来的路径）
-    private func openViaSMB(item: FileItem, resume: Double, reason: String?) {
+    private func openViaSMB(item: FileItem, resume: Double, reason: String?, token: Int? = nil) {
         FnLocalProxy.shared.note(reason == nil ? "SMB 直连中（不走缓存）" : "回退 SMB：\(reason ?? "")")
         guard let url = FnUtils.smbURL(server: server,
                                        path: item.path,
@@ -1432,8 +1460,12 @@ struct PlayerView: View {
         controller.backend = .vlc
         controller.open(url, size: item.size)
         probeDecodeInfo(item: item)
+        let tok = token ?? controller.openToken
         if resume > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { controller.seek(resume) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                guard controller.openToken == tok else { return }
+                controller.seek(resume)
+            }
         }
         if let r = reason { model.toast("\(r)，已退回共享直连") }
     }

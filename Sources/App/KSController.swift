@@ -110,6 +110,16 @@ final class KSController: NSObject, ObservableObject {
 
     // MARK: 打开片源
 
+    /// 每开一次片源 +1。异步回调（看门狗 / AV 失败兜底 / 续播定位）先比对它，
+    /// 不是最新那一次就什么都不做，避免快速切集时把上一条又拉回来
+    var openToken: Int = 0
+
+    @discardableResult
+    func beginOpen() -> Int {
+        openToken += 1
+        return openToken
+    }
+
     func openHTTP(_ url: URL, token: String, size: Int64 = 0, autoplay: Bool = true) {
         if backend == .av {
             openWithAV(url, token: token, size: size, autoplay: autoplay)
@@ -152,6 +162,10 @@ final class KSController: NSObject, ObservableObject {
     }
 
     private func start(_ media: VLCMedia, size: Int64, autoplay: Bool) {
+        // 换片前先把上一条彻底停掉：否则快速连续切集时 VLC 容易继续吐上一条的流，标题换了画面没换
+        if player.isPlaying || player.media != nil {
+            player.stop()
+        }
         expectedBytes = size
         position = 0
         buffered = 0
