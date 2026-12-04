@@ -1431,6 +1431,11 @@ struct PlayerView: View {
     /// SMB 直读 + 系统播放器（AVPlayer）硬解：不走 HTTP、不依赖飞牛影视
     private func openViaSMBHard(item: FileItem, resume: Double, token: Int? = nil) {
         let tok = token ?? controller.openToken
+        // 这集已经验证过“系统播放器读不出音轨”，直接软解，不要再来一次无声播放
+        if controller.needsSoftDecode(path: item.path) {
+            openViaSMB(item: item, resume: resume, reason: "该片音轨系统播放器读不到，固定软解", token: tok)
+            return
+        }
         fnFallbackTag = "共享 · 硬解"
         fallbackWhy = ""
         controller.cacheFraction = nil

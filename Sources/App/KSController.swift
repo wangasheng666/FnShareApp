@@ -91,6 +91,12 @@ final class KSController: NSObject, ObservableObject {
     private var avLastBufSec: Double = 0
     private var avLoader: AnyObject?
     private var avLastError: String = ""
+    /// 系统播放器读不出音轨的片子（同一次启动内记住，直接走软解，不再试硬解）
+    private var softOnlyPaths = Set<String>()
+    private var lastOpenPath: String = ""
+
+    /// 这一集是否已知“硬解会无声”，需要直接软解
+    func needsSoftDecode(path: String) -> Bool { softOnlyPaths.contains(path) }
 
     override init() {
         super.init()
@@ -531,6 +537,7 @@ final class KSController: NSObject, ObservableObject {
     func openSMBAV(server: ServerConfig, password: String, path: String,
                    size: Int64, autoplay: Bool = true) {
         backend = .av
+        lastOpenPath = path
         let pair = FnSMBLoader.makeAsset(server: server, password: password,
                                          path: path, size: size)
         avLoader = pair.1
@@ -643,14 +650,21 @@ final class KSController: NSObject, ObservableObject {
     /// 系统播放器 + SMB 直读时，MP4 里的 AAC 音轨偶尔解析不全：画面正常、声音全无。
     /// 这里补选音轨；实在选不上就转软解 —— 宁可软解，也不要「有画面没声音」。
     private func ensureAVAudio(_ it: AVPlayerItem) {
-        guard let g = it.asset.mediaSelectionGroup(forMediaCharacteristic: .audible),
-              !g.options.isEmpty else { return }
-        if let cur = it.currentMediaSelection.selectedMediaOption(in: g), cur.isPlayable { return }
-        if let opt = g.options.first(where: { $0.isPlayable }) { it.select(opt, in: g) }
-        if it.currentMediaSelection.selectedMediaOption(in: g)?.isPlayable == true { return }
+        let audioTracks = it.asset.tracks(withMediaType: .audio)
+        if let g = it.asset.mediaSelectionGroup(forMediaCharacteristic: .audible), !g.options.isEmpty {
+            if let cur = it.currentMediaSelection.selectedMediaOption(in: g), cur.isPlayable { return }
+            if let opt = g.options.first(where: { $0.isPlayable }) { it.select(opt, in: g) }
+            if it.currentMediaSelection.selectedMediaOption(in: g)?.isPlayable == true { return }
+        } else if !audioTracks.isEmpty {
+            // 有音轨、只是没有语言分组：系统播放器会默认播第一条，不用管
+            return
+        }
+        // 走到这里：系统播放器一条音轨都看不见（这些片子飞牛/VLC 能读出 2~3 条 AAC）
+        // → 把这集记为“只能软解”，并立刻转软解，别再让用户看无声画面
+        if !lastOpenPath.isEmpty { softOnlyPaths.insert(lastOpenPath) }
         guard !avFallbackFired else { return }
         avFallbackFired = true
-        avLastError = "系统播放器选不上音轨（该文件音轨为 AAC），转软解保证有声音"
+        avLastError = "系统播放器读不出该文件的音轨（文件里是 AAC），已转软解"
         avFailedToSMB()
     }
 
