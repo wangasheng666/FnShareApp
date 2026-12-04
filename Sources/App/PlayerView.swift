@@ -86,6 +86,8 @@ struct PlayerView: View {
     @State private var dlSpeed: String = ""
     /// 上下滑动切集时画面的跟手位移
     @State private var dragOffset: CGSize = .zero
+    /// 切集后淡入（抖音式：滑走 → 换片 → 淡回来）
+    @State private var fadeIn: Double = 1
     /// 铺满画面（点顶栏那个「全屏」按钮切换原始比例 / 铺满）
     @State private var fillScreen = false
 
@@ -102,6 +104,11 @@ struct PlayerView: View {
         GeometryReader { geo in
         ZStack {
             Color.black.ignoresSafeArea()
+
+            // 滑动切集时，画面滑走露出来的这层（固定不动）
+            swipeHintUnderlay
+
+            ZStack {
 
             KSVideoView(controller: controller)
                 .frame(width: geo.size.width, height: geo.size.height)
@@ -248,8 +255,10 @@ struct PlayerView: View {
                 .background(Color(hex: 0x161618).opacity(0.95), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         }
-        // 跟手：上下拖动时整页轻微跟随
-        .offset(y: dragOffset.height)
+            // 跟手：上下拖动时整页跟随；切集后淡入
+            .offset(y: dragOffset.height)
+            .opacity(fadeIn)
+        }
         .statusBarHidden(true)
         .task { startIfNeeded() }
         // 轨道解析完成（音轨/字幕菜单可以刷新了）
@@ -287,6 +296,39 @@ struct PlayerView: View {
         let dur = controller.durationSeconds()
         let s = max(0, Int(p * dur))
         return String(format: "%02d:%02d", s / 60, s % 60)
+    }
+
+    // MARK: 滑动切集提示层
+
+    /// 内容滑走时露出的底：上滑显示下一集，下滑显示上一集
+    @ViewBuilder
+    private var swipeHintUnderlay: some View {
+        if dragOffset.height != 0 {
+            let up = dragOffset.height < 0
+            let target = up ? index + 1 : index - 1
+            let name = episodes.indices.contains(target) ? episodes[target].name : "没有更多了"
+            let prog = min(1, abs(dragOffset.height) / 110)
+
+            VStack(spacing: 8) {
+                Image(systemName: up ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 20, weight: .semibold))
+                Text(up ? "下一集" : "上一集")
+                    .font(.system(size: 13, weight: .medium))
+                Text(name)
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+            }
+            .foregroundStyle(.white.opacity(0.9))
+            .padding(.horizontal, 24)
+            .padding(.vertical, 18)
+            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: up ? .bottom : .top)
+            .padding(.bottom, up ? 90 : 0)
+            .padding(.top, up ? 0 : 120)
+            .opacity(Double(prog))
+            .allowsHitTesting(false)
+        }
     }
 
     // MARK: 手势（单击显隐控制层 / 上下滑动切换上一集下一集，像短视频那样）
@@ -336,8 +378,9 @@ struct PlayerView: View {
                         lastScrubSeek = now
                         controller.scrubTo(t)
                     }
-                } else if !showControls {
-                    dragOffset = CGSize(width: 0, height: h * 0.35)
+                } else if !showControls && !locked && !isLandscapeNow {
+                    // 竖屏 + 控制层隐藏：画面 1:1 跟手（抖音式），松手再看滑没滑够
+                    dragOffset = CGSize(width: 0, height: h)
                 }
             }
             .onEnded { v in
@@ -384,19 +427,38 @@ struct PlayerView: View {
                     return
                 }
 
-                // 拖动：只有「控制层隐藏且未锁屏」才允许上下切换
-                guard !showControls, !locked else {
+                // 拖动：只有「竖屏、控制层隐藏、未锁屏」才允许上下切换
+                guard !showControls, !locked, !isLandscapeNow else {
                     withAnimation(.easeOut(duration: 0.15)) { dragOffset = .zero }
                     return
                 }
 
                 let predicted = v.predictedEndTranslation.height
-                if h < -80 || predicted < -220 {
-                    playNext()
-                } else if h > 80 || predicted > 220 {
-                    playPrevious()
+                let screenH = max(1, UIScreen.main.bounds.height)
+                let up = h < 0
+                let target = up ? index + 1 : index - 1
+
+                // 没滑够 / 没有相邻集：弹回原位
+                guard abs(h) > screenH * 0.22 || abs(predicted) > screenH * 0.5,
+                      episodes.indices.contains(target) else {
+                    if abs(h) > 40, !episodes.indices.contains(target) {
+                        model.toast(up ? "已经是最后一集" : "已经是第一集")
+                    }
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { dragOffset = .zero }
+                    return
                 }
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) { dragOffset = .zero }
+
+                // 滑够了：画面整块滑出 → 换片 → 淡入回来
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.easeOut(duration: 0.2)) {
+                    dragOffset = CGSize(width: 0, height: up ? -screenH : screenH)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    fadeIn = 0
+                    dragOffset = .zero
+                    if up { playNext() } else { playPrevious() }
+                    withAnimation(.easeIn(duration: 0.3)) { fadeIn = 1 }
+                }
             }
     }
 
