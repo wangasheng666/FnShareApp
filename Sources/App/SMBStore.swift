@@ -772,16 +772,6 @@ actor SMBStore {
         return (try? await c.attributesOfItem(atPath: path)) != nil
     }
 
-    /// 取文件大小（给本地代理用；拿不到返回 0）
-    func fileSize(server: ServerConfig, password: String, path: String) async -> Int64 {
-        guard let c = try? await client(server, password: password),
-              let attrs = try? await c.attributesOfItem(atPath: path) else { return 0 }
-        if let v = attrs[.fileSizeKey] as? NSNumber { return v.int64Value }
-        if let v = attrs[.fileSizeKey] as? Int { return Int64(v) }
-        if let v = attrs[.fileSizeKey] as? Int64 { return v }
-        return 0
-    }
-
     // MARK: 共享枚举（SRVSVC：直接问服务器有哪些共享，名字 100% 准确）
 
     /// 真正向 NAS 要共享列表；失败时抛出真实错误，方便界面显示原因

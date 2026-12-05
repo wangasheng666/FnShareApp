@@ -1704,12 +1704,6 @@ struct PlayerView: View {
 
     /// SMB 直连兜底（原来的路径）
     private func openViaSMB(item: FileItem, resume: Double, reason: String?, token: Int? = nil) {
-        // 名字里带全角波浪线、圆圈、全角括号这类符号，或者长到离谱：smb:// 基本拼不对，
-        // 直接走「内置读取 + 本地代理」，省掉一次必然失败的尝试和等待
-        if nameNeedsProxy(item.name) {
-            openViaProxySMB(item: item, resume: resume, token: token ?? controller.openToken)
-            return
-        }
         FnLocalProxy.shared.note(reason == nil ? "SMB 直连中（不走缓存）" : "回退 SMB：\(reason ?? "")")
         // 文件夹名/文件名里可能有 ！…？#%&+ 空格 括号 甚至很长，一次给出几种编码写法，打不开自动换
         let urls = FnUtils.smbURLCandidates(server: server,
@@ -1721,8 +1715,7 @@ struct PlayerView: View {
         controller.cacheFraction = nil
         controller.fallbackHandler = nil
         controller.backend = .vlc
-        // 软解连打开都失败（名字超长/字符太怪，地址怎么拼都对不上）：
-        // 先换「内置 SMB 读取 + 本地代理」，播放器地址里就没有文件名了；再不行才退到硬解
+        // 软解连打开都失败（名字超长/字符太怪，地址怎么拼都对不上）：改用内置 SMB 读取 + 硬解
         let curTok = token ?? controller.openToken
         controller.onVLCGiveUp = { [self] in
             guard controller.openToken == curTok else { return }
@@ -1732,7 +1725,7 @@ struct PlayerView: View {
                 return
             }
             vlcGiveUpUsed = true
-            openViaProxySMB(item: item, resume: resume, token: curTok)
+            openViaRawSMB(item: item, resume: resume, token: curTok)
         }
         controller.open(urls: urls, size: item.size)
         probeDecodeInfo(item: item)
@@ -1744,58 +1737,6 @@ struct PlayerView: View {
             }
         }
         if let r = reason { model.toast("\(r)，已退回共享直连") }
-    }
-
-    /// 判断这个名字是不是「smb:// 大概率拼不对」：全角怪符号 / 超长
-    private func nameNeedsProxy(_ name: String) -> Bool {
-        if name.utf8.count > 100 { return true }
-        let risky: Set<Character> = ["～", "〜", "○", "●", "％", "＃", "＆", "＊", "｜", "＼", "／", "＜", "＞", "＂", "＇", "？", "！", "："]
-        return name.contains { risky.contains($0) }
-    }
-
-    /// 名称/路径怪到 smb:// 拼不出来时的正解：
-    /// 用内置 SMB 按原始路径读数据 → 本地 HTTP 代理 → VLC 软解。
-    /// 播放器只看到 http://127.0.0.1:端口/m/随机码，文件名里有什么符号都不影响。
-    private func openViaProxySMB(item: FileItem, resume: Double, token: Int) {
-        let tok = token
-        let pwd = model.password(for: server)
-        let srv = server
-        let path = item.path
-        fnFallbackTag = "共享 · 代理软解"
-        fallbackWhy = "文件名不参与地址，改用内置读取 + 本地代理"
-        controller.backend = .vlc
-        controller.fallbackHandler = nil
-        controller.onVLCGiveUp = nil
-        controller.stateText = "正在打开（内置读取）"
-
-        Task {
-            var size = item.size
-            if size <= 0 { size = await SMBStore.shared.fileSize(server: srv, password: pwd, path: path) }
-            let url = await FnLocalProxy.shared.startSMB(server: srv, password: pwd, path: path, total: size)
-            await MainActor.run {
-                guard controller.openToken == tok else { return }
-                guard let url else {
-                    // 代理都起不来：最后退到硬解
-                    openViaRawSMB(item: item, resume: resume, token: tok)
-                    return
-                }
-                let curTok = tok
-                controller.cacheFraction = { FnLocalProxy.shared.cachedFraction }
-                controller.onVLCGiveUp = { [self] in
-                    guard controller.openToken == curTok else { return }
-                    controller.stateText = "播放失败"
-                    controller.errorText = "这个文件打不开（本地代理也读不到数据），可点重试"
-                }
-                controller.open(urls: [url], size: size)
-                probeDecodeInfo(item: item)
-                if resume > 0 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                        guard controller.openToken == curTok else { return }
-                        controller.seek(resume)
-                    }
-                }
-            }
-        }
     }
 
     /// 最后一道兜底：用应用内 SMB（AMSMB2）按**原始名字**读，完全不经过 URL 编码和地址解析。

@@ -386,6 +386,8 @@ struct BrowseView: View {
                     }
                 }
             }
+            // 每次打开都当成新弹窗：换个文件重命名时，输入框不会沿用上一次的状态
+            .id(promptTitle + "|" + promptSeed)
             .presentationDetents([.height(300)])
             .presentationDragIndicator(.visible)
         }
@@ -2280,6 +2282,18 @@ struct FnPromptSheet: View {
     @State private var text: String = ""
     @FocusState private var focused: Bool
 
+    /// 关键：输入框的初始文字在 init 里就塞进去（State(initialValue:)），
+    /// 不依赖 onAppear —— sheet 被复用时 onAppear 不一定再触发，框里就会是空的
+    init(title: String, placeholder: String, seed: String,
+         multilineHint: String? = nil, onCommit: @escaping (String) -> Void) {
+        self.title = title
+        self.placeholder = placeholder
+        self.seed = seed
+        self.multilineHint = multilineHint
+        self.onCommit = onCommit
+        _text = State(initialValue: seed)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(title)
@@ -2339,7 +2353,8 @@ struct FnPromptSheet: View {
         }
         .padding(20)
         .onAppear {
-            text = seed
+            // 兜底：init 已经填过就不覆盖，避免把用户刚输入的内容冲掉
+            if text.isEmpty { text = seed }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { focused = true }
         }
     }
