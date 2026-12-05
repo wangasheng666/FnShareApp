@@ -300,6 +300,22 @@ actor SMBStore {
         progress?(offset, max(offset, total))
     }
 
+    // MARK: 点火（预热）
+    /// 只向 NAS 要 1 个字节：作用是让 CloudDrive 去云端把这张图抓起来（第一次一定慢，
+    /// 抓过一次就落到它本地缓存里，第二次读几乎秒回）。
+    /// 自己不等结果，超时就放弃 —— 卡住的这条连接照样只进隔离区、绝不析构
+    func warmUp(server: ServerConfig, password: String, path: String, seconds: Double = 2.0) async {
+        do {
+            try await fnWithTimeout(seconds: seconds) {
+                let c = try await self.backupClient(server, password: password)
+                _ = try await c.contents(atPath: path, range: 0..<1, progress: nil)
+            }
+        } catch {
+            // 点着了但没等到回应，属于正常情况；连接不能复用，挪进隔离区
+            quarantineBackupConnection(server)
+        }
+    }
+
     /// 带就地重试的分块下载：一张卡住就把这条备份连接挪进隔离区（不释放），换一条新的再来。
     /// 单次上限故意比 AMSMB2 自己的连接超时（10 秒）长一点，
     /// 让 libsmb2 先自己超时返回错误，这样不会留下还在 poll 的僵尸线程
@@ -310,6 +326,9 @@ actor SMBStore {
                                   progress: ((Int64, Int64) -> Void)? = nil) async throws {
         var lastError: Error = SMBError.denied("下载失败")
         let tries = max(1, attempts)
+        // 单块超时必须短于整体超时，否则整轮只会被外层一刀切掉，
+        // 底层那次读还挂在 poll 上，成了僵尸
+        let blockTimeout = chunkTimeout > 0 ? chunkTimeout : max(1.2, perAttemptSeconds * 0.6)
         for i in 0..<tries {
             if Task.isCancelled { throw CancellationError() }
             if i > 0 {
@@ -321,7 +340,7 @@ actor SMBStore {
                 try await fnWithTimeout(seconds: perAttemptSeconds) {
                     try await self.downloadChunked(server: server, password: password, path: path,
                                                    to: dest, expectedSize: expectedSize,
-                                                   chunkTimeout: chunkTimeout,
+                                                   chunkTimeout: blockTimeout,
                                                    partTag: "_try\(i)",
                                                    useBackupConnection: true,
                                                    progress: progress)

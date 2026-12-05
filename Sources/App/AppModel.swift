@@ -206,7 +206,8 @@ final class AppModel: ObservableObject {
             backupFileValue = 0
             backupFileName = f.name
 
-            let firstResult = await backupOne(server: server, pwd: pwd, item: f) { done, total in
+            let firstResult = await backupOne(server: server, pwd: pwd, item: f,
+                                              seconds: Self.backupRoundSeconds[0]) { done, total in
                 guard total > 0 else { return }
                 let ratio = min(1, Double(done) / Double(total))
                 Task { @MainActor [weak self] in
@@ -219,13 +220,12 @@ final class AppModel: ObservableObject {
             case .some(let why):
                 failed += 1
                 failedItems.append((f, why))
-                // 连着把好几条连接彻底卡死，说明 NAS 这会儿是真不行了：
-                // 继续硬推只会把线程/句柄堆满然后被系统杀掉，及时收手
-                if await SMBStore.shared.abandonedCount() >= 6 {
-                    backupLabel = "已停止"
-                    backupDetail = "NAS 连接连续卡死，已保存进度"
-                    await finishBackup(message: "NAS 连接连着卡死 6 次，先停了避免闪退；已完成的都在，再点备份会接着做")
-                    return
+                // 隔离区装不下了才收手（连接不能析构，只能占着）
+                if await SMBStore.shared.abandonedCount() >= Self.backupQuarantineLimit {
+                    backupLabel = "先停一下"
+                    backupDetail = "连接隔离区已满，等 3 秒自动继续"
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    await SMBStore.shared.resetAbandoned()
                 }
             }
             backupFileValue = 0
@@ -234,14 +234,20 @@ final class AppModel: ObservableObject {
             try? await Task.sleep(nanoseconds: 40_000_000)
         }
 
-        // 第三遍：失败的自动补跑，最多两轮，全自动，不需要用户再按一次按钮。
-        // 只跑失败的那几张，不重新扫描、不重新比对已完成的
+        // 第三遍：失败的自动补跑，最多三轮，全自动，不需要用户再按一次按钮。
+        // 逻辑就是「第一遍点火、后面几轮收割」：第一遍那一下已经把云端的抓图请求发出去了，
+        // 补跑时数据多半已经在 CloudDrive 本地缓存里，于是几乎都是秒下
         if !failedItems.isEmpty && !Task.isCancelled {
-            for round in 1...2 {
+            for round in 1...(Self.backupRoundSeconds.count - 1) {
                 if Task.isCancelled { break }
                 let pending = failedItems
                 if pending.isEmpty { break }
+                let budget = Self.backupRoundSeconds[round]
                 backupLabel = "自动补跑 第 \(round) 轮（\(pending.count) 张）"
+                backupDetail = "这一轮每张最多等 \(Int(budget)) 秒"
+                // 给云端一点时间把上一轮触发的缓存写完
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+
                 var stillFailed: [(FileItem, String)] = []
                 for (k, pair) in pending.enumerated() {
                     if Task.isCancelled { break }
@@ -250,7 +256,8 @@ final class AppModel: ObservableObject {
                     backupDetail = "补跑 \(FnUtils.fileName(FnUtils.parentPath(f.path))) · 第 \(round) 轮"
                     backupFileValue = 0
                     backupFileName = f.name
-                    let retryResult = await backupOne(server: server, pwd: pwd, item: f) { done, total in
+                    let retryResult = await backupOne(server: server, pwd: pwd, item: f,
+                                                      seconds: budget) { done, total in
                         guard total > 0 else { return }
                         let ratio = min(1, Double(done) / Double(total))
                         Task { @MainActor [weak self] in
@@ -263,22 +270,18 @@ final class AppModel: ObservableObject {
                         added += 1
                     case .some(let why):
                         stillFailed.append((f, why))
-                        if await SMBStore.shared.abandonedCount() >= 6 {
-                            failedItems = stillFailed
-                            backupLabel = "已停止"
-                            backupDetail = "NAS 连接连续卡死，已保存进度"
-                            await finishBackup(message: "NAS 连接连着卡死 6 次，先停了避免闪退；再点备份会从没用过的图接着做")
-                            return
+                        if await SMBStore.shared.abandonedCount() >= Self.backupQuarantineLimit {
+                            backupDetail = "连接隔离区已满，等 3 秒自动继续"
+                            try? await Task.sleep(nanoseconds: 3_000_000_000)
+                            await SMBStore.shared.resetAbandoned()
                         }
                     }
                     backupFileValue = 0
                     await Task.yield()
-                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    try? await Task.sleep(nanoseconds: 30_000_000)
                 }
                 failedItems = stillFailed
                 if failedItems.isEmpty { break }
-                // 两轮之间停一下，等 NAS 缓过来
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
             }
             failed = failedItems.count
         }
@@ -295,8 +298,10 @@ final class AppModel: ObservableObject {
     }
 
     /// 单张图：分块从 NAS 取（每次 256KB）直接写本地，内存里永远只有一小块。
-    /// 内部自带「超时 + 断线重连 + 重试 3 次」，一张偶发卡住的图自己救回来，不劳用户再按一次
+    /// seconds 是这一把的硬超时：首轮故意给得短（快速放弃 = 顺手把云端抓图点着），
+    /// 补跑轮再逐步放宽，让已经烘到 CloudDrive 缓存里的图顺利下来。
     private func backupOne(server: ServerConfig, pwd: String, item: FileItem,
+                           seconds: Double,
                            onBytes: @escaping (Int64, Int64) -> Void) async -> String? {
         let dest = CoverStore.shared.localURL(share: server.share, path: item.path)
         do {
@@ -308,7 +313,7 @@ final class AppModel: ObservableObject {
         do {
             try await SMBStore.shared.downloadChunkedWithRetry(
                 server: server, password: pwd, path: item.path, to: dest,
-                expectedSize: item.size, attempts: 2, perAttemptSeconds: 15,
+                expectedSize: item.size, attempts: 1, perAttemptSeconds: seconds,
                 progress: onBytes)
             return nil
         } catch is CancellationError {
@@ -317,6 +322,12 @@ final class AppModel: ObservableObject {
             return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
     }
+
+    /// 每轮的超时（秒）：首轮极短，先把云端「点着」并快速跳过卡住的，
+    /// 后面几轮数据已经在 CloudDrive 本地缓存里，用更宽的时间把它们收回来
+    private static let backupRoundSeconds: [Double] = [4, 6, 10, 15]
+    /// 隔离区上限：卡死的连接永不析构（一析构就 SIGBUS），所以数量要有个上限
+    private static let backupQuarantineLimit = 24
 
     // MARK: 清理备份（源上已经删掉的文件，本地备份里也删掉）
 
