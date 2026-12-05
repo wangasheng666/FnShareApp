@@ -195,7 +195,14 @@ final class AppModel: ObservableObject {
             let local = CoverStore.shared.localSize(share: server.share, path: f.path)
             if local > 0 && local == f.size { skipped += 1; continue }
 
-            if await backupOne(server: server, pwd: pwd, item: f) {
+            let ok = await backupOne(server: server, pwd: pwd, item: f) { done, total in
+                guard total > 0 else { return }
+                let pct = min(100, Int(Double(done) / Double(total) * 100))
+                Task { @MainActor [weak self] in
+                    self?.backupDetail = "\(sizeText) \(pct)% · 新增 \(added) · 覆盖 \(replaced) · 跳过 \(skipped)"
+                }
+            }
+            if ok {
                 if local > 0 { replaced += 1 } else { added += 1 }
             } else {
                 failed += 1
@@ -214,8 +221,10 @@ final class AppModel: ObservableObject {
         await finishBackup(message: msg)
     }
 
-    /// 单张图：SMB 直接落到本地文件，不在内存里多留一份
-    private func backupOne(server: ServerConfig, pwd: String, item: FileItem) async -> Bool {
+    /// 单张图：分块从 NAS 取（每次 1MB）直接写本地，内存里永远只有一小块。
+    /// 一张图再大也只是一小块一小块地搬，不会整张挤进内存
+    private func backupOne(server: ServerConfig, pwd: String, item: FileItem,
+                           onBytes: @escaping (Int64, Int64) -> Void) async -> Bool {
         let dest = CoverStore.shared.localURL(share: server.share, path: item.path)
         do {
             try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(),
@@ -224,9 +233,11 @@ final class AppModel: ObservableObject {
             return false
         }
         do {
-            try await SMBStore.shared.download(server: server, password: pwd, path: item.path, to: dest) { _, _ in }
+            try await SMBStore.shared.downloadChunked(server: server, password: pwd,
+                                                      path: item.path, to: dest, progress: onBytes)
             return true
         } catch {
+            // 这一张失败就当失败处理，接着下一张，不因为一张坏图中断整批
             return false
         }
     }

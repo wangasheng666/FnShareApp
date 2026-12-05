@@ -150,6 +150,57 @@ actor SMBStore {
         progress(Int64(data.count), Int64(data.count))
     }
 
+    // MARK: 分块下载（内存里永远只有一块，大图也不会把 App 顶崩）
+    /// 每次只向 NAS 要 1MB，写完立刻丢掉，再要下一块。
+    /// 先写 .part 临时文件，全部写完才替换正式文件 —— 中途崩了也不会留下半张「假完整」的图。
+    func downloadChunked(server: ServerConfig, password: String, path: String, to dest: URL,
+                         chunk: Int = 1024 * 1024,
+                         progress: ((Int64, Int64) -> Void)? = nil) async throws {
+        let c = try await client(server, password: password)
+
+        var total: Int64 = 0
+        if let attrs = try? await c.attributesOfItem(atPath: path) {
+            if let s = attrs[.fileSizeKey] as? Int64 { total = s }
+            else if let s = attrs[.fileSizeKey] as? Int { total = Int64(s) }
+            else if let s = attrs[.fileSizeKey] as? NSNumber { total = s.int64Value }
+        }
+
+        let tmp = dest.appendingPathExtension("part")
+        let fm = FileManager.default
+        try? fm.removeItem(at: tmp)
+        fm.createFile(atPath: tmp.path, contents: nil)
+        guard let fh = FileHandle(forWritingTo: tmp) else {
+            throw SMBError.denied("本地文件写不进去")
+        }
+
+        var offset: Int64 = 0
+        var finished = false
+        do {
+            while total == 0 || offset < total {
+                let end = total > 0 ? min(total, offset + Int64(chunk)) : offset + Int64(chunk)
+                // range 读取：只把这一小段放进内存
+                let data = try await c.contents(atPath: path, range: offset..<end) { _, _ in true }
+                if data.isEmpty { break }
+                try fh.write(contentsOf: data)
+                offset += Int64(data.count)
+                progress?(offset, total)
+            }
+            finished = (total == 0) || (offset >= total)
+        } catch {
+            try? fh.close()
+            try? fm.removeItem(at: tmp)
+            throw error
+        }
+        try? fh.close()
+
+        guard finished else {
+            try? fm.removeItem(at: tmp)
+            throw SMBError.denied("下载不完整")
+        }
+        if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
+        try fm.moveItem(at: tmp, to: dest)
+    }
+
     // MARK: 文件操作
     func remove(server: ServerConfig, password: String, path: String) async throws {
         let c = try await client(server, password: password)
