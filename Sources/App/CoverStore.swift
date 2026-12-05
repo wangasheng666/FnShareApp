@@ -41,14 +41,26 @@ final class CoverStore {
     func localImage(share: String, path: String) -> UIImage? {
         let url = localURL(share: share, path: path)
         guard fm.fileExists(atPath: url.path) else { return nil }
-        if let data = try? Data(contentsOf: url), let img = UIImage(data: data) { return img }
+        if let data = try? Data(contentsOf: url), let img = ImageCache.shared.decode(data) { return img }
         return nil
     }
 
-    func save(_ data: Data, share: String, path: String) {
+    /// 最近一次写盘失败的原因（存储满 / 文件被占用等），给界面提示用
+    private(set) var lastWriteError: String?
+
+    @discardableResult
+    func save(_ data: Data, share: String, path: String) -> Bool {
         let url = localURL(share: share, path: path)
-        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
+        do {
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            lastWriteError = nil
+            return true
+        } catch {
+            // 以前这里是 try? 静默吞掉，用户只看到「备份完成」但文件其实没落地
+            lastWriteError = error.localizedDescription
+            return false
+        }
     }
 
     /// 在本地备份镜像里建一个文件夹（封面存放目录用）
@@ -135,7 +147,7 @@ final class CoverStore {
                 return local
             }
             if let data = try? await SMBStore.shared.readData(server: server, password: password, path: p, maxSize: 12 * 1024 * 1024),
-               let img = UIImage(data: data) {
+               let img = ImageCache.shared.decode(data) {
                 save(data, share: server.share, path: p)
                 ImageCache.shared.store(img, for: nameKey)
                 return img
@@ -166,7 +178,7 @@ final class CoverStore {
             }
             if let hit,
                let data = try? await SMBStore.shared.readData(server: server, password: password, path: hit.path, maxSize: 12 * 1024 * 1024),
-               let img = UIImage(data: data) {
+               let img = ImageCache.shared.decode(data) {
                 save(data, share: server.share, path: hit.path)
                 ImageCache.shared.store(img, for: nameKey)
                 return img
@@ -185,7 +197,7 @@ final class CoverStore {
             return local
         }
         if let data = try? await SMBStore.shared.readData(server: server, password: password, path: imagePath, maxSize: 12 * 1024 * 1024),
-           let img = UIImage(data: data) {
+           let img = ImageCache.shared.decode(data) {
             save(data, share: server.share, path: imagePath)
             ImageCache.shared.store(img, for: nameKey)
             return img
@@ -294,6 +306,7 @@ final class CoverStore {
                    progress: ((Double, String) -> Void)? = nil) async -> (deleted: Int, added: Int) {
         var deleted = 0
         var added = 0
+        var failed = 0
         let total = max(1, plan.extra.count + plan.junk.count + plan.mismatch.count + plan.missing.count)
         var done = 0
         progress?(0.0, "开始执行…")
@@ -305,14 +318,20 @@ final class CoverStore {
         }
         for p in plan.mismatch + plan.missing {
             if let data = try? await SMBStore.shared.readData(server: server, password: password, path: p, maxSize: 12 * 1024 * 1024) {
-                save(data, share: server.share, path: p)
-                added += 1
+                if save(data, share: server.share, path: p) { added += 1 } else { failed += 1 }
+            } else {
+                failed += 1
             }
             done += 1
             progress?(Double(done) / Double(total), "正在补齐文件 \(done)/\(total)")
         }
         pruneEmptyDirs()
-        progress?(1.0, "执行完成")
+        if failed > 0 {
+            let why = lastWriteError.map { "：\($0)" } ?? ""
+            progress?(1.0, "执行完成，\(failed) 个文件没存下来\(why)")
+        } else {
+            progress?(1.0, "执行完成")
+        }
         return (deleted, added)
     }
 

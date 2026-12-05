@@ -124,6 +124,8 @@ struct BrowseView: View {
     @State private var showBatchCover = false
     @State private var batchSecond = 5
     @State private var batchRunning = false
+    /// 批量提封面的取消开关（后台线程读，所以用带锁的小盒子而不是 @State）
+    @State private var batchCancelBox: FnFlagBox?
     @State private var coverTick = 0
 
     /// 选中后长按空白区域的「复制 / 移动 / 删除」小弹窗
@@ -250,7 +252,20 @@ struct BrowseView: View {
                 }
         )
         .navigationBarBackButtonHidden(true)
-        .task(id: currentPath) { await load() }
+        .task(id: currentPath) {
+            // App 被系统杀掉、再从 VLC 回来时启动通知已经丢了，
+            // 这里用持久化的 pendingPath 兜底，照样把那一集高亮并滚到中间
+            if let p = FnPlayMode.pendingPath {
+                lastOpenedPath = p
+                FnPlayMode.pendingPath = nil
+                await load()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { refocusLastOpened() }
+                return
+            }
+            await load()
+        }
+        // 离开这个页面时，正在跑的批量提封面立刻收手，不让它继续在后台建/毁播放器
+        .onDisappear { batchCancelBox?.value = true }
         .fullScreenCover(item: $playTarget, onDismiss: { refocusLastOpened() }) { t in
             PlayerView(server: t.server, episodes: t.episodes, startIndex: t.start)
                 .environmentObject(model)
@@ -592,6 +607,13 @@ struct BrowseView: View {
                                             Color.clear
                                                 .onAppear { frames[item.path] = g.frame(in: .global) }
                                                 .onChange(of: g.frame(in: .global)) { _, new in
+                                                    // 滚动时每帧都在变，位置只挪了零点几像素就没必要刷新状态，
+                                                    // 否则整片 @State 每帧重写一次，滑动会发烫、久了还会卡死
+                                                    if let old = frames[item.path],
+                                                       abs(old.minY - new.minY) < 0.5,
+                                                       abs(old.minX - new.minX) < 0.5,
+                                                       abs(old.width - new.width) < 0.5,
+                                                       abs(old.height - new.height) < 0.5 { return }
                                                     frames[item.path] = new
                                                 }
                                         }
@@ -1097,21 +1119,37 @@ struct BrowseView: View {
         syncValue = 0
         syncLabel = "准备提取封面…"
 
+        // 取消开关：离开这个页面 / 重新发起时立刻置位，后台抽帧循环每集开头检查一次
+        let cancelBox = FnFlagBox()
+        batchCancelBox = cancelBox
+
         let extractor = BatchCoverExtractor()
         Task {
             // 只在手机本地备份里建「图片」文件夹（备份/<共享名>/<原目录>/图片/），不碰 NAS
             let dirs = Set(videos.map { FnUtils.parentPath($0.path) })
-            for dir in dirs {
-                let framesDir = dir.contains("/图片") ? dir : FnUtils.join(dir, "图片")
-                self.syncLabel = "准备封面目录：\(framesDir)"
-                CoverStore.shared.ensureFolder(share: server.share, path: framesDir)
+            await MainActor.run {
+                for dir in dirs {
+                    let framesDir = dir.contains("/图片") ? dir : FnUtils.join(dir, "图片")
+                    self.syncLabel = "准备封面目录：\(framesDir)"
+                    CoverStore.shared.ensureFolder(share: server.share, path: framesDir)
+                }
             }
 
-            let out = await extractor.run(server: server, password: pwd, videos: videos, second: sec) { i, total, name in
+            let out = await extractor.run(server: server, password: pwd, videos: videos, second: sec,
+                                          isCancelled: { cancelBox.value }) { i, total, name in
                 DispatchQueue.main.async {
                     self.syncValue = Double(i) / Double(max(1, total))
                     self.syncLabel = "提取封面 \(i + 1)/\(total)：\(name)"
                 }
+            }
+            if cancelBox.value {
+                await MainActor.run {
+                    self.syncVisible = false
+                    self.batchRunning = false
+                    self.batchCancelBox = nil
+                    self.model.toast("已取消提取封面")
+                }
+                return
             }
 
             // 抽帧全部存好后，扫一遍这些视频所在目录：把「图片」里名字对不上任何视频的图清掉
@@ -1119,7 +1157,9 @@ struct BrowseView: View {
             var scannedTotal = 0
             var leftTotal = 0
             for dir in dirs {
-                self.syncLabel = "清理多余封面图：\(FnUtils.fileName(dir))"
+                await MainActor.run {
+                    self.syncLabel = "清理多余封面图：\(FnUtils.fileName(dir))"
+                }
                 // 优先用本次这一页拿到的视频名（不依赖 SMB，网络抖也不会漏清理）
                 var names = videos.filter { FnUtils.parentPath($0.path) == dir }.map { $0.name }
                 if names.isEmpty,
@@ -1139,6 +1179,7 @@ struct BrowseView: View {
                 self.coverTick += 1
                 self.syncVisible = false
                 self.batchRunning = false
+                self.batchCancelBox = nil
                 let failedNote = out.failedNames.isEmpty ? ""
                     : "；失败：\(out.failedNames.prefix(3).joined(separator: "、"))\(out.failed > 3 ? " 等" : "")"
                 let pruneNote = scannedTotal > 0 ? "，清理 \(pruned) 张（扫 \(scannedTotal) 剩 \(leftTotal)）" : ""
@@ -1944,5 +1985,16 @@ struct FnPromptSheet: View {
             text = seed
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { focused = true }
         }
+    }
+}
+
+/// 跨线程的开关盒子（批量提封面「取消」用）：后台线程只读，UI 线程只写
+final class FnFlagBox {
+    private let lock = NSLock()
+    private var v = false
+
+    var value: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return v }
+        set { lock.lock(); v = newValue; lock.unlock() }
     }
 }

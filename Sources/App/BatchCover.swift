@@ -20,6 +20,7 @@ final class BatchCoverExtractor {
     }
 
     func run(server: ServerConfig, password: String, videos: [FileItem], second: Int,
+             isCancelled: @escaping () -> Bool = { false },
              progress: @escaping (Int, Int, String) -> Void) async -> Outcome {
         await withCheckedContinuation { (cont: CheckedContinuation<Outcome, Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -28,6 +29,7 @@ final class BatchCoverExtractor {
                 let tmp = NSTemporaryDirectory() + "fn_batch_cover.jpg"
 
                 for (i, video) in videos.enumerated() {
+                    if isCancelled() { break }
                     progress(i, total, video.name)
                     let ok: Bool = autoreleasepool {
                         self.grab(server: server, password: password, video: video,
@@ -70,10 +72,13 @@ final class BatchCoverExtractor {
         }
         guard let player, let host else { return false }
         defer {
+            // 先停再摘视图，然后留足时间让 VLC 的渲染线程退出。
+            // 原来是「立刻 remove + 只等 150ms」，连刷几十集时渲染线程还没退干净就轮到下一集，最容易闪退
             player.stop()
             player.media = nil
+            usleep(220_000)
             DispatchQueue.main.sync { host.removeFromSuperview() }
-            usleep(150_000)
+            usleep(220_000)
         }
 
         let media = VLCMedia(url: url)

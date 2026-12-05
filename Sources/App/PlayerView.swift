@@ -341,6 +341,12 @@ struct PlayerView: View {
         // 关键：整页忽略安全区，GeometryReader 才会量到「整块屏幕」而不是被安全区切掉一块。
         // 之前画面在横屏往左偏、竖屏往上偏，就是因为取景框被安全区挤小了、左上角又从安全区原点起算
         .ignoresSafeArea()
+        // 兜底：不管从哪条路离开播放页（点 × / 被父视图替换 / 覆盖层被系统回收），
+        // 都要把播放器停掉，绝不能让它攥着一个已经释放的画面视图
+        .onDisappear {
+            controller.stop()
+            FnLocalProxy.shared.stop()
+        }
     }
 
     private func timeText(_ p: Double) -> String {

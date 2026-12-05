@@ -117,6 +117,30 @@ final class KSController: NSObject, ObservableObject {
         try? s.setActive(true)
     }
 
+    /// 兜底：不管视图是从哪条路径离开的（点 ×、被父视图替换、覆盖层被系统回收），
+    /// 只要这个控制器被释放就必须把播放器停掉，否则 VLC 还攥着已经释放的画面视图 = 闪退
+    deinit {
+        if player.isPlaying || player.media != nil {
+            player.stop()
+            player.media = nil
+        }
+        if let o = avTimeObserver, let p = avPlayer { p.removeTimeObserver(o) }
+        avTimeObserver = nil
+        if let e = avEndObs { NotificationCenter.default.removeObserver(e) }
+        avEndObs = nil
+        avStatusObs?.invalidate()
+        avStatusObs = nil
+        avPlayer?.pause()
+        avLayer?.player = nil
+        avPlayer = nil
+        avItem = nil
+    }
+
+    /// 连续切集合并：0.15 秒内只放最后一次，避免「stop 还没停干净就挂新流」
+    private var lastStartAt: CFTimeInterval = 0
+    private var pendingStart: (VLCMedia, Int64, Bool)?
+    private var pendingStartScheduled = false
+
     static let subtitleFont: String = {
         let cands = [
             "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
@@ -197,6 +221,26 @@ final class KSController: NSObject, ObservableObject {
     }
 
     private func start(_ media: VLCMedia, size: Int64, autoplay: Bool) {
+        // 快速连点上一集/下一集时，VLC 的 stop 往往还没走完就被挂了新流。
+        // 这里 0.15 秒内的连续请求合并成「最后一次」，等上一条停干净了再开
+        let now = CACurrentMediaTime()
+        let gap = now - lastStartAt
+        if gap < 0.15 {
+            pendingStart = (media, size, autoplay)
+            if !pendingStartScheduled {
+                pendingStartScheduled = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + (0.15 - gap)) { [weak self] in
+                    guard let self else { return }
+                    self.pendingStartScheduled = false
+                    guard let p = self.pendingStart else { return }
+                    self.pendingStart = nil
+                    self.start(p.0, size: p.1, autoplay: p.2)
+                }
+            }
+            return
+        }
+        lastStartAt = now
+
         // 换片前先把上一条彻底停掉：否则快速连续切集时 VLC 容易继续吐上一条的流，标题换了画面没换
         if player.isPlaying || player.media != nil {
             player.stop()
@@ -241,8 +285,9 @@ final class KSController: NSObject, ObservableObject {
 
     func stop() {
         onVLCGiveUp = nil
+        pendingStart = nil
         teardownAV()
-        player.stop()
+        if player.isPlaying || player.media != nil { player.stop() }
         player.media = nil
     }
 
@@ -674,6 +719,20 @@ final class KSController: NSObject, ObservableObject {
     /// 系统播放器 + SMB 直读时，MP4 里的 AAC 音轨偶尔解析不全：画面正常、声音全无。
     /// 这里补选音轨；实在选不上就转软解 —— 宁可软解，也不要「有画面没声音」。
     private func ensureAVAudio(_ it: AVPlayerItem) {
+        // 音轨/分组要读 asset，网络片源下这几个调用会同步等服务器回包。
+        // 先在后台把它们「焐热」，主线程再来读就是命中缓存，不会卡住画面
+        let asset = it.asset
+        Task.detached(priority: .utility) {
+            _ = asset.tracks(withMediaType: .audio)
+            _ = asset.mediaSelectionGroup(forMediaCharacteristic: .audible)
+            await MainActor.run { [weak self, weak it] in
+                guard let self, let it else { return }
+                self.decideAVAudio(it)
+            }
+        }
+    }
+
+    private func decideAVAudio(_ it: AVPlayerItem) {
         let audioTracks = it.asset.tracks(withMediaType: .audio)
         if let g = it.asset.mediaSelectionGroup(forMediaCharacteristic: .audible), !g.options.isEmpty {
             if let cur = it.currentMediaSelection.selectedMediaOption(in: g), cur.isPlayable { return }
@@ -972,7 +1031,7 @@ final class FnDirectLoader: NSObject, AVAssetResourceLoaderDelegate {
             }
             sem.signal()
         }.resume()
-        _ = sem.wait(timeout: .now() + 20)
+        _ = sem.wait(timeout: .now() + 5)
         return out
     }
 

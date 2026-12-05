@@ -1,5 +1,6 @@
 import Foundation
 import UIKit
+import ImageIO
 
 // MARK: - 服务器配置
 
@@ -242,9 +243,39 @@ final class ImageCache {
     private var missing = Set<String>()
     private let queue = DispatchQueue(label: "fn.image.cache", qos: .utility)
 
+    /// 封面最长边：卡片实际显示不到这个尺寸，再大纯属占内存
+    private var maxPixel: CGFloat { FnPad.isPad ? 900 : 640 }
+
+    private init() {
+        // 封面缓存必须有上限：以前一张 4K 海报原图就是几十 MB，翻几页就被系统杀掉
+        cache.totalCostLimit = 128 * 1024 * 1024
+        cache.countLimit = 300
+    }
+
     func image(for key: String) -> UIImage? { cache.object(forKey: key as NSString) }
 
-    func store(_ image: UIImage, for key: String) { cache.setObject(image, forKey: key as NSString) }
+    func store(_ image: UIImage, for key: String) {
+        let w = image.size.width * image.scale
+        let h = image.size.height * image.scale
+        cache.setObject(image, forKey: key as NSString, cost: Int(max(1, w * h * 4)))
+    }
+
+    /// 解图时顺手降采样：4K 原图不再整张进内存，卡片只要缩略图
+    func decode(_ data: Data) -> UIImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return UIImage(data: data)
+        }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+            return UIImage(cgImage: cg)
+        }
+        return UIImage(data: data)
+    }
 
     /// 清空缓存（批量提取封面后，让卡片重新读新图）
     func clear() {
@@ -264,7 +295,7 @@ final class ImageCache {
         if isMissing(k) { completion(nil); return }
         Task {
             let data = try? await SMBStore.shared.readData(server: server, password: password, path: path, maxSize: 16 * 1024 * 1024)
-            let img = data.flatMap { UIImage(data: $0) }
+            let img = data.flatMap { self.decode($0) }
             if let img { self.store(img, for: k) } else { self.markMissing(k) }
             await MainActor.run { completion(img) }
         }
