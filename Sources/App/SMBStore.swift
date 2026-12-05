@@ -518,12 +518,95 @@ actor SMBStore {
 
     func move(server: ServerConfig, password: String, from: String, to: String) async throws {
         let c = try await client(server, password: password)
-        try await c.moveItem(atPath: from, toPath: to)
+        do {
+            try await c.moveItem(atPath: from, toPath: to)
+        } catch {
+            // 挂在云盘上的目录常常不让直接改名搬家：改成「复制过去 + 删掉源」
+            try await copy(server: server, password: password, from: from, to: to)
+            do { try await removeTree(server: server, password: password, path: from) }
+            catch { try await removeRobust(server: server, password: password, path: from) }
+        }
     }
 
-    func copy(server: ServerConfig, password: String, from: String, to: String) async throws {
+    /// 复制：优先让服务器自己拷（快），飞牛/CloudDrive 不支持 COPYCHUNK 时自动退回「读一块写一块」
+    func copy(server: ServerConfig, password: String, from: String, to: String,
+              isDirectory: Bool = false,
+              progress: ((Int64, Int64) -> Void)? = nil) async throws {
         let c = try await client(server, password: password)
-        try await c.copyItem(atPath: from, toPath: to, recursive: true, progress: nil)
+        do {
+            try await c.copyItem(atPath: from, toPath: to, recursive: true, progress: nil)
+        } catch {
+            // 目录：逐层建目录再递归拷里面的文件；文件：直接退回流式复制
+            if isDirectory {
+                try await copyDirRecursive(server: server, password: password, from: from, to: to,
+                                            progress: progress)
+            } else {
+                try await copyStreaming(server: server, password: password, from: from, to: to,
+                                        progress: progress)
+            }
+        }
+    }
+
+    /// 递归复制整个文件夹（进度按「已处理文件数 / 总文件数」回报）
+    private func copyDirRecursive(server: ServerConfig, password: String, from: String, to: String,
+                                  progress: ((Int64, Int64) -> Void)? = nil) async throws {
+        _ = await ensureFolder(server: server, password: password, path: to)
+        let items = (try? await list(server: server, password: password, path: from)) ?? []
+        guard !items.isEmpty else { return }
+        let total = Int64(items.count)
+        for (i, it) in items.enumerated() {
+            if Task.isCancelled { throw CancellationError() }
+            let dst = FnUtils.join(to, it.name)
+            if it.isDirectory {
+                try await copyDirRecursive(server: server, password: password, from: it.path, to: dst)
+            } else {
+                let already = await exists(server: server, password: password, path: dst)
+                if !already {
+                    try await copyStreaming(server: server, password: password, from: it.path, to: dst)
+                }
+            }
+            progress?(Int64(i + 1), total)
+        }
+    }
+
+    /// 服务器端复制不可用时的兜底：一块一块读出来再一块一块写进目标文件。
+    /// 内存里永远只有一块（默认 2MB），几 GB 的视频也能复制；中途失败会把半成品删掉。
+    func copyStreaming(server: ServerConfig, password: String, from: String, to: String,
+                       chunk: Int = 2 * 1024 * 1024,
+                       progress: ((Int64, Int64) -> Void)? = nil) async throws {
+        let c = try await client(server, password: password)
+        var total: Int64 = 0
+        if let attrs = try? await c.attributesOfItem(atPath: from) {
+            if let v = attrs[.fileSizeKey] as? NSNumber { total = v.int64Value }
+            else if let v = attrs[.fileSizeKey] as? Int { total = Int64(v) }
+        }
+        var offset: Int64 = 0
+        do {
+            if total == 0 {
+                try await c.append(data: Data(), toPath: to, offset: 0) { _ in true }
+            }
+            while offset < total {
+                if Task.isCancelled { throw CancellationError() }
+                let end = min(total, offset + Int64(max(64 * 1024, chunk)))
+                let start = offset
+                let data = try await fnWithTimeout(seconds: 30) {
+                    try await c.contents(atPath: from, range: start..<end) { _, _ in true }
+                }
+                if data.isEmpty { break }
+                let at = offset
+                try await fnWithTimeout(seconds: 60) {
+                    try await c.append(data: data, toPath: to, offset: at) { _ in true }
+                }
+                offset += Int64(data.count)
+                progress?(offset, total)
+            }
+            if total > 0 && offset < total {
+                throw SMBError.denied("复制不完整（\(offset)/\(total) 字节）")
+            }
+        } catch {
+            try? await removeRobust(server: server, password: password, path: to)
+            throw error
+        }
     }
 
     func createFolder(server: ServerConfig, password: String, path: String) async throws {

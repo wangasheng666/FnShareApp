@@ -2033,8 +2033,12 @@ struct BrowseView: View {
         guard !items.isEmpty else { return }
         var done = 0
         var skipped = 0
+        var failed: [FileItem] = []
         var rest = items
         if dir == from && !move { model.toast("已在当前目录"); return }
+        syncVisible = true
+        syncValue = 0
+        syncLabel = move ? "准备移动…" : "准备粘贴…"
         while let it = rest.first {
             rest.removeFirst()
             var target = FnUtils.join(dir, it.name)
@@ -2052,21 +2056,36 @@ struct BrowseView: View {
                 case .keepBoth: target = uniqueName(target)
                 }
             }
+            syncLabel = "\(move ? "移动" : "复制")：\(it.name)"
             do {
                 if move {
                     try await SMBStore.shared.move(server: server, password: pwd, from: it.path, to: target)
                 } else {
-                    try await SMBStore.shared.copy(server: server, password: pwd, from: it.path, to: target)
+                    // 大文件复制会显示百分比：服务器不支持服务端拷贝时自动改「读一块写一块」
+                    try await SMBStore.shared.copy(
+                        server: server, password: pwd, from: it.path, to: target,
+                        isDirectory: it.isDirectory
+                    ) { d, t in
+                        let frac = t > 0 ? Double(d) / Double(t) : 0
+                        DispatchQueue.main.async {
+                            syncValue = min(1, frac)
+                            syncLabel = "复制 \(it.name)  \(Int(frac * 100))%"
+                        }
+                    }
                 }
                 done += 1
             } catch {
-                model.lastError = error.localizedDescription
-                skipped += 1
+                failed.append(it)
+                model.lastError = "\(it.name)：\(error.localizedDescription)"
             }
         }
-        model.toast(move ? "已移动 \(done) 项" : "已粘贴 \(done) 项\(skipped > 0 ? "，跳过 \(skipped)" : "")")
-        model.clipboard = []
-        model.clipMode = .none
+        syncValue = 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { syncVisible = false }
+        model.toast(move ? "已移动 \(done) 项\(skipped > 0 ? "，跳过 \(skipped)" : "")"
+                         : "已粘贴 \(done) 项\(skipped > 0 ? "，跳过 \(skipped)" : "")")
+        // 没复制成功的留在剪贴板上，不用重新去选一遍；全成功才清空
+        model.clipboard = failed
+        if failed.isEmpty { model.clipMode = .none }
         await load()
     }
 
