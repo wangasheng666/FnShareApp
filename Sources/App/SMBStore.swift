@@ -71,13 +71,17 @@ actor SMBStore {
 
     /// 每个服务器一条长连接
     private var clients: [UUID: SMB2Manager] = [:]
-    /// 备份专用的独立连接：绝不复用播放/浏览那条，坏掉就整条扔掉重新建
+    /// 备份专用的独立连接：绝不复用播放/浏览那条
     private var backupClients: [UUID: SMB2Manager] = [:]
-    /// 已经弃用但仍卡在底层读里的连接条数（判断 NAS 是不是彻底不行了）
-    private var abandonedConnections = 0
+    /// 隔离区：出过问题的连接一律**不释放**。
+    /// AMSMB2 的 deinit 会销毁底层 context，若这时还有线程在 poll 上读，
+    /// 析构与读会并发抢同一块内存 —— 直接 EXC_BAD_ACCESS/SIGBUS 崩掉。
+    /// 所以宁可多占一点内存，也绝不让它析构
+    private var quarantined: [SMB2Manager] = []
+    private var quarantinedTotal = 0
 
-    func abandonedCount() -> Int { abandonedConnections }
-    func resetAbandoned() { abandonedConnections = 0 }
+    func abandonedCount() -> Int { quarantinedTotal }
+    func resetAbandoned() { quarantinedTotal = 0 }
 
     private func normalize(_ p: String) -> String {
         let t = p.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -114,11 +118,12 @@ actor SMBStore {
         return manager
     }
 
-    /// 扔掉备份连接。故意只丢引用、不去 await disconnectShare：
-    /// 那条请求正卡在同一把锁上，去 disconnect 会跟着一起卡死
-    func dropBackupConnection(_ server: ServerConfig) {
-        if backupClients.removeValue(forKey: server.id) != nil {
-            abandonedConnections += 1
+    /// 把出问题的备份连接挪进隔离区：只搬引用，绝不析构、也绝不去 await disconnect
+    /// （disconnect 要拿同一把锁，会连调用方一起卡死）
+    func quarantineBackupConnection(_ server: ServerConfig) {
+        if let m = backupClients.removeValue(forKey: server.id) {
+            quarantined.append(m)
+            quarantinedTotal += 1
         }
     }
 
@@ -232,6 +237,7 @@ actor SMBStore {
                          chunk: Int = 256 * 1024,
                          expectedSize: Int64 = 0,
                          chunkTimeout: Double = 8,
+                         partTag: String = "",
                          useBackupConnection: Bool = false,
                          progress: ((Int64, Int64) -> Void)? = nil) async throws {
         let c = useBackupConnection
@@ -247,7 +253,9 @@ actor SMBStore {
             if s > 0 { total = s }
         }
 
-        let tmp = dest.appendingPathExtension("part")
+        // 每次尝试用独立的临时文件：上一次被超时放弃的读取可能还在写它自己那个，
+        // 绝不能和这一把写同一个路径
+        let tmp = URL(fileURLWithPath: dest.path + ".part" + partTag)
         let fm = FileManager.default
         try? fm.removeItem(at: tmp)
         fm.createFile(atPath: tmp.path, contents: nil)
@@ -292,11 +300,12 @@ actor SMBStore {
         progress?(offset, max(offset, total))
     }
 
-    /// 带就地重试的分块下载：一张卡住就把这条备份连接整个扔掉，换一条全新的再来。
-    /// 单次上限 perAttemptSeconds，到点直接放弃这一次，换连接重试
+    /// 带就地重试的分块下载：一张卡住就把这条备份连接挪进隔离区（不释放），换一条新的再来。
+    /// 单次上限故意比 AMSMB2 自己的连接超时（10 秒）长一点，
+    /// 让 libsmb2 先自己超时返回错误，这样不会留下还在 poll 的僵尸线程
     func downloadChunkedWithRetry(server: ServerConfig, password: String, path: String, to dest: URL,
-                                  expectedSize: Int64 = 0, attempts: Int = 3,
-                                  perAttemptSeconds: Double = 20,
+                                  expectedSize: Int64 = 0, attempts: Int = 2,
+                                  perAttemptSeconds: Double = 15,
                                   chunkTimeout: Double = 6,
                                   progress: ((Int64, Int64) -> Void)? = nil) async throws {
         var lastError: Error = SMBError.denied("下载失败")
@@ -304,8 +313,8 @@ actor SMBStore {
         for i in 0..<tries {
             if Task.isCancelled { throw CancellationError() }
             if i > 0 {
-                // 上一把十有八九把连接卡死了：整条丢掉，下一次必然新建 socket
-                dropBackupConnection(server)
+                // 上一把没正常结束：把这条连接关进隔离区（只搬引用，绝不析构），下次新建
+                quarantineBackupConnection(server)
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
             do {
@@ -313,6 +322,7 @@ actor SMBStore {
                     try await self.downloadChunked(server: server, password: password, path: path,
                                                    to: dest, expectedSize: expectedSize,
                                                    chunkTimeout: chunkTimeout,
+                                                   partTag: "_try\(i)",
                                                    useBackupConnection: true,
                                                    progress: progress)
                 }
@@ -321,8 +331,7 @@ actor SMBStore {
                 lastError = error
             }
         }
-        // 最后一把也失败，这条连接也别留着了
-        dropBackupConnection(server)
+        quarantineBackupConnection(server)
         throw lastError
     }
 
