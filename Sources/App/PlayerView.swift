@@ -1717,46 +1717,25 @@ struct PlayerView: View {
     }
 
     /// SMB 直连（VLC 软解）
-    /// 网址里不再塞账号密码，凭据改成播放参数单独传给 VLC —— 和 VLC app 内部的做法一致：
-    /// 它的 URL 只有「主机/共享/路径」，密码存在自己的凭据库里。
-    /// 中文共享名 + 密码挤在一个字符串里，解析器很容易切错段，这就是「打不开片源」的根因。
-    /// 万一这个 VLCKit 版本不认这两个参数，自动退回旧的带密码写法，能播的片子不会倒退。
+    /// 网址里只有「主机/共享/路径」，不带 user:pass@；凭据改成播放参数单独传给 VLC，
+    /// 和 VLC app 内部做法一致。旧版「密码拼进网址」的写法已删除。
     private func openViaSMB(item: FileItem, resume: Double, reason: String?, token: Int? = nil) {
         FnLocalProxy.shared.note(reason == nil ? "SMB 直连中（不走缓存）" : "回退 SMB：\(reason ?? "")")
         let pwd = model.password(for: server)
-        // ① 新写法：smb://主机/共享/路径（不带 user:pass@）
-        let noAuth = FnUtils.smbURLCandidates(server: server, path: item.path, password: pwd,
-                                              includeCredentials: false)
-        // ② 旧写法：账号密码拼在网址里（兜底）
-        let withAuth = FnUtils.smbURLCandidates(server: server, path: item.path, password: pwd)
-        guard !noAuth.isEmpty || !withAuth.isEmpty else { return }
+        let urls = FnUtils.smbURLCandidates(server: server, path: item.path, password: pwd,
+                                            includeCredentials: false)
+        guard !urls.isEmpty else { return }
         fnFallbackTag = "共享 · VLC 软解"
         fallbackWhy = reason ?? ""
         controller.cacheFraction = nil
         controller.fallbackHandler = nil
         controller.backend = .vlc
         let curTok = token ?? controller.openToken
-        // 0 = 新写法，1 = 旧写法，2 = 内置 SMB 读取（全程不经过任何字符串/编码）
-        var stage = noAuth.isEmpty ? 1 : 0
-        func handleGiveUp() {
+        // 软解连打开都失败：最后一道是内置 SMB 读取（硬解）
+        controller.onVLCGiveUp = { [self] in
             guard controller.openToken == curTok else { return }
-            if stage == 0, !withAuth.isEmpty {
-                stage = 1
-                controller.onVLCGiveUp = { handleGiveUp() }   // 换一组写法后要重新挂上
-                controller.stateText = "换用旧方式打开…"
-                controller.errorText = nil
-                controller.open(urls: withAuth, size: item.size)
-                return
-            }
-            if stage <= 1 {
-                stage = 2
-                openViaRawSMB(item: item, resume: resume, token: curTok)
-                return
-            }
-            controller.stateText = "播放失败"
-            controller.errorText = "这个文件打不开（名字太长或字符不支持），可点重试"
+            openViaRawSMB(item: item, resume: resume, token: curTok)
         }
-        controller.onVLCGiveUp = { handleGiveUp() }
         // 凭据单独传：VLC 的 smb 模块认 smb-user / smb-pwd / smb-domain
         var opts: [String] = []
         if !server.user.isEmpty {
@@ -1764,11 +1743,7 @@ struct PlayerView: View {
             if !pwd.isEmpty { opts.append(":smb-pwd=\(pwd)") }
             opts.append(":smb-domain=WORKGROUP")
         }
-        if noAuth.isEmpty {
-            controller.open(urls: withAuth, size: item.size)
-        } else {
-            controller.open(urls: noAuth, size: item.size, options: opts)
-        }
+        controller.open(urls: urls, size: item.size, options: opts)
         probeDecodeInfo(item: item)
         let tok = token ?? controller.openToken
         if resume > 0 {
