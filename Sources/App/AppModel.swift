@@ -189,6 +189,8 @@ final class AppModel: ObservableObject {
         // 本地已有且大小一致的直接跳过，只补新增/变化的
         let ordered = sortedForBackup(found)
         var added = 0, replaced = 0, failed = 0, skipped = 0
+        var failedItems: [(FileItem, String)] = []
+
         for (i, f) in ordered.enumerated() {
             if Task.isCancelled { await finishBackup(message: "已取消备份"); return }
             backupValue = Double(i) / Double(ordered.count)
@@ -200,55 +202,103 @@ final class AppModel: ObservableObject {
             let local = CoverStore.shared.localSize(share: server.share, path: f.path)
             if local > 0 && local == f.size { skipped += 1; continue }
 
-            // 换到下一张：单张进度条归零，标题换成这张的名字
             backupFileValue = 0
             backupFileName = f.name
 
-            let ok = await backupOne(server: server, pwd: pwd, item: f) { done, total in
+            let firstResult = await backupOne(server: server, pwd: pwd, item: f) { done, total in
                 guard total > 0 else { return }
                 let ratio = min(1, Double(done) / Double(total))
                 Task { @MainActor [weak self] in
                     self?.backupFileValue = ratio
                 }
             }
-            if ok {
+            switch firstResult {
+            case .none:
                 if local > 0 { replaced += 1 } else { added += 1 }
-            } else {
+            case .some(let why):
                 failed += 1
+                failedItems.append((f, why))
             }
             backupFileValue = 0
-            // 一张写完先喘口气：让上一张的缓冲真正释放掉再开下一张，
-            // 这样连着一两百张、还夹着大图也不会堆内存把自己顶崩
+            // 一张写完先喘口气：让上一张的缓冲真正释放掉再开下一张
             await Task.yield()
             try? await Task.sleep(nanoseconds: 40_000_000)
         }
 
+        // 第三遍：失败的自动补跑，最多两轮，全自动，不需要用户再按一次按钮。
+        // 只跑失败的那几张，不重新扫描、不重新比对已完成的
+        if !failedItems.isEmpty && !Task.isCancelled {
+            for round in 1...2 {
+                if Task.isCancelled { break }
+                let pending = failedItems
+                if pending.isEmpty { break }
+                backupLabel = "自动补跑 第 \(round) 轮（\(pending.count) 张）"
+                var stillFailed: [(FileItem, String)] = []
+                for (k, pair) in pending.enumerated() {
+                    if Task.isCancelled { break }
+                    let f = pair.0
+                    backupValue = Double(k) / Double(max(1, pending.count))
+                    backupDetail = "补跑 \(FnUtils.fileName(FnUtils.parentPath(f.path))) · 第 \(round) 轮"
+                    backupFileValue = 0
+                    backupFileName = f.name
+                    let retryResult = await backupOne(server: server, pwd: pwd, item: f) { done, total in
+                        guard total > 0 else { return }
+                        let ratio = min(1, Double(done) / Double(total))
+                        Task { @MainActor [weak self] in
+                            self?.backupFileValue = ratio
+                        }
+                    }
+                    switch retryResult {
+                    case .none:
+                        failed = max(0, failed - 1)
+                        added += 1
+                    case .some(let why):
+                        stillFailed.append((f, why))
+                    }
+                    backupFileValue = 0
+                    await Task.yield()
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                }
+                failedItems = stillFailed
+                if failedItems.isEmpty { break }
+                // 两轮之间停一下，等 NAS 缓过来
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            failed = failedItems.count
+        }
+
         backupValue = 1
-        backupLabel = "备份完成"
+        backupLabel = failed > 0 ? "备份完成（\(failed) 张没下来）" : "备份完成"
         backupDetail = "新增 \(added) · 覆盖 \(replaced) · 跳过 \(skipped)" + (failed > 0 ? " · 失败 \(failed)" : "")
         var msg = "备份完成：新增 \(added)，跳过 \(skipped)"
-        if failed > 0 { msg += "，失败 \(failed)" }
+        if failed > 0 {
+            let names = failedItems.prefix(3).map { $0.0.name }.joined(separator: "、")
+            msg += "，\(failed) 张重试后仍失败（\(names)\(failed > 3 ? "…" : "")）"
+        }
         await finishBackup(message: msg)
     }
 
-    /// 单张图：分块从 NAS 取（每次 1MB）直接写本地，内存里永远只有一小块。
-    /// 一张图再大也只是一小块一小块地搬，不会整张挤进内存
+    /// 单张图：分块从 NAS 取（每次 256KB）直接写本地，内存里永远只有一小块。
+    /// 内部自带「超时 + 断线重连 + 重试 3 次」，一张偶发卡住的图自己救回来，不劳用户再按一次
     private func backupOne(server: ServerConfig, pwd: String, item: FileItem,
-                           onBytes: @escaping (Int64, Int64) -> Void) async -> Bool {
+                           onBytes: @escaping (Int64, Int64) -> Void) async -> String? {
         let dest = CoverStore.shared.localURL(share: server.share, path: item.path)
         do {
             try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
         } catch {
-            return false
+            return "建目录失败"
         }
         do {
-            try await SMBStore.shared.downloadChunked(server: server, password: pwd,
-                                                      path: item.path, to: dest, progress: onBytes)
-            return true
+            try await SMBStore.shared.downloadChunkedWithRetry(
+                server: server, password: pwd, path: item.path, to: dest,
+                expectedSize: item.size, attempts: 3, perAttemptSeconds: 25,
+                progress: onBytes)
+            return nil
+        } catch is CancellationError {
+            return "已取消"
         } catch {
-            // 这一张失败就当失败处理，接着下一张，不因为一张坏图中断整批
-            return false
+            return (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         }
     }
 

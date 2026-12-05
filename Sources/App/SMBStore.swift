@@ -17,6 +17,54 @@ enum SMBError: LocalizedError {
     }
 }
 
+enum FnTimeoutError: LocalizedError {
+    case timedOut(Double)
+    var errorDescription: String? {
+        switch self {
+        case .timedOut(let s): return "超时（\(Int(s)) 秒没有响应）"
+        }
+    }
+}
+
+/// 给任意 async 操作套一个硬超时：到点立刻抛错，不管底层卡在哪儿。
+/// 注意用非结构化的 Task 竞速，不能用 TaskGroup —— 卡死的 SMB 读不会响应取消，
+/// 放在 TaskGroup 里会连整个 group 一起卡住
+private final class FnOnceGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    func close() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if finished { return false }
+        finished = true
+        return true
+    }
+}
+
+/// 给任意 async 操作套一个硬超时：到点立刻抛错，不管底层卡在哪儿。
+/// 注意用非结构化的 Task 竞速，不能用 TaskGroup —— 卡死的 SMB 读不会响应取消，
+/// 放在 TaskGroup 里会连整个 group 一起卡住
+func fnWithTimeout<T>(seconds: Double,
+                      _ op: @escaping @Sendable () async throws -> T) async throws -> T {
+    let gate = FnOnceGate()
+    return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<T, Error>) in
+        let worker = Task {
+            do {
+                let v = try await op()
+                if gate.close() { cont.resume(returning: v) }
+            } catch {
+                if gate.close() { cont.resume(throwing: error) }
+            }
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: UInt64(max(0.1, seconds) * 1_000_000_000))
+            if gate.close() {
+                worker.cancel()
+                cont.resume(throwing: FnTimeoutError.timedOut(seconds))
+            }
+        }
+    }
+}
+
 /// 所有 SMB 操作都从这里走，串行在一个 actor 里，避免同一连接并发读写。
 actor SMBStore {
     static let shared = SMBStore()
@@ -154,15 +202,19 @@ actor SMBStore {
     /// 每次只向 NAS 要 1MB，写完立刻丢掉，再要下一块。
     /// 先写 .part 临时文件，全部写完才替换正式文件 —— 中途崩了也不会留下半张「假完整」的图。
     func downloadChunked(server: ServerConfig, password: String, path: String, to dest: URL,
-                         chunk: Int = 1024 * 1024,
+                         chunk: Int = 256 * 1024,
+                         expectedSize: Int64 = 0,
+                         chunkTimeout: Double = 8,
                          progress: ((Int64, Int64) -> Void)? = nil) async throws {
         let c = try await client(server, password: password)
 
-        var total: Int64 = 0
+        var total: Int64 = max(0, expectedSize)
         if let attrs = try? await c.attributesOfItem(atPath: path) {
-            if let s = attrs[.fileSizeKey] as? Int64 { total = s }
-            else if let s = attrs[.fileSizeKey] as? Int { total = Int64(s) }
-            else if let s = attrs[.fileSizeKey] as? NSNumber { total = s.int64Value }
+            var s: Int64 = 0
+            if let v = attrs[.fileSizeKey] as? Int64 { s = v }
+            else if let v = attrs[.fileSizeKey] as? Int { s = Int64(v) }
+            else if let v = attrs[.fileSizeKey] as? NSNumber { s = v.int64Value }
+            if s > 0 { total = s }
         }
 
         let tmp = dest.appendingPathExtension("part")
@@ -171,19 +223,28 @@ actor SMBStore {
         fm.createFile(atPath: tmp.path, contents: nil)
         let fh = try FileHandle(forWritingTo: tmp)
 
+        // 硬上限防死循环：知道大小就按大小，不知道最多读 1GB
+        let limit: Int64 = total > 0 ? total : 1024 * 1024 * 1024
         var offset: Int64 = 0
-        var finished = false
         do {
-            while total == 0 || offset < total {
-                let end = total > 0 ? min(total, offset + Int64(chunk)) : offset + Int64(chunk)
-                // range 读取：只把这一小段放进内存
-                let data = try await c.contents(atPath: path, range: offset..<end) { _, _ in true }
+            while offset < limit {
+                if Task.isCancelled {
+                    try? fh.close()
+                    try? fm.removeItem(at: tmp)
+                    throw CancellationError()
+                }
+                let start = offset
+                let end = offset + Int64(max(16 * 1024, chunk))
+                // 单块也上超时：NAS 这一下不响应就立刻抛错重来，不会一直挂着
+                let data = try await fnWithTimeout(seconds: chunkTimeout) {
+                    try await c.contents(atPath: path, range: start..<end) { _, _ in true }
+                }
                 if data.isEmpty { break }
                 try fh.write(contentsOf: data)
                 offset += Int64(data.count)
-                progress?(offset, total)
+                let denom = total > 0 ? total : max(offset, 1)
+                progress?(offset, denom)
             }
-            finished = (total == 0) || (offset >= total)
         } catch {
             try? fh.close()
             try? fm.removeItem(at: tmp)
@@ -191,12 +252,43 @@ actor SMBStore {
         }
         try? fh.close()
 
-        guard finished else {
+        // 拿到真实大小却没读够，说明中途断了，不能留一张「半张图」冒充完整
+        if total > 0 && offset < total {
             try? fm.removeItem(at: tmp)
-            throw SMBError.denied("下载不完整")
+            throw SMBError.denied("下载不完整（\(offset)/\(total) 字节）")
         }
         if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
         try fm.moveItem(at: tmp, to: dest)
+        progress?(offset, max(offset, total))
+    }
+
+    /// 带就地重试的分块下载：一张卡住就换一条干净连接再来，最多 attempts 次。
+    /// 单次上限 perAttemptSeconds，到点直接放弃这一次，转头重连
+    func downloadChunkedWithRetry(server: ServerConfig, password: String, path: String, to dest: URL,
+                                  expectedSize: Int64 = 0, attempts: Int = 3,
+                                  perAttemptSeconds: Double = 25,
+                                  progress: ((Int64, Int64) -> Void)? = nil) async throws {
+        var lastError: Error = SMBError.denied("下载失败")
+        let tries = max(1, attempts)
+        for i in 0..<tries {
+            if Task.isCancelled { throw CancellationError() }
+            if i > 0 {
+                // 上一把可能把连接挂死了：断开重连，换一条干净的通道
+                disconnect(server)
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+            do {
+                try await fnWithTimeout(seconds: perAttemptSeconds) {
+                    try await self.downloadChunked(server: server, password: password, path: path,
+                                                   to: dest, expectedSize: expectedSize,
+                                                   progress: progress)
+                }
+                return
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
     }
 
     // MARK: 文件操作
