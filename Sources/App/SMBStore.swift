@@ -142,6 +142,28 @@ actor SMBStore {
         }
     }
 
+    /// 复制专用连接：粘贴 / 复制大文件时独占用，断了就整条丢掉换新的，不污染浏览和播放
+    private var copyClients: [UUID: SMB2Manager] = [:]
+
+    private func copyClient(_ server: ServerConfig, password: String, fresh: Bool = false) async throws -> SMB2Manager {
+        if fresh {
+            // 旧的那条已经不可信：只摘引用，绝不去 await disconnect（会跟调用方抢锁卡死）
+            if let old = copyClients.removeValue(forKey: server.id) { quarantined.append(old); quarantinedTotal += 1 }
+        }
+        if let c = copyClients[server.id] { return c }
+        let manager = try await makeManager(server, password: password, timeout: 30)
+        copyClients[server.id] = manager
+        return manager
+    }
+
+    /// 复制连接出问题：挪进隔离区（只搬引用、绝不析构），下次新建一条
+    private func quarantineCopyConnection(_ server: ServerConfig) {
+        if let m = copyClients.removeValue(forKey: server.id) {
+            quarantined.append(m)
+            quarantinedTotal += 1
+        }
+    }
+
     /// 上传专用连接：往 NAS 写大文件（粘贴进来的视频）时独占一条，不跟浏览/封面抢
     private var uploadClients: [UUID: SMB2Manager] = [:]
 
@@ -532,18 +554,45 @@ actor SMBStore {
     func copy(server: ServerConfig, password: String, from: String, to: String,
               isDirectory: Bool = false,
               progress: ((Int64, Int64) -> Void)? = nil) async throws {
-        let c = try await client(server, password: password)
-        do {
-            try await c.copyItem(atPath: from, toPath: to, recursive: true, progress: nil)
-        } catch {
-            // 目录：逐层建目录再递归拷里面的文件；文件：直接退回流式复制
-            if isDirectory {
-                try await copyDirRecursive(server: server, password: password, from: from, to: to,
-                                            progress: progress)
-            } else {
-                try await copyStreaming(server: server, password: password, from: from, to: to,
-                                        progress: progress)
+        // 1) 先让服务器自己拷（快）：如果在不支持 COPYCHUNK 的共享上，这条连接会被服务器掐掉，
+        //    所以用一次性连接试，失败也不影响后面真正干活的流式复制
+        let key = shareKey(server, from)
+        if !isDirectory, !noServerCopy.contains(key) {
+            if await serverSideCopy(server: server, password: password, from: from, to: to) {
+                return
             }
+            // 这个共享试过一次不行，本机运行期间就不再白试（省时间、少造废连接）
+            noServerCopy.insert(key)
+        }
+        if isDirectory {
+            try await copyDirRecursive(server: server, password: password, from: from, to: to,
+                                        progress: progress)
+        } else {
+            try await copyStreaming(server: server, password: password, from: from, to: to,
+                                    progress: progress)
+        }
+    }
+
+    /// 记下哪些共享不支持服务端拷贝（试过一次失败就不再试）
+    private var noServerCopy: Set<String> = []
+
+    private func shareKey(_ server: ServerConfig, _ path: String) -> String {
+        let first = normalize(path).split(separator: "/").first.map(String.init) ?? ""
+        return "\(server.id.uuidString)#\(first)"
+    }
+
+    /// 一次性连接试服务端拷贝，成功返回 true。失败的连接直接丢弃，绝不留给后续操作复用
+    private func serverSideCopy(server: ServerConfig, password: String, from: String, to: String) async -> Bool {
+        var manager: SMB2Manager?
+        do {
+            let c = try await makeManager(server, password: password, timeout: 20)
+            manager = c
+            try await c.copyItem(atPath: from, toPath: to, recursive: false, progress: nil)
+            let ok = (try? await c.attributesOfItem(atPath: to)) != nil
+            return ok
+        } catch {
+            if let m = manager { quarantined.append(m); quarantinedTotal += 1 }
+            return false
         }
     }
 
@@ -574,39 +623,58 @@ actor SMBStore {
     func copyStreaming(server: ServerConfig, password: String, from: String, to: String,
                        chunk: Int = 2 * 1024 * 1024,
                        progress: ((Int64, Int64) -> Void)? = nil) async throws {
-        let c = try await client(server, password: password)
-        var total: Int64 = 0
-        if let attrs = try? await c.attributesOfItem(atPath: from) {
-            if let v = attrs[.fileSizeKey] as? NSNumber { total = v.int64Value }
-            else if let v = attrs[.fileSizeKey] as? Int { total = Int64(v) }
-        }
         var offset: Int64 = 0
-        do {
-            if total == 0 {
-                try await c.append(data: Data(), toPath: to, offset: 0) { _ in true }
-            }
-            while offset < total {
-                if Task.isCancelled { throw CancellationError() }
-                let end = min(total, offset + Int64(max(64 * 1024, chunk)))
-                let start = offset
-                let data = try await fnWithTimeout(seconds: 30) {
-                    try await c.contents(atPath: from, range: start..<end) { _, _ in true }
+        var total: Int64 = 0
+        var attempt = 0
+        var lastError: Error?
+        // 断连自动重来：连接断了就换一条新连接，从断点接着写（append 用绝对偏移，不会重写）
+        while attempt < 3 {
+            attempt += 1
+            do {
+                let c = try await copyClient(server, password: password, fresh: attempt > 1)
+                if total == 0 {
+                    if let attrs = try? await c.attributesOfItem(atPath: from) {
+                        if let v = attrs[.fileSizeKey] as? NSNumber { total = v.int64Value }
+                        else if let v = attrs[.fileSizeKey] as? Int { total = Int64(v) }
+                    }
+                    if total == 0 {
+                        // 拿不到大小（极少数共享会这样）：先建个空文件，后面读多少写多少
+                        try await fnWithTimeout(seconds: 30) {
+                            try await c.append(data: Data(), toPath: to, offset: 0) { _ in true }
+                        }
+                    }
                 }
-                if data.isEmpty { break }
-                let at = offset
-                try await fnWithTimeout(seconds: 60) {
-                    try await c.append(data: data, toPath: to, offset: at) { _ in true }
+                while total == 0 || offset < total {
+                    if Task.isCancelled { throw CancellationError() }
+                    let limit = total > 0 ? total : Int64.max
+                    let end = min(limit, offset + Int64(max(64 * 1024, chunk)))
+                    let start = offset
+                    let data = try await fnWithTimeout(seconds: 30) {
+                        try await c.contents(atPath: from, range: start..<end) { _, _ in true }
+                    }
+                    if data.isEmpty { break }
+                    let at = offset
+                    try await fnWithTimeout(seconds: 60) {
+                        try await c.append(data: data, toPath: to, offset: at) { _ in true }
+                    }
+                    offset += Int64(data.count)
+                    progress?(offset, max(total, offset))
                 }
-                offset += Int64(data.count)
-                progress?(offset, total)
+                if total > 0 && offset < total {
+                    throw SMBError.denied("复制不完整（\(offset)/\(total) 字节）")
+                }
+                return
+            } catch {
+                if error is CancellationError { throw error }
+                lastError = error
+                // 这条连接已经废了（常见报错 SMB2 server not connected）：丢掉，换新的接着拷
+                quarantineCopyConnection(server)
+                if attempt >= 3 { break }
+                try? await Task.sleep(nanoseconds: 300_000_000)
             }
-            if total > 0 && offset < total {
-                throw SMBError.denied("复制不完整（\(offset)/\(total) 字节）")
-            }
-        } catch {
-            try? await removeRobust(server: server, password: password, path: to)
-            throw error
         }
+        try? await removeRobust(server: server, password: password, path: to)
+        throw lastError ?? SMBError.denied("复制失败")
     }
 
     func createFolder(server: ServerConfig, password: String, path: String) async throws {

@@ -2076,7 +2076,11 @@ struct BrowseView: View {
                 done += 1
             } catch {
                 failed.append(it)
-                model.lastError = "\(it.name)：\(error.localizedDescription)"
+                let raw = error.localizedDescription
+                let human = raw.lowercased().contains("not connected")
+                    ? "和 NAS 的连接断了（已自动重连重试 3 次仍失败），请再点一次粘贴"
+                    : raw
+                model.lastError = "\(it.name)：\(human)"
             }
         }
         syncValue = 1

@@ -70,6 +70,10 @@ struct PlayerView: View {
     @State private var seekTarget: Double?
     /// 开始横向拖动时的位置
     @State private var seekStartPos: Double?
+    /// 开始横向拖动时的位置（秒，绝对时间；快进/快退一律用它当基准，不再用 0~1 比例倒算）
+    @State private var seekStartSec: Double = 0
+    /// 横向拖动预览的目标位置（秒，绝对时间）
+    @State private var seekTargetSec: Double?
     /// 上一次「边拖边跳」的时间（限流 6Hz）
     @State private var lastScrubSeek: CFTimeInterval = 0
     /// 底栏滑条是否正在拖动
@@ -222,14 +226,14 @@ struct PlayerView: View {
             }
 
             // 横向拖动快进时的目标时间提示
-            if let t = seekTarget {
+            if let sec = seekTargetSec {
                 let dur = max(1, controller.durationSeconds())
-                let diff = Int((t - controller.position) * dur)
+                let diff = Int((sec - seekStartSec).rounded())
                 VStack(spacing: 4) {
                     Text(diff >= 0 ? "快进 \(diff) 秒" : "快退 \(-diff) 秒")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.white.opacity(0.9))
-                    Text(timeText(t))
+                    Text(timeText(sec / dur))
                         .font(.system(size: 18, weight: .semibold)).monospacedDigit()
                         .foregroundStyle(.white)
                 }
@@ -480,27 +484,31 @@ struct PlayerView: View {
                     // 横向滑动 = 按「格」快进 / 快退，一格多少秒在播放设置里定（默认 10 秒）
                     let dur = controller.durationSeconds()
                     guard dur > 1 else { return }
-                    if seekStartPos == nil {
-                        seekStartPos = controller.position
+                    if seekTargetSec == nil {
+                        // 基准位置取真实的毫秒播放头；取不到再退回进度比例，避免基准变 0
+                        let ms = controller.timeSeconds()
+                        let base = ms > 0.3 ? ms : controller.position * dur
+                        seekStartSec = max(0, base)
+                        seekStartPos = dur > 0 ? seekStartSec / dur : 0
                         // 一开始拖就标记为「用户在定位」，进度条别跟播放头抢
                         controller.isUserSeeking = true
                         lastScrubSeek = 0
                     }
-                    let base = seekStartPos ?? 0
                     let step = Double(max(1, seekStep))
                     // 一格的位移距离：屏幕宽的三分之一（约 130pt），短促一划也算一格
                     let unit = max(80, UIScreen.main.bounds.width / 3)
                     let cells = max(1, Int((abs(w) / unit).rounded()))
-                    let seconds = step * Double(cells) * (w > 0 ? 1 : -1)
-                    let target = min(dur, max(0, base + seconds))
-                    let t = target / dur
+                    let delta = step * Double(cells) * (w > 0 ? 1 : -1)
+                    let targetSec = min(dur - 0.2, max(0, seekStartSec + delta))
+                    let t = max(0, targetSec / dur)
+                    seekTargetSec = targetSec
                     seekTarget = t
                     seekValue = t
                     // 跟手预览：最多 6Hz 真跳一次，画面跟着手指走又不至于把 SMB 拖死
                     let now = CACurrentMediaTime()
                     if now - lastScrubSeek > 0.16 {
                         lastScrubSeek = now
-                        controller.scrubTo(t)
+                        controller.previewSeek(seconds: targetSec)
                     }
                 } else if !showControls && !locked {
                     // 控制层隐藏：画面 1:1 跟手（抖音式），松手再看滑没滑够（横竖屏都可用）
@@ -520,17 +528,20 @@ struct PlayerView: View {
                 let moved = max(abs(h), abs(w)) > 12
 
                 // 拖了但没形成定位（比如时长还没解析出来），把定位标记清掉，进度条恢复跟随
-                if seekTarget == nil, controller.isUserSeeking {
+                if seekTargetSec == nil, controller.isUserSeeking {
                     controller.isUserSeeking = false
                     seekStartPos = nil
+                    seekStartSec = 0
                 }
 
-                // 横向快进：松手做最终精确定位
-                if let t = seekTarget {
-                    controller.seekFinal(t)
-                    seekValue = t
+                // 横向快进：松手做最终精确定位（按绝对秒数下跳，不再走 0~1 比例）
+                if let sec = seekTargetSec {
+                    controller.seek(seconds: sec)
+                    seekValue = max(0, min(1, sec / max(1, controller.durationSeconds())))
+                    seekTargetSec = nil
                     seekTarget = nil
                     seekStartPos = nil
+                    seekStartSec = 0
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                         controller.isUserSeeking = false
                     }
@@ -1552,8 +1563,10 @@ struct PlayerView: View {
         panel = .none
         locked = false
         seekStartPos = nil
+        seekStartSec = 0
         sliderEditing = false
         seekTarget = nil
+        seekTargetSec = nil
         boosting = false
         boostRate = nil
         cancelLongPressTimer()

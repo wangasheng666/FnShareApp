@@ -413,6 +413,53 @@ final class KSController: NSObject, ObservableObject {
         }
     }
 
+    /// 按绝对秒数定位（左右滑快进用）：一律直接下毫秒，不再经过 0~1 比例换算，
+    /// 避免比例在 SMB 流上被算成 0，表现成「一跳就回到片头」
+    func seek(seconds: Double) {
+        let total = durationSeconds()
+        guard total > 0 else { return }
+        let s = min(max(0, total - 0.2), max(0, seconds))
+        let ratio = s / total
+        seekTargetPos = ratio
+        seekGuardUntil = CACurrentMediaTime() + 3.0
+        if backend == .av {
+            avPlayer?.seek(to: CMTime(seconds: s, preferredTimescale: 1000),
+                            toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                self?.avPlayer?.play()
+            }
+            position = ratio
+            return
+        }
+        player.time = VLCTime(int: Int32(s * 1000))
+        position = ratio
+        if !player.isPlaying { player.play() }
+        // 1.5 秒后校对：确实没落到目标（还差 5 秒以上），用比例再补一次；不再有「回 0」的补跳
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self else { return }
+            if self.timeSeconds() < s - 5 {
+                self.player.position = Float(ratio)
+                self.seekGuardUntil = CACurrentMediaTime() + 3.0
+            }
+        }
+    }
+
+    /// 拖动过程中的跟手预览：同样按绝对秒数下跳，松手再用 seek(seconds:) 精确定
+    func previewSeek(seconds: Double) {
+        let total = durationSeconds()
+        guard total > 0 else { return }
+        let s = min(max(0, total - 0.2), max(0, seconds))
+        if backend == .av {
+            avPlayer?.seek(to: CMTime(seconds: s, preferredTimescale: 1000),
+                            toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 1000),
+                            toleranceAfter: CMTime(seconds: 0.5, preferredTimescale: 1000))
+            return
+        }
+        let targetMs = s * 1000
+        if abs(targetMs - Double(player.time.intValue)) > 800 {
+            player.time = VLCTime(int: Int32(targetMs))
+        }
+    }
+
     /// 当前位置（秒），给跳转校验用
     func timeSeconds() -> Double {
         if backend == .av {
