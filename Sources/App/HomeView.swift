@@ -216,7 +216,7 @@ struct HomeView: View {
                     model.toast("已筛选 \(visibleServers.count) 项")
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, FnPad.navHPadding)
             .padding(.top, 14)
 
             // 第二行：当前路径（可横向滑动、可点）+ 右侧「…」
@@ -234,8 +234,8 @@ struct HomeView: View {
                     withAnimation(.easeInOut(duration: 0.15)) { showFuncBar.toggle() }
                 }
             }
-            .padding(.leading, 10)
-            .padding(.trailing, 9)
+            .padding(.leading, FnPad.navHPadding)
+            .padding(.trailing, FnPad.navHPadding)
             .frame(height: 40)
             .padding(.top, 10)
             .padding(.bottom, 6)

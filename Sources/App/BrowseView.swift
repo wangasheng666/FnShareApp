@@ -375,7 +375,7 @@ struct BrowseView: View {
                     Task { await runSearch() }
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, FnPad.navHPadding)
             .padding(.top, 14)
 
             // 第二行：当前路径（可横滑、每段可点）+ 右侧「…」
@@ -393,8 +393,8 @@ struct BrowseView: View {
                     withAnimation(.easeInOut(duration: 0.15)) { menuOpen.toggle() }
                 }
             }
-            .padding(.leading, 10)
-            .padding(.trailing, 9)
+            .padding(.leading, FnPad.navHPadding)
+            .padding(.trailing, FnPad.navHPadding)
             .frame(height: 40)
             .padding(.top, 10)
             .padding(.bottom, 6)

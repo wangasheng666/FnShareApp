@@ -402,7 +402,7 @@ struct FnFileCard: View {
     private var isBracketName: Bool { item.name.contains("[") || item.name.contains("]") }
     private var compactVideo: Bool { item.isVideo && !isBracketName }
     /// 封面宽高比（宽 / 高）：普通卡 120×145、视频小卡 120×80
-    private var coverRatio: CGFloat { compactVideo ? 1.2 : 0.81 }
+    private var coverRatio: CGFloat { compactVideo ? 1.35 : 0.81 }
     /// 量不到宽度时按手机 3 列时的真实卡片宽度兜底
     private var baseWidth: CGFloat {
         if heightWidth > 0 { return heightWidth }
@@ -636,6 +636,8 @@ enum FnPad {
     static var gridGap: CGFloat { isPad ? 14 : 9 }
     /// 卡片网格左右内边距：平板收得更紧一点（卡片变窄但高度不变），手机只多收 3
     static var gridHPadding: CGFloat { isPad ? 30 : 13 }
+    /// 导航条左右边距：Logo / 当前路径贴左、搜索框 /「…」贴右，跟着卡片网格一起收
+    static var navHPadding: CGFloat { isPad ? 30 : 13 }
     /// 下拉面板每行按钮数
     static var menuPerRow: Int { isPad ? 8 : 4 }
     /// 下拉面板最大宽度：都铺满（平板也不留两侧空白），靠内部 padding 收边
