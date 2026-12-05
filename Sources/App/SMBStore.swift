@@ -169,9 +169,7 @@ actor SMBStore {
         let fm = FileManager.default
         try? fm.removeItem(at: tmp)
         fm.createFile(atPath: tmp.path, contents: nil)
-        guard let fh = FileHandle(forWritingTo: tmp) else {
-            throw SMBError.denied("本地文件写不进去")
-        }
+        let fh = try FileHandle(forWritingTo: tmp)
 
         var offset: Int64 = 0
         var finished = false
