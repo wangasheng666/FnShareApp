@@ -58,6 +58,8 @@ struct BrowseView: View {
     @State private var focusTick = 0
     /// 刚刚打开的视频 / 图片，退出时用来把卡片高亮并滚回来
     @State private var lastOpenedPath: String?
+    /// 从全屏播放器 / 图片预览退出后的第一次定位：无动画直接到位，避免「从顶部滑下来」
+    @State private var instantFocus = false
 
     @State private var query = ""
     @State private var searching = false
@@ -730,13 +732,27 @@ struct BrowseView: View {
             return
         }
         pendingFocus = nil
-        // 等这一帧布局完成再滚，避免刚切页/刚关闭全屏时滚不到位
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
-            withAnimation(.easeInOut(duration: 0.30)) {
+        // 从全屏播放器 / 图片预览退出时，系统会把列表滚动位置重置回顶部。
+        // 这种时候必须「瞬间到位」再亮，否则会看见列表从顶部一路滑下来（很晃眼）
+        let instant = instantFocus
+        instantFocus = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + (instant ? 0.02 : 0.10)) {
+            if instant {
+                // 无动画直接落到中间：视觉上就是"退出后卡片已经在中间"
                 proxy.scrollTo(p, anchor: .center)
+            } else {
+                withAnimation(.easeInOut(duration: 0.30)) {
+                    proxy.scrollTo(p, anchor: .center)
+                }
             }
-            // 滚动（0.30s）走完再触发显示效果
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
+            // 兜一层：万一系统在下一帧又把偏移拉回顶部，这里再瞬间纠一次，用户看不到位移
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                if let f = frames[p], (f.minY < 110 || f.maxY > UIScreen.main.bounds.height - 40) {
+                    proxy.scrollTo(p, anchor: .center)
+                }
+            }
+            // 等滚动停下来再触发显示效果
+            DispatchQueue.main.asyncAfter(deadline: .now() + (instant ? 0.14 : 0.34)) {
                 withAnimation(.easeOut(duration: 0.12)) { highlightPath = p }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.80) {
                     if highlightPath == p {
@@ -752,6 +768,8 @@ struct BrowseView: View {
         guard let p = lastOpenedPath else { return }
         guard pageItems.contains(where: { $0.path == p }) else { return }
         pendingFocus = p
+        // 全屏返回时列表偏移会被系统重置到顶部，这里标记一下：直接瞬间定位，不做滚动动画
+        instantFocus = true
         focusTick &+= 1
     }
 
