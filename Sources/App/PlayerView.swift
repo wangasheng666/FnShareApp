@@ -1444,6 +1444,13 @@ struct PlayerView: View {
         fnAudios = []
         fnSubs = []
         let item = episodes[i]
+        // 记下「当前正在放的是哪一集」：上下滑切集后，退出播放器要回到这一集
+        FnPlayMode.playingPath = item.path
+        // 切集等同于「重新打开一个视频」：把上一集残留的面板 / 锁屏 / 拖动状态清干净
+        panel = .none
+        locked = false
+        seekStartPos = nil
+        sliderEditing = false
 
         // 优先走「本地代理 + 飞牛 HTTP 直出」，和飞牛播放器同一条路：
         // 代理补 Authorization 头，VLC 拿到的是纯 http 直链，顺序读能跑满局域网，4K 更稳。

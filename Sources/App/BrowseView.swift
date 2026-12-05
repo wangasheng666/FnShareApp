@@ -94,7 +94,10 @@ struct BrowseView: View {
     @State private var showPageSize = false
     @State private var pageSizeDraft = 0
     @State private var showUpload = false
-    /// 下载到手机：选好目标（相册 / 文件）再跑
+    /// 当前这一页的封面是否已经取齐（false 时先显示转圈，不显示空网格）
+    @State private var pageReady = true
+    /// 上一次「取齐封面」对应的文件夹+页码；只有换文件夹/翻页才重新取
+    @State private var gateKey = ""    /// 下载到手机：选好目标（相册 / 文件）再跑
     @State private var showDownloadOptions = false
     @State private var downloading = false
     @State private var showPhotoPicker = false
@@ -271,7 +274,11 @@ struct BrowseView: View {
         }
         // 离开这个页面时，正在跑的批量提封面立刻收手，不让它继续在后台建/毁播放器
         .onDisappear { batchCancelBox?.value = true }
-        .fullScreenCover(item: $playTarget, onDismiss: { refocusLastOpened() }) { t in
+        .fullScreenCover(item: $playTarget, onDismiss: {
+            // 上下滑切过集的话，回来要定位到「最后看的那一集」，而不是最初点开的
+            if let p = FnPlayMode.playingPath { lastOpenedPath = p }
+            refocusLastOpened()
+        }) { t in
             PlayerView(server: t.server, episodes: t.episodes, startIndex: t.start)
                 .environmentObject(model)
         }
@@ -715,6 +722,14 @@ struct BrowseView: View {
                 .onChange(of: pageItems.map(\.path)) { _, _ in applyFocus(proxy) }
                 .onChange(of: focusTick) { _, _ in applyFocus(proxy) }
             }
+            // 这一页的封面没取齐之前先不显示网格：骨架不闪、也不一张张冒图
+            .opacity(pageReady ? 1 : 0)
+            .allowsHitTesting(pageReady)
+            .overlay {
+                if !pageReady {
+                    ProgressView().tint(FnColor.blueLight)
+                }
+            }
         }
     }
 
@@ -766,7 +781,10 @@ struct BrowseView: View {
     /// 退出播放器 / 图片预览后：回到列表把这个文件高亮并滚到中间
     private func refocusLastOpened() {
         guard let p = lastOpenedPath else { return }
-        guard pageItems.contains(where: { $0.path == p }) else { return }
+        guard let idx = all.firstIndex(where: { $0.path == p }) else { return }
+        // 上下滑切集可能已经跨页了：先切到它所在的那一页，否则这页里根本没这张卡
+        let np = idx / max(1, pageSize) + 1
+        if np != page { page = np }
         pendingFocus = p
         // 全屏返回时列表偏移会被系统重置到顶部，这里标记一下：直接瞬间定位，不做滚动动画
         instantFocus = true
@@ -1309,6 +1327,54 @@ struct BrowseView: View {
             err = error.localizedDescription
         }
         loading = false
+
+        // 进入新文件夹 / 翻页时，先把这一页的封面取齐再显示：
+        // 页面一次成型，不会先出现一片空格子再一张张冒图。
+        // 只等 1.5 秒，取不到就先放行（后面卡片自己还会继续补）
+        if err == nil {
+            let key = currentPath + "|" + String(page) + "|" + (ascending ? "a" : "d")
+            if key != gateKey {
+                gateKey = key
+                pageReady = false
+                let targets = Array(pageItems.prefix(15))
+                try? await fnWithTimeout(seconds: 1.5) {
+                    await self.preloadCovers(targets)
+                }
+                pageReady = true
+            }
+        }
+    }
+
+    /// 把一页卡片的封面先灌进 ImageCache（本地镜像命中就是瞬间的，没有镜像才走 SMB）
+    private func preloadCovers(_ items: [FileItem]) async {
+        guard let server else { return }
+        let pwd = self.pwd
+        // 每批 5 个并发：既有速度，又不会一下把 SMB 连接数顶满
+        var i = 0
+        while i < items.count {
+            if Task.isCancelled { return }
+            let batch = Array(items[i..<min(i + 5, items.count)])
+            await withTaskGroup(of: Void.self) { group in
+                for it in batch {
+                    group.addTask {
+                        let key = "cover:" + server.share + ":" + it.path
+                        if ImageCache.shared.image(for: key) != nil { return }
+                        if it.isDirectory {
+                            _ = await CoverStore.shared.folderCover(server: server, password: pwd,
+                                                                    folderPath: it.path, nameKey: key)
+                        } else if it.usesVideoCover {
+                            _ = await CoverStore.shared.videoCover(server: server, password: pwd,
+                                                                   videoPath: it.path, nameKey: key)
+                        } else if it.isImage {
+                            _ = await CoverStore.shared.imageCover(server: server, password: pwd,
+                                                                   imagePath: it.path, nameKey: key)
+                        }
+                    }
+                }
+                await group.waitForAll()
+            }
+            i += 5
+        }
     }
 
     private func resort() {

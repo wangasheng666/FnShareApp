@@ -195,6 +195,17 @@ enum FnPlayMode {
             else { UserDefaults.standard.removeObject(forKey: pendingPathKey) }
         }
     }
+
+    /// 内置播放器里「当前正在放的这一集」：上下滑切集时会实时更新。
+    /// 退出播放器时按它定位 —— 滑到第 5 集退出，列表就回到第 5 集，而不是最初点开的那一集。
+    static let playingPathKey = "fn.playing.path"
+    static var playingPath: String? {
+        get { UserDefaults.standard.string(forKey: playingPathKey) }
+        set {
+            if let v = newValue { UserDefaults.standard.set(v, forKey: playingPathKey) }
+            else { UserDefaults.standard.removeObject(forKey: playingPathKey) }
+        }
+    }
 }
 
 /// 把一集交给外部 VLC 播放。所有拼链接的脏活集中在这里，列表页和播放页共用。
