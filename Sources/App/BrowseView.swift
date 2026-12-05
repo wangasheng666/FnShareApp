@@ -278,6 +278,9 @@ struct BrowseView: View {
             // 上下滑切过集的话，回来要定位到「最后看的那一集」，而不是最初点开的
             if let p = FnPlayMode.playingPath { lastOpenedPath = p }
             refocusLastOpened()
+            // 播放时内存吃紧，系统会把封面缓存清掉一批；退出后立刻在后台重新灌回来，
+            // 不然接着去别的文件夹会一张一张现拉（看着就是「卡很久」）
+            preloadInBackground(Array(pageItems.prefix(max(12, pageSize))))
         }) { t in
             PlayerView(server: t.server, episodes: t.episodes, startIndex: t.start)
                 .environmentObject(model)
@@ -640,8 +643,8 @@ struct BrowseView: View {
                                 if selectMode && !selected.isEmpty { showBlankActions = true }
                             }
                         LazyVGrid(columns: cols, spacing: 14) {
-                            ForEach(pageItems) { item in
-                                cell(item)
+                            ForEach(Array(pageItems.enumerated()), id: \.element.id) { idx, item in
+                                cell(item, index: idx)
                                     .id(item.path)
                                     .background(
                                         GeometryReader { g in
@@ -807,7 +810,7 @@ struct BrowseView: View {
     }
 
     @ViewBuilder
-    private func cell(_ item: FileItem) -> some View {        FnFileCard(item: item,
+    private func cell(_ item: FileItem, index: Int = 0) -> some View {        FnFileCard(item: item,
                    server: server!,
                    password: pwd,
                    selected: selected.contains(item.path),
@@ -834,7 +837,8 @@ struct BrowseView: View {
                        showPrompt = true
                    },
                    cardWidth: cardWidth,
-                   heightWidth: heightBasisWidth)
+                   heightWidth: heightBasisWidth,
+                   appearIndex: index)
             .contentShape(Rectangle())
             .onTapGesture {
                 if selectMode {
@@ -1261,6 +1265,7 @@ struct BrowseView: View {
                 self.syncValue = 1
                 self.syncLabel = "封面提取完成"
                 ImageCache.shared.clear()
+                CoverStore.shared.clearLookupCaches()
                 self.coverTick += 1
                 self.syncVisible = false
                 self.batchRunning = false
@@ -1328,21 +1333,53 @@ struct BrowseView: View {
         }
         loading = false
 
-        // 进入新文件夹 / 翻页时，先把这一页的封面取齐再显示：
-        // 页面一次成型，不会先出现一片空格子再一张张冒图。
-        // 只等 1.5 秒，取不到就先放行（后面卡片自己还会继续补）
+        // 进新文件夹 / 翻页：把这一页的封面尽快备好。
+        // 关键是不再「死等 1.5 秒」——绝大多数封面本来就已经在内存 / 本地镜像里，
+        // 直接放行、页面立刻成型；只有「一大半都没有」时才最多等 0.28 秒补一下，
+        // 免得一次冒出十几个空块。剩下的在后台继续补，补到一张就淡入一张。
         if err == nil {
             let key = currentPath + "|" + String(page) + "|" + (ascending ? "a" : "d")
             if key != gateKey {
                 gateKey = key
-                pageReady = false
-                let targets = Array(pageItems.prefix(15))
-                try? await fnWithTimeout(seconds: 1.5) {
-                    await self.preloadCovers(targets)
+                let targets = Array(pageItems.prefix(max(12, pageSize)))
+                var missing = 0
+                for it in targets where ImageCache.shared.image(for: "cover:" + server.share + ":" + it.path) == nil {
+                    missing += 1
+                }
+                if missing > max(3, targets.count / 3) {
+                    pageReady = false
+                    try? await fnWithTimeout(seconds: 0.28) {
+                        await self.preloadCovers(targets)
+                    }
                 }
                 pageReady = true
+                // 页面已经出来了，剩下的封面和「上一页 / 下一页」在后台慢慢补：
+                // 翻页、返回、继续下滑时都是现成的，不会再一张张从头等
+                preloadInBackground(targets)
+                prewarmNeighborPages()
             }
         }
+    }
+
+    /// 后台补封面：不阻塞界面，也不跟当前页抢连接（串行、每张都先看缓存）
+    private func preloadInBackground(_ items: [FileItem]) {
+        let rest = items.filter { ImageCache.shared.image(for: "cover:" + (server?.share ?? "") + ":" + $0.path) == nil }
+        guard !rest.isEmpty else { return }
+        Task { await preloadCovers(rest) }
+    }
+
+    /// 提前把「上一页 / 下一页」的封面灌进缓存，翻页就能一屏完整地出现
+    private func prewarmNeighborPages() {
+        guard !searchOpen else { return }
+        let total = max(1, totalPages)
+        var near: [FileItem] = []
+        for p in [page + 1, page - 1] where p >= 1 && p <= total {
+            let lo = (p - 1) * pageSize
+            let hi = min(all.count, lo + pageSize)
+            if lo < hi { near.append(contentsOf: all[lo..<hi]) }
+        }
+        guard !near.isEmpty else { return }
+        preloadInBackground(Array(near.prefix(18)))
     }
 
     /// 把一页卡片的封面先灌进 ImageCache（本地镜像命中就是瞬间的，没有镜像才走 SMB）
@@ -1396,6 +1433,9 @@ struct BrowseView: View {
         // 记住"刚刚离开的那个文件夹"，回到上一层后先切到它所在的页，再滚到视窗中间并高亮
         pendingFocus = currentPath
         keepFocusPage = true
+        // 回到上一层不播滚动动画：直接让列表瞬间落到中间（再亮一下），
+        // 文件夹层级很深、目标在最下方时尤其明显 —— 不能从顶上滑下来
+        instantFocus = true
         forward.append(currentPath)
         stack.removeLast()
     }
@@ -1404,6 +1444,7 @@ struct BrowseView: View {
         guard let next = forward.popLast() else { return }
         pendingFocus = next
         keepFocusPage = true
+        instantFocus = true
         stack.append(next)
     }
 
@@ -1802,6 +1843,7 @@ struct BrowseView: View {
             } catch { model.lastError = error.localizedDescription }
         }
         model.toast("已上传 \(ok) 个文件")
+        CoverStore.shared.clearLookupCaches()
         await load()
     }
 
@@ -1879,6 +1921,8 @@ struct BrowseView: View {
             // 允许覆盖：先清掉旧的同名封面再写，换封面不会因为「已经存在」而失败
             try await SMBStore.shared.writeOverwrite(server: server, password: pwd, data: jpeg, to: coverPath)
             CoverStore.shared.save(jpeg, share: server.share, path: coverPath)
+            // 之前记过「这个文件夹没有封面」，现在有新的了，把这条记忆清掉
+            CoverStore.shared.clearLookupCaches()
             ImageCache.shared.store(img, for: "cover:" + server.share + ":" + folder)
             model.toast("封面已更新")
             await load()

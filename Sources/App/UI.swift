@@ -414,6 +414,9 @@ struct FnFileCard: View {
     /// 算卡高度的基准宽度：默认等于卡片实际宽度；传了更宽的值就锁住高度
     /// （栅格收窄卡片时，高度跟着旧列宽走，卡片不会变矮）
     var heightWidth: CGFloat = 0
+    /// 这一格在本页里的序号：首页封面按顺序淡进来（左上 → 右下），
+    /// 一眼就能看到「这张图已经好了」，而不是整片一起闪
+    var appearIndex: Int = 0
 
     @State private var cover: UIImage?
     @State private var loaded = false
@@ -556,6 +559,8 @@ struct FnFileCard: View {
                     Image(uiImage: shown)
                         .resizable()
                         .scaledToFill()
+                        // 封面就位时淡入（按卡片顺序错开一点点）：先定位、后显形，看得清是哪一张
+                        .transition(.opacity)
                 } else if item.isDirectory {
                     Image(systemName: "folder.fill")
                         .font(.system(size: 46))
@@ -588,6 +593,10 @@ struct FnFileCard: View {
             }
             .background(item.isDirectory ? FnColor.orangeBg : FnColor.coverGray)
             .clipped()
+            // 0.16 秒淡入，按序号错开（最多 0.12 秒）：从上到下、从左到右依次现形
+            .animation(.easeOut(duration: 0.16)
+                        .delay(min(Double(appearIndex) * 0.012, 0.12)),
+                       value: cover)
     }
 
     private var selectionDot: some View {

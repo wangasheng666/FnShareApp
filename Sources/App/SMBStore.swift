@@ -118,6 +118,48 @@ actor SMBStore {
         return manager
     }
 
+    /// 预热专用连接：切集时给「下一集的片头」点火，绝不跟浏览 / 播放 / 备份抢同一条连接
+    private var warmClients: [UUID: SMB2Manager] = [:]
+
+    private func warmClient(_ server: ServerConfig, password: String) async throws -> SMB2Manager {
+        if let c = warmClients[server.id] { return c }
+        let manager = try await makeManager(server, password: password, timeout: 10)
+        warmClients[server.id] = manager
+        return manager
+    }
+
+    /// 把出问题的预热连接挪进隔离区（只搬引用，绝不析构）
+    private func quarantineWarmConnection(_ server: ServerConfig) {
+        if let m = warmClients.removeValue(forKey: server.id) {
+            quarantined.append(m)
+            quarantinedTotal += 1
+        }
+    }
+
+    /// 预热片头：按 256KB 顺序读一小段，让 CloudDrive 先把开头抓到它本地缓存。
+    /// 用户上下滑切到这一集时，VLC 一打开就能读到数据，不用再等云端现拉。
+    func warmHead(server: ServerConfig, password: String, path: String,
+                  bytes: Int = 1_500_000, seconds: Double = 8) async {
+        let target = max(256 * 1024, bytes)
+        do {
+            try await fnWithTimeout(seconds: seconds) {
+                let c = try await self.warmClient(server, password: password)
+                var off: UInt64 = 0
+                while off < UInt64(target) {
+                    if Task.isCancelled { return }
+                    let len = min(256 * 1024, target - Int(off))
+                    _ = try await c.contents(atPath: path,
+                                             range: off..<(off + UInt64(len)),
+                                             progress: nil)
+                    off += UInt64(len)
+                }
+            }
+        } catch {
+            // 点着了但没等到回应：连接不能复用，挪进隔离区（永不析构）
+            quarantineWarmConnection(server)
+        }
+    }
+
     /// 把出问题的备份连接挪进隔离区：只搬引用，绝不析构、也绝不去 await disconnect
     /// （disconnect 要拿同一把锁，会连调用方一起卡死）
     func quarantineBackupConnection(_ server: ServerConfig) {

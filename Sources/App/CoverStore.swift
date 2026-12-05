@@ -10,6 +10,50 @@ final class CoverStore {
     private let fm = FileManager.default
     private var openSessions = Set<String>()
 
+    // MARK: - 查封面时的短期缓存
+    /// 「这张卡确实没有封面」的记忆：一页里几十个文件夹 / 视频，不必每次都去 SMB 问一遍
+    private var missCache: [String: Date] = [:]
+    /// 「图片/ 目录里都有什么」的记忆：同一个目录里的视频共用一次列目录结果
+    private var dirCache: [String: ([FileItem], Date)] = [:]
+    private let cacheLock = NSLock()
+    private let missTTL: TimeInterval = 240
+    private let dirTTL: TimeInterval = 25
+
+    private func isMiss(_ key: String) -> Bool {
+        cacheLock.lock(); defer { cacheLock.unlock() }
+        guard let t = missCache[key] else { return false }
+        if Date().timeIntervalSince(t) > missTTL { missCache.removeValue(forKey: key); return false }
+        return true
+    }
+
+    private func noteMiss(_ key: String) {
+        cacheLock.lock(); missCache[key] = Date(); cacheLock.unlock()
+    }
+
+    /// 上传 / 提取 / 覆盖封面之后必须清掉：不然新封面要等 4 分钟才显示
+    func clearLookupCaches() {
+        cacheLock.lock()
+        missCache.removeAll()
+        dirCache.removeAll()
+        cacheLock.unlock()
+    }
+
+    /// 列目录（带 25 秒缓存）：一排视频卡片只要问一次「图片/」里有什么
+    private func cachedList(server: ServerConfig, password: String, path: String) async -> [FileItem]? {
+        let key = server.share + ":" + path
+        cacheLock.lock()
+        if let (l, t) = dirCache[key], Date().timeIntervalSince(t) < dirTTL {
+            cacheLock.unlock()
+            return l
+        }
+        cacheLock.unlock()
+        guard let l = try? await SMBStore.shared.list(server: server, password: password, path: path) else {
+            return nil
+        }
+        cacheLock.lock(); dirCache[key] = (l, Date()); cacheLock.unlock()
+        return l
+    }
+
     /// Documents/备份
     var root: URL {
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -140,6 +184,7 @@ final class CoverStore {
     /// 文件夹卡片：按网页优先级找封面文件
     func folderCover(server: ServerConfig, password: String, folderPath: String, nameKey: String) async -> UIImage? {
         if let hit = ImageCache.shared.image(for: nameKey) { return hit }
+        if isMiss(nameKey) { return nil }
         for name in Models.coverCandidates {
             let p = FnUtils.join(folderPath, name)
             if let local = localImage(share: server.share, path: p) {
@@ -153,12 +198,14 @@ final class CoverStore {
                 return img
             }
         }
+        noteMiss(nameKey)
         return nil
     }
 
     /// 视频卡片：找同目录「图片」文件夹里与视频同名的图片（格式不限）
     func videoCover(server: ServerConfig, password: String, videoPath: String, nameKey: String) async -> UIImage? {
         if let hit = ImageCache.shared.image(for: nameKey) { return hit }
+        if isMiss(nameKey) { return nil }
         let dir = FnUtils.parentPath(videoPath)
         let base = ((FnUtils.fileName(videoPath) as NSString).deletingPathExtension)
         let framesDir = videoPath.contains("/图片/") ? dir : FnUtils.join(dir, "图片")
@@ -172,7 +219,7 @@ final class CoverStore {
             }
         }
         // 再问 SMB：列一次「图片」目录，按名字匹配（不区分扩展名）
-        if let list = try? await SMBStore.shared.list(server: server, password: password, path: framesDir) {
+        if let list = await cachedList(server: server, password: password, path: framesDir) {
             let hit = list.first { it in
                 !it.isDirectory && ((it.name as NSString).deletingPathExtension).caseInsensitiveCompare(base) == .orderedSame
             }
@@ -186,12 +233,14 @@ final class CoverStore {
         }
         // 严格只认「同目录 图片/ 里与视频同名的图」：找不到就返回 nil，
         // 让卡片显示灰色播放框占位图（不再拿本目录 封面.jpg 或别的图顶替）
+        noteMiss(nameKey)
         return nil
     }
 
     /// 普通图片：优先本地
     func imageCover(server: ServerConfig, password: String, imagePath: String, nameKey: String) async -> UIImage? {
         if let hit = ImageCache.shared.image(for: nameKey) { return hit }
+        if isMiss(nameKey) { return nil }
         if let local = localImage(share: server.share, path: imagePath) {
             ImageCache.shared.store(local, for: nameKey)
             return local
@@ -202,6 +251,7 @@ final class CoverStore {
             ImageCache.shared.store(img, for: nameKey)
             return img
         }
+        noteMiss(nameKey)
         return nil
     }
 

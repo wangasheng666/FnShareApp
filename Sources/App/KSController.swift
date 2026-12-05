@@ -171,8 +171,8 @@ final class KSController: NSObject, ObservableObject {
         }
         usingHTTP = true
         let media = VLCMedia(url: url)
-        media.addOption(":network-caching=3000")
-        media.addOption(":file-caching=3000")
+        media.addOption(":network-caching=1500")
+        media.addOption(":file-caching=1500")
         media.addOption(":http-reconnect")
         media.addOption(":http-user-agent=Mozilla/5.0 (iPhone; iOS)")
         applyCommon(media)
@@ -198,8 +198,11 @@ final class KSController: NSObject, ObservableObject {
         usingHTTP = false
         lastURL = url
         let media = VLCMedia(url: url)
-        media.addOption(":network-caching=4000")
-        media.addOption(":file-caching=6000")
+        // 起播速度就卡在这个缓存量上：4 秒缓存 = 必须先攒够 4 秒的码流才出画面。
+        // 局域网 / CloudDrive 缓存命中时完全没必要等这么久，收到 1.5 秒就出画，
+        // 卡顿了 VLC 自己会接着缓冲，表现只会「少等几秒」而不是「没缓冲」。
+        media.addOption(":network-caching=1500")
+        media.addOption(":file-caching=1500")
         applyCommon(media)
         start(media, size: size, autoplay: autoplay)
     }

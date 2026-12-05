@@ -1472,6 +1472,24 @@ struct PlayerView: View {
         }
         controller.setRate(rate)
         loadSubtitle(for: item)
+        // 提前把「下一集 / 上一集」的片头喂给 NAS：CloudDrive 会把它落到本地缓存，
+        // 上下滑切集时 VLC 一打开就有数据可读，不用再等云端现拉（这是切集那几秒等待的主因）
+        warmNeighbors(around: i)
+    }
+
+    /// 给相邻两集的片头点火（各读 1.5MB，走专用连接，不影响正在播的这条流）
+    private func warmNeighbors(around i: Int) {
+        let srv = server
+        let pwd = model.password(for: server)
+        let picks: [String] = [i + 1, i - 1]
+            .filter { episodes.indices.contains($0) }
+            .map { episodes[$0].path }
+        guard !picks.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for p in picks {
+                await SMBStore.shared.warmHead(server: srv, password: pwd, path: p)
+            }
+        }
     }
 
     /// 飞牛影视 HTTP 直出 + 系统播放器（AVPlayer）硬解，和飞牛「网盘直连播放」同一条路
