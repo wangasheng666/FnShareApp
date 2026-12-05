@@ -472,6 +472,25 @@ actor SMBStore {
         try await c.write(data: data, toPath: path, progress: nil)
     }
 
+    /// 覆盖写入：目标已存在就先删掉再写（SMB 的 create 不允许直接盖掉同名文件）。
+    /// 删除失败或写入失败都会自动重来一次，保证「换个封面」不会因为旧文件在而失败
+    func writeOverwrite(server: ServerConfig, password: String, data: Data, to path: String) async throws {
+        let p = normalize(path)
+        func clearIfExists() async {
+            if await exists(server: server, password: password, path: p) {
+                try? await removeRobust(server: server, password: password, path: p)
+            }
+        }
+        await clearIfExists()
+        do {
+            try await write(server: server, password: password, data: data, to: p)
+        } catch {
+            // 有可能是刚好被别人建了同名文件，或者删得不干净：再来一次
+            await clearIfExists()
+            try await write(server: server, password: password, data: data, to: p)
+        }
+    }
+
     /// 目标路径是否已存在
     func exists(server: ServerConfig, password: String, path: String) async -> Bool {
         guard let c = try? await client(server, password: password) else { return false }

@@ -1695,9 +1695,11 @@ struct BrowseView: View {
         }
         guard let jpeg = img.jpegData(compressionQuality: 0.85) else { return }
         let folder = all.first { selected.contains($0.path) && $0.isDirectory }?.path ?? currentPath
+        let coverPath = FnUtils.join(folder, "封面.jpg")
         do {
-            try await SMBStore.shared.write(server: server, password: pwd, data: jpeg, to: FnUtils.join(folder, "封面.jpg"))
-            CoverStore.shared.save(jpeg, share: server.share, path: FnUtils.join(folder, "封面.jpg"))
+            // 允许覆盖：先清掉旧的同名封面再写，换封面不会因为「已经存在」而失败
+            try await SMBStore.shared.writeOverwrite(server: server, password: pwd, data: jpeg, to: coverPath)
+            CoverStore.shared.save(jpeg, share: server.share, path: coverPath)
             ImageCache.shared.store(img, for: "cover:" + server.share + ":" + folder)
             model.toast("封面已更新")
             await load()
