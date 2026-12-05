@@ -26,6 +26,30 @@ struct FnBackupBanner: View {
             ProgressView(value: min(1, max(0, model.backupValue)))
                 .progressViewStyle(.linear)
                 .tint(FnColor.blueLight)
+
+            // 当前这一张图自己的进度条：下完一张立刻跳到下一张，条子重新从 0 走
+            if model.backupRunning && !model.backupFileName.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "photo")
+                            .font(.system(size: 9))
+                            .foregroundStyle(FnColor.orange)
+                        Text(model.backupFileName)
+                            .font(.system(size: 10))
+                            .foregroundStyle(FnColor.meta)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text("\(Int(min(1, max(0, model.backupFileValue)) * 100))%")
+                            .font(.system(size: 10).monospacedDigit())
+                            .foregroundStyle(FnColor.meta)
+                    }
+                    ProgressView(value: min(1, max(0, model.backupFileValue)))
+                        .progressViewStyle(.linear)
+                        .tint(FnColor.orange)
+                        .scaleEffect(x: 1, y: 0.6, anchor: .center)
+                }
+                .transition(.opacity)
+            }
             HStack {
                 Text(model.backupDetail.isEmpty ? " " : model.backupDetail)
                     .font(.system(size: 11))

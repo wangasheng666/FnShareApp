@@ -102,6 +102,9 @@ final class AppModel: ObservableObject {
     @Published var backupLabel = ""
     @Published var backupDetail = ""
     @Published var backupRunning = false
+    /// 当前这一张图的下载进度（0~1）和名字，单独一条进度条用
+    @Published var backupFileValue: Double = 0
+    @Published var backupFileName = ""
     private var backupTask: Task<Void, Never>?
 
     /// NAS 自己的缩略图 / 回收站目录，扫进去只会拖慢速度，直接跳过
@@ -125,6 +128,8 @@ final class AppModel: ObservableObject {
         let root = normRoot(path)
         backupLabel = root == "/" ? "正在扫描整个共享…" : "正在扫描「\(FnUtils.fileName(root))」…"
         backupDetail = ""
+        backupFileValue = 0
+        backupFileName = ""
 
         backupTask = Task { [weak self] in
             guard let self else { return }
@@ -195,11 +200,15 @@ final class AppModel: ObservableObject {
             let local = CoverStore.shared.localSize(share: server.share, path: f.path)
             if local > 0 && local == f.size { skipped += 1; continue }
 
+            // 换到下一张：单张进度条归零，标题换成这张的名字
+            backupFileValue = 0
+            backupFileName = f.name
+
             let ok = await backupOne(server: server, pwd: pwd, item: f) { done, total in
                 guard total > 0 else { return }
-                let pct = min(100, Int(Double(done) / Double(total) * 100))
+                let ratio = min(1, Double(done) / Double(total))
                 Task { @MainActor [weak self] in
-                    self?.backupDetail = "\(sizeText) \(pct)% · 新增 \(added) · 覆盖 \(replaced) · 跳过 \(skipped)"
+                    self?.backupFileValue = ratio
                 }
             }
             if ok {
@@ -207,6 +216,7 @@ final class AppModel: ObservableObject {
             } else {
                 failed += 1
             }
+            backupFileValue = 0
             // 一张写完先喘口气：让上一张的缓冲真正释放掉再开下一张，
             // 这样连着一两百张、还夹着大图也不会堆内存把自己顶崩
             await Task.yield()
@@ -242,9 +252,97 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // MARK: 清理备份（源上已经删掉的文件，本地备份里也删掉）
+
+    /// 单独的「清理」入口：只删「NAS 上已经不存在」的本地备份文件，不做任何下载
+    func startCleanupBackup(server: ServerConfig, path: String) {
+        guard !backupRunning else { toast("还有任务在跑，等它结束再来"); return }
+        backupRunning = true
+        backupVisible = true
+        backupValue = 0
+        backupFileValue = 0
+        backupFileName = ""
+        let root = normRoot(path)
+        let title = root == "/" ? "整个共享" : FnUtils.fileName(root)
+        backupLabel = "正在核对「\(title)」的备份…"
+        backupDetail = ""
+
+        backupTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runCleanupBackup(server: server, root: root)
+        }
+    }
+
+    private func runCleanupBackup(server: ServerConfig, root: String) async {
+        let pwd = password(for: server)
+
+        // 先把这个文件夹（含子文件夹）在 NAS 上现存的全部文件列出来
+        var remote = Set<String>()
+        var queue: [String] = [root]
+        var seen = Set<String>()
+        var scanned = 0
+        var failedDirs = 0
+
+        while !queue.isEmpty {
+            if Task.isCancelled { await finishBackup(message: "已取消清理"); return }
+            let dir = queue.removeFirst()
+            if !seen.insert(dir).inserted { continue }
+            scanned += 1
+            backupLabel = "核对 NAS 第 \(scanned) 个目录"
+            backupDetail = FnUtils.fileName(dir)
+            do {
+                let items = try await SMBStore.shared.list(server: server, password: pwd, path: dir)
+                for it in items {
+                    if it.isDirectory {
+                        if Self.backupSkipDirs.contains(it.name.lowercased()) { continue }
+                        queue.append(it.path)
+                    } else {
+                        remote.insert(it.path)
+                    }
+                }
+            } catch {
+                failedDirs += 1
+            }
+        }
+
+        // 安全闸：只要有目录没读到就整批不删。
+        // 宁可留一堆垃圾，也不能因为网络抽风把备份全清空
+        guard failedDirs == 0 else {
+            await finishBackup(message: "有 \(failedDirs) 个目录读不到，为防误删，本次不清理")
+            return
+        }
+        guard !remote.isEmpty else {
+            await finishBackup(message: "这个文件夹在 NAS 上是空的，为防误删，本次不清理")
+            return
+        }
+
+        // 再逐个比对本地备份：源上没有的直接删
+        let locals = CoverStore.shared.listLocalFiles(share: server.share, subPath: root)
+        var removed = 0
+        var kept = 0
+        for (i, p) in locals.enumerated() {
+            if Task.isCancelled { await finishBackup(message: "已取消清理"); return }
+            backupValue = locals.isEmpty ? 1 : Double(i) / Double(locals.count)
+            backupLabel = "清理 \(i + 1) / \(locals.count)"
+            backupDetail = FnUtils.fileName(p)
+            if remote.contains(p) { kept += 1; continue }
+            CoverStore.shared.remove(share: server.share, path: p)
+            removed += 1
+            if i % 20 == 19 { await Task.yield() }
+        }
+
+        CoverStore.shared.pruneEmptyDirs()
+        backupValue = 1
+        backupLabel = "清理完成"
+        backupDetail = "保留 \(kept) · 删除 \(removed)"
+        await finishBackup(message: "清理完成：删掉 \(removed) 个已不存在的文件，保留 \(kept) 个")
+    }
+
     private func finishBackup(message: String) async {
         toast(message)
         backupRunning = false
+        backupFileValue = 0
+        backupFileName = ""
         try? await Task.sleep(nanoseconds: 1_800_000_000)
         backupVisible = false
     }

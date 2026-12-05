@@ -516,6 +516,11 @@ struct BrowseView: View {
                 model.toast("正在停止备份…")
             })
         }
+        // 清理备份：把 NAS 上已经删掉的文件，在本地备份里一并删掉（和备份是两个独立按钮）
+        items.append(FnMenuItem(title: "清理备份", style: .white, disabled: server == nil || currentPath.isEmpty || model.backupRunning) {
+            guard let s = server else { model.toast("还没连上共享"); return }
+            model.startCleanupBackup(server: s, path: currentPath)
+        })
         items.append(FnMenuItem(title: "上传文件", style: .white, disabled: false) {
             showUpload = true
         })
