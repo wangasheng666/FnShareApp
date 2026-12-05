@@ -1766,7 +1766,10 @@ struct BrowseView: View {
                                              from: item.path, to: name)
             model.toast("已重命名为 \(name)")
             await load()
-        } catch { model.toast(error.localizedDescription) }
+        } catch {
+            model.toast(error.localizedDescription)
+            await load()   // 失败后刷新一遍，避免列表里留着已经被改过名的旧条目
+        }
     }
 
     /// 名字里不能有的东西，提前说清楚，别等服务器回英文错误码

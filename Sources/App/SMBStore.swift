@@ -546,9 +546,6 @@ actor SMBStore {
         guard !newName.isEmpty else { throw SMBError.renameFailed("新名字不能为空") }
         let destPath = FnUtils.join(parent, newName)
 
-        var retry: SMB2Manager?
-        defer { if let m = retry { quarantined.append(m); quarantinedTotal += 1 } }
-
         // ① 先用 App 里记着的路径直接改（本地硬盘共享一般一次就过）
         do {
             let c = try await client(server, password: password)
@@ -558,21 +555,69 @@ actor SMBStore {
             if !Self.isNotFound(firstError) {
                 throw SMBError.renameFailed(Self.friendly(firstError) + "（旧名字：\(oldName)）")
             }
-            // ② 没找到：说明旧名字跟服务端的真实名字对不上，换一条干净连接回父目录重新查
-            guard let fresh = try? await makeManager(server, password: password, timeout: 20) else {
-                throw SMBError.renameFailed(Self.friendly(firstError) + "（旧名字：\(oldName)）")
-            }
-            retry = fresh
-            guard let real = await realItemPath(in: parent, name: oldName, client: fresh),
-                  real != normalize(from) else {
-                throw SMBError.renameFailed("服务器上没有叫「\(oldName)」的文件，可能已经被移动或改名")
-            }
-            do {
-                try await fresh.moveItem(atPath: real, toPath: destPath)
-            } catch let secondError {
-                throw SMBError.renameFailed(Self.friendly(secondError) + "（旧名字：\(oldName)）")
-            }
         }
+
+        // ② 名字对不上：从共享根开始，一层一层把路径对齐成服务器上的真实写法
+        var reason = ""
+        guard let resolved = await resolvePath(server: server, password: password,
+                                               path: FnUtils.join(parent, oldName),
+                                               reason: &reason) else {
+            throw SMBError.renameFailed("路径对不上：\(reason)")
+        }
+        let resolvedParent = (resolved as NSString).deletingLastPathComponent
+        let resolvedDest = FnUtils.join(resolvedParent, newName)
+
+        var retry: SMB2Manager?
+        defer { if let m = retry { quarantined.append(m); quarantinedTotal += 1 } }
+        guard let fresh = try? await makeManager(server, password: password, timeout: 20) else {
+            throw SMBError.renameFailed("改名时连不上服务器，稍后再试")
+        }
+        retry = fresh
+        do {
+            try await fresh.moveItem(atPath: resolved, toPath: resolvedDest)
+        } catch let secondError {
+            throw SMBError.renameFailed(Self.friendly(secondError) + "（服务器上的真实路径：\(resolved)）")
+        }
+    }
+
+    /// 把 App 里的路径逐层对齐成服务器上的真实名字（大小写、全角半角、隐藏字符都能纠正）。
+    /// 失败时把「第几层对不上」写进 reason，方便一眼看出问题在哪一段。
+    func resolvePath(server: ServerConfig, password: String, path: String,
+                     reason: inout String) async -> String? {
+        let comps = normalize(path).split(separator: "/").map(String.init)
+        guard !comps.isEmpty else { reason = "路径是空的"; return nil }
+        guard let c = try? await client(server, password: password) else {
+            reason = "连不上服务器"; return nil
+        }
+        var cur = "/"
+        for (i, seg) in comps.enumerated() {
+            let listing: [[URLResourceKey: any Sendable]]
+            do {
+                listing = try await c.contentsOfDirectory(atPath: cur)
+            } catch {
+                reason = "列不出第 \(i + 1) 层「\(cur)」（\(Self.friendly(error))）"
+                return nil
+            }
+            let names = listing.compactMap { $0[.nameKey] as? String }
+                .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+            if names.contains(seg) {
+                cur = FnUtils.join(cur, seg)
+                continue
+            }
+            let want = Self.nameKey(seg)
+            if let hit = names.first(where: { Self.nameKey($0) == want }) {
+                cur = FnUtils.join(cur, hit)
+                continue
+            }
+            let loose = Self.looseKey(seg)
+            if !loose.isEmpty, let hit = names.first(where: { Self.looseKey($0) == loose }) {
+                cur = FnUtils.join(cur, hit)
+                continue
+            }
+            reason = "第 \(i + 1) 层「\(seg)」在服务器上不存在（这一层共 \(names.count) 项）"
+            return nil
+        }
+        return cur
     }
 
     /// 把系统报错翻成人话，避免用户只看到一串英文和错误码
