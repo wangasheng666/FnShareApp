@@ -505,10 +505,17 @@ struct BrowseView: View {
                                 disabled: model.clipboard.isEmpty || model.clipMode != .move) {
             Task { await runPaste(model.clipboard, to: currentPath, move: true, from: model.clipboardDir) }
         })
-        // 整盘备份：不依赖选中，扫所有目录下的全部图片
-        items.append(FnMenuItem(title: "备份图片", style: .white, disabled: false) {
-            model.startImageBackup()
+        // 备份图片：只备份当前这个文件夹（含所有子文件夹），不再整盘扫
+        items.append(FnMenuItem(title: "备份图片", style: .white, disabled: server == nil || currentPath.isEmpty) {
+            guard let s = server else { model.toast("还没连上共享"); return }
+            model.startImageBackup(server: s, path: currentPath)
         })
+        if model.backupRunning {
+            items.append(FnMenuItem(title: "取消备份", style: .white, disabled: false) {
+                model.cancelImageBackup()
+                model.toast("正在停止备份…")
+            })
+        }
         items.append(FnMenuItem(title: "上传文件", style: .white, disabled: false) {
             showUpload = true
         })

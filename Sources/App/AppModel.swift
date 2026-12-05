@@ -94,7 +94,7 @@ final class AppModel: ObservableObject {
         return FnUtils.sorted(items.filter { !$0.isFolderCover || true })
     }
 
-    // MARK: - 全盘备份图片（不依赖选中，全局任务：切页面 / 回首页都继续跑）
+    // MARK: - 备份图片（只备份「当前打开的文件夹」，含它的所有子文件夹）
 
     /// 备份进度浮窗是否显示（全局，挂在 App 根视图上）
     @Published var backupVisible = false
@@ -110,20 +110,29 @@ final class AppModel: ObservableObject {
         "$recycle.bin", "system volume information", ".thumbnails", ".git"
     ]
 
-    /// 点「备份图片」：先递归扫描所有已添加共享的「指定目录」（= 首页添加时填的起始目录），
-    /// 再把找到的每一张图下载到 手机/备份/共享名/原目录结构 里，已存在的直接覆盖
-    func startImageBackup() {
+    /// 单张图片上限：再大基本不是普通配图，硬下会顶爆内存
+    private static let backupMaxBytes: Int64 = 64 * 1024 * 1024
+
+    /// 点「备份图片」：只扫当前这一个文件夹（子文件夹全部包含）。
+    /// 在共享根目录点，就是扫这个共享的整个目录；绝不再去翻别的共享。
+    func startImageBackup(server: ServerConfig, path: String) {
         guard !backupRunning else { return }
         backupRunning = true
         backupVisible = true
         backupValue = 0
-        backupLabel = "正在扫描指定目录…"
+        let root = normRoot(path)
+        backupLabel = root == "/" ? "正在扫描整个共享…" : "正在扫描「\(FnUtils.fileName(root))」…"
         backupDetail = ""
 
         backupTask = Task { [weak self] in
             guard let self else { return }
-            await self.runImageBackup()
+            await self.runImageBackup(server: server, root: root)
         }
+    }
+
+    /// 中途取消（浮窗上点一下就能停）
+    func cancelImageBackup() {
+        backupTask?.cancel()
     }
 
     private func normRoot(_ p: String) -> String {
@@ -134,28 +143,29 @@ final class AppModel: ObservableObject {
         return s
     }
 
-    private func runImageBackup() async {
-        // 第一遍：扫描所有共享的指定目录（只往下走这一棵树，绝不越到上一级）
-        var found: [(server: ServerConfig, path: String)] = []
+    private func runImageBackup(server: ServerConfig, root: String) async {
+        let pwd = password(for: server)
+
+        // 第一遍：只往下走当前这一棵树，绝不越到上一级、也不碰别的共享
+        var found: [FileItem] = []
+        var queue: [String] = [root]
+        var seen = Set<String>()
         var scannedDirs = 0
 
-        for server in servers {
-            let pwd = password(for: server)
-            let root = normRoot(server.remotePath)
-            var queue: [String] = [root]
-            while let dir = queue.first {
-                queue.removeFirst()
-                scannedDirs += 1
-                backupLabel = "扫描「\(server.name)」第 \(scannedDirs) 个目录"
-                backupDetail = "已找到 \(found.count) 张图"
-                guard let items = try? await SMBStore.shared.list(server: server, password: pwd, path: dir) else { continue }
-                for it in items {
-                    if it.isDirectory {
-                        if Self.backupSkipDirs.contains(it.name.lowercased()) { continue }
-                        queue.append(it.path)
-                    } else if it.isImage {
-                        found.append((server, it.path))
-                    }
+        while !queue.isEmpty {
+            if Task.isCancelled { await finishBackup(message: "已取消备份"); return }
+            let dir = queue.removeFirst()
+            if !seen.insert(dir).inserted { continue }
+            scannedDirs += 1
+            backupLabel = "扫描第 \(scannedDirs) 个目录"
+            backupDetail = "\(FnUtils.fileName(dir)) · 已找到 \(found.count) 张图"
+            guard let items = try? await SMBStore.shared.list(server: server, password: pwd, path: dir) else { continue }
+            for it in items {
+                if it.isDirectory {
+                    if Self.backupSkipDirs.contains(it.name.lowercased()) { continue }
+                    queue.append(it.path)
+                } else if it.isImage {
+                    found.append(it)
                 }
             }
         }
@@ -164,32 +174,54 @@ final class AppModel: ObservableObject {
             backupLabel = "没找到图片"
             backupDetail = ""
             backupValue = 1
-            await finishBackup(message: "没有找到可备份的图片")
+            await finishBackup(message: "这个文件夹里没有可备份的图片")
             return
         }
 
-        // 第二遍：下载（已存在的直接覆盖）
-        var added = 0, replaced = 0, failed = 0
+        // 第二遍：本地已有且大小一致的直接跳过（不再重下一遍），只补新增/变化的
+        var added = 0, replaced = 0, failed = 0, skipped = 0
         for (i, f) in found.enumerated() {
+            if Task.isCancelled { await finishBackup(message: "已取消备份"); return }
             backupValue = Double(i) / Double(found.count)
-            backupLabel = "备份图片 \(i + 1) / \(found.count)"
-            backupDetail = "新增 \(added) · 覆盖 \(replaced)" + (failed > 0 ? " · 失败 \(failed)" : "")
+            backupLabel = "备份 \(i + 1) / \(found.count)"
+            backupDetail = "新增 \(added) · 覆盖 \(replaced) · 跳过 \(skipped)" + (failed > 0 ? " · 失败 \(failed)" : "")
 
-            let existed = CoverStore.shared.localExists(share: f.server.share, path: f.path)
-            do {
-                let data = try await SMBStore.shared.readData(server: f.server, password: password(for: f.server),
-                                                              path: f.path, maxSize: 80 * 1024 * 1024)
-                CoverStore.shared.save(data, share: f.server.share, path: f.path)
-                if existed { replaced += 1 } else { added += 1 }
-            } catch {
+            let local = CoverStore.shared.localSize(share: server.share, path: f.path)
+            if local > 0 && local == f.size { skipped += 1; continue }
+            if f.size > Self.backupMaxBytes { skipped += 1; continue }
+
+            if await backupOne(server: server, pwd: pwd, item: f) {
+                if local > 0 { replaced += 1 } else { added += 1 }
+            } else {
                 failed += 1
             }
+            // 每两张让出一次，进度条和滑动不被长时间占住
+            if i % 2 == 1 { await Task.yield() }
         }
 
         backupValue = 1
         backupLabel = "备份完成"
-        backupDetail = "新增 \(added) · 覆盖 \(replaced)" + (failed > 0 ? " · 失败 \(failed)" : "")
-        await finishBackup(message: "备份完成：新增 \(added)，覆盖 \(replaced)" + (failed > 0 ? "，失败 \(failed)" : ""))
+        backupDetail = "新增 \(added) · 覆盖 \(replaced) · 跳过 \(skipped)" + (failed > 0 ? " · 失败 \(failed)" : "")
+        var msg = "备份完成：新增 \(added)，跳过 \(skipped)"
+        if failed > 0 { msg += "，失败 \(failed)" }
+        await finishBackup(message: msg)
+    }
+
+    /// 单张图：SMB 直接落到本地文件，不在内存里多留一份
+    private func backupOne(server: ServerConfig, pwd: String, item: FileItem) async -> Bool {
+        let dest = CoverStore.shared.localURL(share: server.share, path: item.path)
+        do {
+            try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+        } catch {
+            return false
+        }
+        do {
+            try await SMBStore.shared.download(server: server, password: pwd, path: item.path, to: dest) { _, _ in }
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func finishBackup(message: String) async {
