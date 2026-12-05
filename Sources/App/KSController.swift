@@ -91,7 +91,7 @@ final class KSController: NSObject, ObservableObject {
     private var avSpeed: Double = 0
     private var avLastTick: CFTimeInterval = 0
     private var avLastBufSec: Double = 0
-    private var avLoader: AnyObject?
+    private var avLoader: FnCancelableLoader?
     private var avLastError: String = ""
     /// 系统播放器读不出音轨的片子（同一次启动内记住，直接走软解，不再试硬解）
     private var softOnlyPaths = Set<String>()
@@ -140,6 +140,8 @@ final class KSController: NSObject, ObservableObject {
     private var lastStartAt: CFTimeInterval = 0
     private var pendingStart: (VLCMedia, Int64, Bool)?
     private var pendingStartScheduled = false
+    /// 上下滑切集专用：跳过 0.15 秒合并，立刻开（旧流已被 hardStopForSwitch 硬停）
+    var bypassMergeOnce = false
 
     static let subtitleFont: String = {
         let cands = [
@@ -225,10 +227,12 @@ final class KSController: NSObject, ObservableObject {
 
     private func start(_ media: VLCMedia, size: Int64, autoplay: Bool) {
         // 快速连点上一集/下一集时，VLC 的 stop 往往还没走完就被挂了新流。
-        // 这里 0.15 秒内的连续请求合并成「最后一次」，等上一条停干净了再开
+        // 这里 0.15 秒内的连续请求合并成「最后一次」，等上一条停干净了再开。
+        // 但「上下滑切集」不走这条：那时候旧流已经被 hardStopForSwitch 硬停了，
+        // 再排队 0.15 秒只会多黑一段，所以那边把 bypassMergeOnce 置 true 直接开
         let now = CACurrentMediaTime()
         let gap = now - lastStartAt
-        if gap < 0.15 {
+        if !bypassMergeOnce && gap < 0.15 {
             pendingStart = (media, size, autoplay)
             if !pendingStartScheduled {
                 pendingStartScheduled = true
@@ -242,6 +246,7 @@ final class KSController: NSObject, ObservableObject {
             }
             return
         }
+        bypassMergeOnce = false
         lastStartAt = now
 
         // 换片前先把上一条彻底停掉：否则快速连续切集时 VLC 容易继续吐上一条的流，标题换了画面没换
@@ -263,6 +268,8 @@ final class KSController: NSObject, ObservableObject {
         avLastBufSec = 0
         lastBufferingSince = 0
         player.media = media
+        // 上一集切走时为了「立刻没声」把音量压到 0 了，新集必须先把音量还原，否则会一直静音
+        player.audio?.volume = KSController.volumeGain
         attachIfPossible()
         if autoplay { player.play() }
         applyAudioTuning()
@@ -292,6 +299,26 @@ final class KSController: NSObject, ObservableObject {
         teardownAV()
         if player.isPlaying || player.media != nil { player.stop() }
         player.media = nil
+    }
+
+    /// 上下滑切集专用：把这一集「立刻」停掉，不等任何异步流程。
+    /// 顺序有意义：先静音（声音当场没有）→ pause（解码器立刻不再消费数据、不再读盘）→ stop（异步收尾）
+    /// → 摘掉 AV 那层（AV 路径要同时取消加载器里的读）
+    func hardStopForSwitch() {
+        onVLCGiveUp = nil
+        pendingStart = nil
+        // 1) 声音立刻断，不依赖 stop 的异步完成
+        player.audio?.volume = 0
+        if player.isPlaying { player.pause() }
+        // 2) AV 路径：摘层 + 取消加载器
+        teardownAV()
+        // 3) VLC 路径：真正 stop
+        if player.isPlaying || player.media != nil { player.stop() }
+        player.media = nil
+        isPlaying = false
+        finished = false
+        stateText = "切换中"
+        errorText = nil
     }
 
     // MARK: 画面挂载
@@ -609,6 +636,8 @@ final class KSController: NSObject, ObservableObject {
                    size: Int64, autoplay: Bool = true) {
         backend = .av
         lastOpenPath = path
+        // 先拆旧层/旧 loader，再造新 asset（顺序反了会把新 loader 一起 cancel 掉）
+        teardownAV()
         let pair = FnSMBLoader.makeAsset(server: server, password: password,
                                          path: path, size: size)
         avLoader = pair.1
@@ -616,7 +645,8 @@ final class KSController: NSObject, ObservableObject {
     }
 
     private func startAV(asset: AVURLAsset, size: Int64, autoplay: Bool) {
-        teardownAV()
+        // 注意：不要在这里 teardownAV()——刚装上的 loader 会被一起 cancel 掉。
+        // 旧层/旧 loader 已由调用方 openWithAV / openSMBAV 在造新 asset 之前拆干净。
         avFallbackFired = false
         expectedBytes = size
         position = 0
@@ -633,7 +663,7 @@ final class KSController: NSObject, ObservableObject {
         avLastBufSec = 0
 
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 10
+        item.preferredForwardBufferDuration = 5
         item.audioTimePitchAlgorithm = .timeDomain
         let p = AVPlayer(playerItem: item)
         p.automaticallyWaitsToMinimizeStalling = true
@@ -776,6 +806,9 @@ final class KSController: NSObject, ObservableObject {
     }
 
     private func teardownAV() {
+        // 先取消加载器：让 FnSMBLoader 别再继续向 SMB 要数据（以前要等手上那块 1MB 读完）
+        avLoader?.cancel()
+        avLoader = nil
         if let o = avTimeObserver, let p = avPlayer { p.removeTimeObserver(o) }
         avTimeObserver = nil
         if let e = avEndObs { NotificationCenter.default.removeObserver(e) }
@@ -933,10 +966,24 @@ import UniformTypeIdentifiers
 /// 做法：给 AVURLAsset 换一个自定义 scheme（fnstream://），
 /// 播放器发出的每个取流请求都被这里拦下来，换成真正带 `Authorization` 的 HTTP Range 请求，
 /// 再把字节原样喂回去。系统播放器拿不到 token 的问题就绕过去了。
-final class FnDirectLoader: NSObject, AVAssetResourceLoaderDelegate {
+final class FnDirectLoader: NSObject, AVAssetResourceLoaderDelegate, FnCancelableLoader {
 
     static let scheme = "fnstream"
     static var diag = ""
+
+    private var _cancelled = false
+    private let cancelLock = NSLock()
+    var cancelled: Bool {
+        cancelLock.lock(); defer { cancelLock.unlock() }
+        return _cancelled
+    }
+    /// 切集/退出时把还挂着的 HTTP 取流全部掐掉
+    func cancel() {
+        cancelLock.lock()
+        _cancelled = true
+        cancelLock.unlock()
+        session.invalidateAndCancel()
+    }
 
     private let remote: URL
     private let headers: [String: String]
@@ -1000,7 +1047,7 @@ final class FnDirectLoader: NSObject, AVAssetResourceLoaderDelegate {
         }
         var offset = dr.requestedOffset
         var remaining = dr.requestsAllDataToEndOfResource ? Int64.max : Int64(dr.requestedLength)
-        while remaining > 0 && !req.isCancelled && !req.isFinished {
+        while remaining > 0 && !req.isCancelled && !req.isFinished && !cancelled {
             let chunk = min(remaining, Int64(4_194_304))
             let piece = fetchBytes(offset: offset, length: chunk)
             if piece.isEmpty {

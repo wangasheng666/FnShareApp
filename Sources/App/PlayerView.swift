@@ -96,6 +96,17 @@ struct PlayerView: View {
     @State private var fadeIn: Double = 1
     /// 切集动画进行中：这段时间不接新手势，避免连滑时状态错乱
     @State private var isSwitching = false
+    /// 切集黑幕：0 = 透明，1 = 全黑。
+    /// 松手那一刻立刻盖黑（旧流的最后一帧、旧声音都被挡住），新片出第一帧再淡出。
+    @State private var veil: Double = 0
+    /// 切集时才写入的「这一集已经成功开播」路径：首帧出来才提交，打不开就保持上一集，退出后列表不会定位错
+    @State private var pendingPlayingPath: String?
+    /// 下一集片头预热的任务（切集时直接取消，别跟新集抢云端线程）
+    @State private var warmTask: Task<Void, Never>?
+    /// 已经真正播出来过的那一集（打不开时退回它）
+    @State private var committedIndex: Int?
+    /// 退回只做一次，防止两集都坏时来回弹
+    @State private var rollbackTried = false
     /// 软解彻底打不开时，是否已经兜底过一次（防止硬解失败又跳回软解的死循环）
     @State private var vlcGiveUpUsed = false
     /// 刚把这一集交给外部 VLC 未回：用来判断"是回调回来的"还是"自己切回来的"
@@ -153,6 +164,12 @@ struct PlayerView: View {
                 }
                 .allowsHitTesting(false)
             }
+
+            // 切集黑幕：盖在画面上、交互层之下，不影响手势
+            Color.black
+                .opacity(veil)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
 
             // 交互层：整屏铺满，永远压在画面之上、控制条之下
             // 单击 = 显隐控制层（锁屏时显隐锁按钮）；控制层隐藏时上下滑动 = 切上一集 / 下一集
@@ -298,6 +315,39 @@ struct PlayerView: View {
                 subtitleOn = true
             }
         }
+        .onChange(of: firstFrame) { _, ok in
+            guard ok else { return }
+            // 新片的第一帧真的出来了：这时才撤黑幕、解锁手势，并把「正在看哪一集」落盘
+            if let p = pendingPlayingPath {
+                FnPlayMode.playingPath = p
+                committedIndex = index
+                pendingPlayingPath = nil
+            }
+            if veil > 0 {
+                withAnimation(.easeOut(duration: 0.14)) { veil = 0 }
+            }
+            // 0.1 秒后再解锁，避免撤黑那一帧的手势被吞掉
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [self] in
+                isSwitching = false
+            }
+        }
+        .onChange(of: controller.stateText) { _, s in
+            // 这一集打不开：不把「正在看」写到它头上；能退回上一集就退回去，退不回去就停在这里
+            // 只看「播放失败」这种明确判定，不信 stop 异步回来的「已停止/暂停」
+            guard pendingPlayingPath != nil, s == "播放失败" else { return }
+            pendingPlayingPath = nil
+            isSwitching = false
+            if veil > 0 { withAnimation(.easeOut(duration: 0.18)) { veil = 0 } }
+            if !rollbackTried, let back = committedIndex, back != index,
+               episodes.indices.contains(back) {
+                rollbackTried = true
+                model.toast("这一集打不开，已退回上一集")
+                play(at: back)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in rollbackTried = false }
+            } else {
+                model.toast("这一集打不开")
+            }
+        }
         .onChange(of: controller.position) { _, newValue in
             if !controller.isUserSeeking { seekValue = newValue }
             if newValue > 0.0001 { firstFrame = true }
@@ -344,6 +394,9 @@ struct PlayerView: View {
         // 兜底：不管从哪条路离开播放页（点 × / 被父视图替换 / 覆盖层被系统回收），
         // 都要把播放器停掉，绝不能让它攥着一个已经释放的画面视图
         .onDisappear {
+            // 退出播放：先掐预热，再停流。预热还在读盘会拖慢紧接着的列表加载
+            warmTask?.cancel()
+            warmTask = nil
             controller.stop()
             FnLocalProxy.shared.stop()
         }
@@ -493,7 +546,6 @@ struct PlayerView: View {
                 }
 
                 let predicted = v.predictedEndTranslation.height
-                let screenH = max(1, UIScreen.main.bounds.height)
                 let up = h < 0
                 let target = up ? index + 1 : index - 1
 
@@ -509,20 +561,27 @@ struct PlayerView: View {
                     return
                 }
 
-                // 滑够了：画面快速滑出 → 换片 → 淡入回来，整套 0.3s 内结束，手指不用等
+                // 滑够了：立刻盖黑 → 硬停旧流 → 起新流 → 首帧出来再淡出黑幕
+                // 不再「先把画面推出屏幕再等 0.12 秒」：那时候旧流还活着，旧声音还在响
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 isSwitching = true
-                withAnimation(.easeOut(duration: 0.12)) {
-                    dragOffset = CGSize(width: 0, height: up ? -screenH * 0.42 : screenH * 0.42)
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [self] in
-                    fadeIn = 0
-                    dragOffset = .zero
+                // 预热任务先取消：新集要独占云端那几条下载线程
+                warmTask?.cancel()
+                dragOffset = .zero
+                fadeIn = 1
+                // 1) 黑幕先盖上（0.06 秒），旧画面旧声音立刻看不见/听不见
+                withAnimation(.linear(duration: 0.06)) { veil = 1 }
+                // 2) 同一帧硬停旧流：先静音，再 pause/stop，顺手摘掉 AV 的层
+                controller.hardStopForSwitch()
+                // 3) 黑已盖住再开新流（不再走 0.15 秒合并队列）
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [self] in
+                    controller.bypassMergeOnce = true
                     if up { playNext() } else { playPrevious() }
-                    withAnimation(.easeIn(duration: 0.14)) { fadeIn = 1 }
-                    // 0.16s 就解锁：连滑（滑到底再往回滑）不会卡住
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [self] in
-                        isSwitching = false
+                }
+                // 兜底：8 秒还没出首帧就撤黑，显示加载/错误，别一直黑着
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [self] in
+                    if isSwitching, veil > 0.5 {
+                        withAnimation(.easeOut(duration: 0.2)) { veil = 0 }
                     }
                 }
             }
@@ -1437,20 +1496,24 @@ struct PlayerView: View {
         // 换片时把跟手/淡入这些临时状态归位，避免上一轮的动画残留把新画面挡住
         dragOffset = .zero
         if fadeIn < 1 { fadeIn = 1 }
-        isSwitching = false
         index = i
         seekValue = resume
         firstFrame = false
         fnAudios = []
         fnSubs = []
         let item = episodes[i]
-        // 记下「当前正在放的是哪一集」：上下滑切集后，退出播放器要回到这一集
-        FnPlayMode.playingPath = item.path
-        // 切集等同于「重新打开一个视频」：把上一集残留的面板 / 锁屏 / 拖动状态清干净
+        // 「当前正在放的是哪一集」先挂起：等这一集真的出了第一帧才落盘（见 onChange(firstFrame)）。
+        // 打不开的集不写，退出播放器后列表就不会定位到一个没看成的视频上
+        pendingPlayingPath = item.path
+        // 切集等同于「重新打开一个视频」：把上一集残留的面板 / 锁屏 / 拖动 / 倍速状态清干净
         panel = .none
         locked = false
         seekStartPos = nil
         sliderEditing = false
+        seekTarget = nil
+        boosting = false
+        boostRate = nil
+        cancelLongPressTimer()
 
         // 优先走「本地代理 + 飞牛 HTTP 直出」，和飞牛播放器同一条路：
         // 代理补 Authorization 头，VLC 拿到的是纯 http 直链，顺序读能跑满局域网，4K 更稳。
@@ -1477,18 +1540,18 @@ struct PlayerView: View {
         warmNeighbors(around: i)
     }
 
-    /// 给相邻两集的片头点火（各读 1.5MB，走专用连接，不影响正在播的这条流）
+    /// 给「下一集」的片头点火（读 6MB，走专用连接）。
+    /// 故意等 15 秒再开始：刚起播那一会儿不跟正在播的这条流抢云端下载线程
     private func warmNeighbors(around i: Int) {
+        warmTask?.cancel()
+        guard episodes.indices.contains(i + 1) else { return }
         let srv = server
         let pwd = model.password(for: server)
-        let picks: [String] = [i + 1, i - 1]
-            .filter { episodes.indices.contains($0) }
-            .map { episodes[$0].path }
-        guard !picks.isEmpty else { return }
-        Task.detached(priority: .utility) {
-            for p in picks {
-                await SMBStore.shared.warmHead(server: srv, password: pwd, path: p)
-            }
+        let nextPath = episodes[i + 1].path
+        warmTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            if Task.isCancelled { return }
+            await SMBStore.shared.warmHead(server: srv, password: pwd, path: nextPath)
         }
     }
 

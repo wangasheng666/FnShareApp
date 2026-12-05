@@ -69,6 +69,10 @@ func fnWithTimeout<T>(seconds: Double,
 actor SMBStore {
     static let shared = SMBStore()
 
+    /// 读数据走哪条连接：浏览（列目录 / 封面）和播放必须分开，
+    /// 否则播放大块读会把封面加载堵死，切集时旧流的读还会把新流堵在后面
+    enum Lane { case browse, play }
+
     /// 每个服务器一条长连接
     private var clients: [UUID: SMB2Manager] = [:]
     /// 备份专用的独立连接：绝不复用播放/浏览那条
@@ -120,6 +124,23 @@ actor SMBStore {
 
     /// 预热专用连接：切集时给「下一集的片头」点火，绝不跟浏览 / 播放 / 备份抢同一条连接
     private var warmClients: [UUID: SMB2Manager] = [:]
+    /// 播放专用连接：AV 硬解时按 1MB 区间连续读，独占一条，不跟浏览抢
+    private var playClients: [UUID: SMB2Manager] = [:]
+
+    private func playClient(_ server: ServerConfig, password: String) async throws -> SMB2Manager {
+        if let c = playClients[server.id] { return c }
+        let manager = try await makeManager(server, password: password, timeout: 15)
+        playClients[server.id] = manager
+        return manager
+    }
+
+    /// 播放连接出问题：挪进隔离区（只搬引用、绝不析构），下次新建一条
+    func quarantinePlayConnection(_ server: ServerConfig) {
+        if let m = playClients.removeValue(forKey: server.id) {
+            quarantined.append(m)
+            quarantinedTotal += 1
+        }
+    }
 
     private func warmClient(_ server: ServerConfig, password: String) async throws -> SMB2Manager {
         if let c = warmClients[server.id] { return c }
@@ -139,7 +160,7 @@ actor SMBStore {
     /// 预热片头：按 256KB 顺序读一小段，让 CloudDrive 先把开头抓到它本地缓存。
     /// 用户上下滑切到这一集时，VLC 一打开就能读到数据，不用再等云端现拉。
     func warmHead(server: ServerConfig, password: String, path: String,
-                  bytes: Int = 1_500_000, seconds: Double = 8) async {
+                  bytes: Int = 6_000_000, seconds: Double = 20) async {
         let target = max(256 * 1024, bytes)
         do {
             try await fnWithTimeout(seconds: seconds) {
@@ -239,10 +260,19 @@ actor SMBStore {
     // MARK: 读文件（封面 / 字幕 / 小图）
     /// 按字节区间读一小段（用于读片头/片尾的 moov，不用把几十 G 的片子整份读下来）
     func readRange(server: ServerConfig, password: String, path: String,
-                   offset: UInt64, length: Int) async throws -> Data {
-        let c = try await client(server, password: password)
-        return try await c.contents(atPath: path, range: offset..<(offset + UInt64(max(1, length))),
-                                    progress: nil)
+                   offset: UInt64, length: Int,
+                   lane: Lane = .browse) async throws -> Data {
+        let c = lane == .play
+            ? try await playClient(server, password: password)
+            : try await client(server, password: password)
+        do {
+            return try await c.contents(atPath: path, range: offset..<(offset + UInt64(max(1, length))),
+                                        progress: nil)
+        } catch {
+            // 播放这条连接坏了：丢进隔离区，下次重开一条，别让后面的集全跟着卡住
+            if lane == .play { quarantinePlayConnection(server) }
+            throw error
+        }
     }
 
     func readData(server: ServerConfig, password: String, path: String, maxSize: Int64 = 40 * 1024 * 1024) async throws -> Data {
