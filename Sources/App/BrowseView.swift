@@ -92,6 +92,9 @@ struct BrowseView: View {
     @State private var showPageSize = false
     @State private var pageSizeDraft = 0
     @State private var showUpload = false
+    /// 下载到手机：选好目标（相册 / 文件）再跑
+    @State private var showDownloadOptions = false
+    @State private var downloading = false
     @State private var showPhotoPicker = false
     @State private var photoItem: PhotosPickerItem?
     /// 「手动提取封面」模式里正在抽帧的那个视频
@@ -327,6 +330,14 @@ struct BrowseView: View {
             Button("删除", role: .destructive) { showDeleteAllConfirm = true }
             Button("取消", role: .cancel) {}
         }
+        .confirmationDialog("把这 \(selected.count) 项下载到手机？", isPresented: $showDownloadOptions,
+                            titleVisibility: .visible) {
+            Button("存到相册（只存图片 / 视频）") { downloadSelected(toPhotos: true) }
+            Button("存到手机文件（全部类型）") { downloadSelected(toPhotos: false) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("存到相册需要允许相册写入权限；存到文件的位置是「文件」App › 我的 iPhone › 飞牛共享 › 下载。")
+        }
         .confirmationDialog("全部删除选中的 \(selected.count) 项？删除后不可恢复",
                             isPresented: $showDeleteAllConfirm, titleVisibility: .visible) {
             Button("删除", role: .destructive) { Task { await deleteSelected() } }
@@ -524,6 +535,15 @@ struct BrowseView: View {
         items.append(FnMenuItem(title: "上传文件", style: .white, disabled: false) {
             showUpload = true
         })
+        // 下载文件：把选中的文件存到手机（图片/视频进相册，其它进「文件」App）
+        items.append(FnMenuItem(title: downloading ? "正在下载…" : "下载文件", style: .white,
+                                disabled: downloading) {
+            guard !selected.isEmpty else {
+                model.toast("先在卡片标题上长按进入选择，选中要下载的文件")
+                return
+            }
+            showDownloadOptions = true
+        })
         // 开关型：打开后点视频 = 弹时间轴手动抽帧；关闭后点视频 = 正常全屏播放
         items.append(FnMenuItem(title: model.coverPickMode ? "手动提取封面 ✓" : "手动提取封面",
                                 style: model.coverPickMode ? .blue : .white,
@@ -663,8 +683,8 @@ struct BrowseView: View {
                 }
                 .refreshable { await load() }
                 .scrollIndicators(.hidden)
-                // 进文件夹永远从顶部开始，不会带着上一页残留的滚动位置（那样距离就会变）
-                .defaultScrollAnchor(.top)
+                // 不再用 .defaultScrollAnchor(.top)：从播放器/图片退出时它会把列表拽回顶部，
+                // 再滑下来居中，来回晃一下。回顶部改由下面两个 onChange 明确控制
                 // 滚动始终可用；选择模式下的拖动由 UIKit 手势层自己接管并做边缘自动滚动
                 .scrollDisabled(false)
                 // 内容一直画到屏幕最底下，底部不会再露出一条白色区域
@@ -672,7 +692,9 @@ struct BrowseView: View {
                 .safeAreaPadding(.bottom, 30)
                 .simultaneousGesture(swipeGesture)
                 .onChange(of: currentPath) { _, _ in
-                    proxy.scrollTo("top", anchor: .top)
+                    // 从子文件夹退回来 / 前进进来时 pendingFocus 已经设好，
+                    // 这时候不能先跳顶部，否则会「跳顶 → 再滑到中间」晃一下
+                    if pendingFocus == nil { proxy.scrollTo("top", anchor: .top) }
                 }
                 .onChange(of: topTick) { _, _ in
                     withAnimation { proxy.scrollTo("top", anchor: .top) }
@@ -682,7 +704,10 @@ struct BrowseView: View {
                     // 换页时清掉上一页残留的卡片坐标，否则点击可能命中一张已经不存在的卡片（表现为点了没反应）
                     let valid = Set(pageItems.map(\.path))
                     frames = frames.filter { valid.contains($0.key) }
-                    withAnimation { proxy.scrollTo("top", anchor: .top) }
+                    // 为了「定位到某个文件」而自动切页时（pendingFocus 非空），不要先回顶部
+                    if pendingFocus == nil {
+                        withAnimation { proxy.scrollTo("top", anchor: .top) }
+                    }
                 }
                 // 前进 / 后退 / 退出播放器、图片：立刻亮起来，同时滚到视窗中间；亮的时间稍短一点
                 .onChange(of: pageItems.map(\.path)) { _, _ in applyFocus(proxy) }
@@ -693,20 +718,32 @@ struct BrowseView: View {
 
     // MARK: 卡片
 
-    /// 高亮 + 滚动居中：从文件夹返回、从播放器/图片退出、翻页回来后都用这一套
+    /// 滚动居中 + 高亮：从文件夹返回、从播放器/图片退出、翻页回来后都用这一套
+    /// 顺序很重要：先把卡片滚到视窗正中间，等滚动停下来，再亮一下 —— 反过来会「先亮在远处、再滑过来」，很晃眼
     private func applyFocus(_ proxy: ScrollViewProxy) {
         guard let p = pendingFocus else { return }
-        guard pageItems.contains(where: { $0.path == p }) else { return }
+        guard pageItems.contains(where: { $0.path == p }) else {
+            // 页码/列表还没切到位：等下一轮 pageItems 变化再试，但别一直压着「回顶部」这个开关
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                if pendingFocus == p { pendingFocus = nil }
+            }
+            return
+        }
         pendingFocus = nil
-        withAnimation(.easeOut(duration: 0.12)) { highlightPath = p }
-        // 等这一帧布局完成再滚，避免刚切页时滚不到位
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-            withAnimation(.easeInOut(duration: 0.32)) {
+        // 等这一帧布局完成再滚，避免刚切页/刚关闭全屏时滚不到位
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) {
+            withAnimation(.easeInOut(duration: 0.30)) {
                 proxy.scrollTo(p, anchor: .center)
             }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.95) {
-            withAnimation(.easeOut(duration: 0.25)) { highlightPath = nil }
+            // 滚动（0.30s）走完再触发显示效果
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
+                withAnimation(.easeOut(duration: 0.12)) { highlightPath = p }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.80) {
+                    if highlightPath == p {
+                        withAnimation(.easeOut(duration: 0.25)) { highlightPath = nil }
+                    }
+                }
+            }
         }
     }
 
@@ -1682,6 +1719,64 @@ struct BrowseView: View {
         }
         model.toast("已上传 \(ok) 个文件")
         await load()
+    }
+
+    // MARK: 下载到手机
+
+    /// 把选中的文件下载到手机：toPhotos=true → 相册（图片/视频）；false → 「文件」App 的「下载」目录
+    private func downloadSelected(toPhotos: Bool) {
+        guard let server else { model.toast("还没连上共享"); return }
+        guard !downloading else { model.toast("上一批还在下载，等它跑完"); return }
+
+        var items = all.filter { selected.contains($0.path) && !$0.isDirectory }
+        if toPhotos { items = items.filter { $0.isImage || $0.isVideo } }
+        guard !items.isEmpty else {
+            model.toast(toPhotos ? "选中的里面没有图片或视频" : "先选中要下载的文件")
+            return
+        }
+        if toPhotos {
+            let skipped = all.filter { selected.contains($0.path) && !$0.isDirectory && !($0.isImage || $0.isVideo) }.count
+            if skipped > 0 { model.toast("有 \(skipped) 个非图片/视频文件不会进相册") }
+        }
+
+        let folderName = (currentPath as NSString).lastPathComponent
+        let total = items.count
+        downloading = true
+        Task {
+            let fm = FileManager.default
+            var ok = 0
+            var fail = 0
+            for (i, it) in items.enumerated() {
+                if Task.isCancelled { break }
+                model.toast("下载中 \(i + 1)/\(total)：\(it.name)")
+                let tmp = fm.temporaryDirectory
+                    .appendingPathComponent("dl_" + UUID().uuidString + "_" + FnDownload.sanitize(it.name))
+                do {
+                    // 单张 30 秒、2 次机会；被卡住就换连接重来，不影响后面的文件
+                    try await SMBStore.shared.downloadChunkedWithRetry(
+                        server: server, password: pwd, path: it.path, to: tmp,
+                        expectedSize: it.size, attempts: 2, perAttemptSeconds: 30)
+                    if toPhotos {
+                        try await FnDownload.saveToPhotos(tmp, isVideo: it.isVideo)
+                    } else {
+                        let dest = FnDownload.destination(for: it.name, folder: folderName)
+                        try? fm.removeItem(at: dest)
+                        try fm.moveItem(at: tmp, to: dest)
+                    }
+                    try? fm.removeItem(at: tmp)
+                    ok += 1
+                } catch {
+                    try? fm.removeItem(at: tmp)
+                    fail += 1
+                }
+            }
+            downloading = false
+            if fail == 0 {
+                model.toast(toPhotos ? "已存入相册：\(ok) 个" : "已存到「文件」App › 飞牛共享 › 下载：\(ok) 个")
+            } else {
+                model.toast("完成 \(ok) 个，失败 \(fail) 个")
+            }
+        }
     }
 
     private func applyManualCover(_ item: PhotosPickerItem) async {

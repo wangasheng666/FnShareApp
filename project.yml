@@ -60,6 +60,7 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSLocalNetworkUsageDescription: 需要访问局域网内的飞牛 NAS（SMB 文件共享）来浏览和播放视频。
+        NSPhotoLibraryAddUsageDescription: 需要把下载的图片和视频保存到你的相册。
         NSBonjourServices:
           - _smb._tcp
         NSAppTransportSecurity:
