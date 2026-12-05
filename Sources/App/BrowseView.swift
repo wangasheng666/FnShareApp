@@ -147,7 +147,7 @@ struct BrowseView: View {
     }
 
     private var cols: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: 9, alignment: .top), count: FnPad.gridColumns)
+        Array(repeating: GridItem(.flexible(), spacing: FnPad.gridGap, alignment: .top), count: FnPad.gridColumns)
     }
 
     private var currentPath: String { stack.last ?? path }
@@ -598,7 +598,7 @@ struct BrowseView: View {
                                     )
                             }
                         }
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, FnPad.gridHPadding)
                         .padding(.top, 0)
                         .coordinateSpace(name: "grid")
                         .background(
@@ -684,8 +684,16 @@ struct BrowseView: View {
         focusTick &+= 1
     }
 
-    /// 每一格卡片的实际宽度（栅格宽度 - 列间距），卡片按这个宽度算高度
+    /// 每一格卡片的实际宽度（栅格宽度 - 左右内边距 - 列间距），卡片按这个宽度算高度
     private var cardWidth: CGFloat {
+        let n = CGFloat(FnPad.gridColumns)
+        guard gridW > 0 else { return 0 }
+        return max(60, (gridW - FnPad.gridHPadding * 2 - FnPad.gridGap * (n - 1)) / n)
+    }
+
+    /// 卡片高度的基准宽度：故意用「改动前」的列宽（左右各 10、列间距 9）算，
+    /// 所以卡片变窄了但高度一点没变，纵向间距也就不会被撑开
+    private var heightBasisWidth: CGFloat {
         let n = CGFloat(FnPad.gridColumns)
         guard gridW > 0 else { return 0 }
         return max(60, (gridW - 20 - 9 * (n - 1)) / n)
@@ -718,7 +726,8 @@ struct BrowseView: View {
                        promptSeed = item.name
                        showPrompt = true
                    },
-                   cardWidth: cardWidth)
+                   cardWidth: cardWidth,
+                   heightWidth: heightBasisWidth)
             .contentShape(Rectangle())
             .onTapGesture {
                 if selectMode {

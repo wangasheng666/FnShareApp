@@ -387,6 +387,9 @@ struct FnFileCard: View {
     /// 这一格的实际宽度（由外层的栅格量出来传进来）：高度按它等比例算，
     /// 平板排 6 列时整张卡片就是手机那套比例等比放大/缩小，不会变形
     var cardWidth: CGFloat = 0
+    /// 算卡高度的基准宽度：默认等于卡片实际宽度；传了更宽的值就锁住高度
+    /// （栅格收窄卡片时，高度跟着旧列宽走，卡片不会变矮）
+    var heightWidth: CGFloat = 0
 
     @State private var cover: UIImage?
     @State private var loaded = false
@@ -401,7 +404,10 @@ struct FnFileCard: View {
     /// 封面宽高比（宽 / 高）：普通卡 120×145、视频小卡 120×80
     private var coverRatio: CGFloat { compactVideo ? 1.2 : 0.81 }
     /// 量不到宽度时按手机 3 列时的真实卡片宽度兜底
-    private var baseWidth: CGFloat { cardWidth > 0 ? cardWidth : 120 }
+    private var baseWidth: CGFloat {
+        if heightWidth > 0 { return heightWidth }
+        return cardWidth > 0 ? cardWidth : 120
+    }
     private var coverHeight: CGFloat { baseWidth / coverRatio }
     /// 标题栏固定 38pt：文字贴底、只留 4pt 呼吸，省下来的高度全部给封面
     private var titleBarHeight: CGFloat { 38 }
@@ -626,6 +632,10 @@ enum FnPad {
     static var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
     /// 卡片网格列数
     static var gridColumns: Int { isPad ? 6 : 3 }
+    /// 卡片横向间距：平板要求和纵向间距（14）完全一致，手机维持 9
+    static var gridGap: CGFloat { isPad ? 14 : 9 }
+    /// 卡片网格左右内边距：平板收得更紧一点（卡片变窄但高度不变），手机只多收 3
+    static var gridHPadding: CGFloat { isPad ? 30 : 13 }
     /// 下拉面板每行按钮数
     static var menuPerRow: Int { isPad ? 8 : 4 }
     /// 下拉面板最大宽度：都铺满（平板也不留两侧空白），靠内部 padding 收边
