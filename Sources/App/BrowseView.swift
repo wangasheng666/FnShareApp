@@ -1753,35 +1753,15 @@ struct BrowseView: View {
 
     private func renameSingle(_ item: FileItem, to newName: String) async {
         guard let server else { return }
-        // 只剪用户自己输入的首尾空白，旧名字一律用服务端的原始字符串，绝不加工
         let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         renameTarget = nil
         guard !name.isEmpty, name != item.name else { return }
-        if let bad = Self.badNameReason(name) {
-            model.toast(bad)
-            return
-        }
         do {
-            try await SMBStore.shared.rename(server: server, password: pwd, dir: currentPath,
-                                             from: item.path, to: name)
+            try await SMBStore.shared.rename(server: server, password: pwd,
+                                             from: item.path, to: FnUtils.join(currentPath, name))
             model.toast("已重命名为 \(name)")
             await load()
-        } catch {
-            model.toast(error.localizedDescription)
-            await load()   // 失败后刷新一遍，避免列表里留着已经被改过名的旧条目
-        }
-    }
-
-    /// 名字里不能有的东西，提前说清楚，别等服务器回英文错误码
-    private static func badNameReason(_ name: String) -> String? {
-        if name.count > 255 { return "名字太长了，最多 255 个字符（现在是 \(name.count) 个）" }
-        for ch in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"] {
-            if name.contains(ch) { return "名字里不能有 \(ch)" }
-        }
-        if name.hasSuffix(" ") { return "名字结尾不能是空格" }
-        if name.hasSuffix(".") { return "名字结尾不能是点" }
-        if name == "." || name == ".." { return "这个名字不能用" }
-        return nil
+        } catch { model.toast("重命名失败：\(error.localizedDescription)") }
     }
 
     private func doRemoveText(_ raw: String) async {
@@ -1805,8 +1785,8 @@ struct BrowseView: View {
             var newName = ext.isEmpty ? base : base + "." + ext
             guard newName != it.name else { continue }
             do {
-                try await SMBStore.shared.rename(server: server, password: pwd, dir: currentPath,
-                                                 from: it.path, to: newName)
+                try await SMBStore.shared.rename(server: server, password: pwd,
+                                                 from: it.path, to: FnUtils.join(currentPath, newName))
                 ok += 1
             } catch { failed += 1 }
         }
@@ -1841,8 +1821,8 @@ struct BrowseView: View {
             let newName = bracketName(it.name)
             guard newName != it.name else { continue }
             do {
-                try await SMBStore.shared.rename(server: server, password: pwd, dir: currentPath,
-                                                 from: it.path, to: newName)
+                try await SMBStore.shared.rename(server: server, password: pwd,
+                                                 from: it.path, to: FnUtils.join(currentPath, newName))
                 ok += 1
             } catch { }
         }

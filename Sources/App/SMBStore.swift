@@ -6,7 +6,6 @@ enum SMBError: LocalizedError {
     case notConnected
     case notFound(String)
     case denied(String)
-    case renameFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -14,7 +13,6 @@ enum SMBError: LocalizedError {
         case .notConnected: return "没有连上 SMB 服务器（检查地址、共享名、账号密码）"
         case .notFound(let p): return "找不到：\(p)"
         case .denied(let m): return "权限不足：\(m)"
-        case .renameFailed(let m): return "重命名失败：\(m)"
         }
     }
 }
@@ -535,152 +533,9 @@ actor SMBStore {
         throw SMBError.notFound(p)
     }
 
-    /// 重命名。
-    /// 关键点：飞牛/CloudDrive 只认「服务端真实名字」，只要旧名字差一个字符（首尾空格、全角半角、
-    /// Unicode 组合方式不同），就会回 STATUS_OBJECT_NAME_NOT_FOUND（Error code 2）。
-    /// 所以第一次失败后，到父目录里按「归一化后的名字」把真实名字找回来，再改一次。
-    func rename(server: ServerConfig, password: String, dir: String, from: String, to: String) async throws {
-        let parent = normalize(dir.isEmpty ? (from as NSString).deletingLastPathComponent : dir)
-        let oldName = (from as NSString).lastPathComponent
-        let newName = (to as NSString).lastPathComponent
-        guard !newName.isEmpty else { throw SMBError.renameFailed("新名字不能为空") }
-        let destPath = FnUtils.join(parent, newName)
-
-        // ① 先用 App 里记着的路径直接改（本地硬盘共享一般一次就过）
-        do {
-            let c = try await client(server, password: password)
-            try await c.moveItem(atPath: from, toPath: destPath)
-            return
-        } catch let firstError {
-            if !Self.isNotFound(firstError) {
-                throw SMBError.renameFailed(Self.friendly(firstError) + "（旧名字：\(oldName)）")
-            }
-        }
-
-        // ② 名字对不上：从共享根开始，一层一层把路径对齐成服务器上的真实写法
-        var reason = ""
-        guard let resolved = await resolvePath(server: server, password: password,
-                                               path: FnUtils.join(parent, oldName),
-                                               reason: &reason) else {
-            throw SMBError.renameFailed("路径对不上：\(reason)")
-        }
-        let resolvedParent = (resolved as NSString).deletingLastPathComponent
-        let resolvedDest = FnUtils.join(resolvedParent, newName)
-
-        var retry: SMB2Manager?
-        defer { if let m = retry { quarantined.append(m); quarantinedTotal += 1 } }
-        guard let fresh = try? await makeManager(server, password: password, timeout: 20) else {
-            throw SMBError.renameFailed("改名时连不上服务器，稍后再试")
-        }
-        retry = fresh
-        do {
-            try await fresh.moveItem(atPath: resolved, toPath: resolvedDest)
-        } catch let secondError {
-            throw SMBError.renameFailed(Self.friendly(secondError) + "（服务器上的真实路径：\(resolved)）")
-        }
-    }
-
-    /// 把 App 里的路径逐层对齐成服务器上的真实名字（大小写、全角半角、隐藏字符都能纠正）。
-    /// 失败时把「第几层对不上」写进 reason，方便一眼看出问题在哪一段。
-    func resolvePath(server: ServerConfig, password: String, path: String,
-                     reason: inout String) async -> String? {
-        let comps = normalize(path).split(separator: "/").map(String.init)
-        guard !comps.isEmpty else { reason = "路径是空的"; return nil }
-        guard let c = try? await client(server, password: password) else {
-            reason = "连不上服务器"; return nil
-        }
-        var cur = "/"
-        for (i, seg) in comps.enumerated() {
-            let listing: [[URLResourceKey: any Sendable]]
-            do {
-                listing = try await c.contentsOfDirectory(atPath: cur)
-            } catch {
-                reason = "列不出第 \(i + 1) 层「\(cur)」（\(Self.friendly(error))）"
-                return nil
-            }
-            let names = listing.compactMap { $0[.nameKey] as? String }
-                .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
-            if names.contains(seg) {
-                cur = FnUtils.join(cur, seg)
-                continue
-            }
-            let want = Self.nameKey(seg)
-            if let hit = names.first(where: { Self.nameKey($0) == want }) {
-                cur = FnUtils.join(cur, hit)
-                continue
-            }
-            let loose = Self.looseKey(seg)
-            if !loose.isEmpty, let hit = names.first(where: { Self.looseKey($0) == loose }) {
-                cur = FnUtils.join(cur, hit)
-                continue
-            }
-            reason = "第 \(i + 1) 层「\(seg)」在服务器上不存在（这一层共 \(names.count) 项）"
-            return nil
-        }
-        return cur
-    }
-
-    /// 把系统报错翻成人话，避免用户只看到一串英文和错误码
-    static func friendly(_ error: Error) -> String {
-        let msg = error.localizedDescription
-        let low = msg.lowercased()
-        if low.contains("0xc0000034") || low.contains("object_name_not_found") {
-            return "服务器上找不到这个名字（文件可能被移动/改名过，或者名字里有看不见的字符）"
-        }
-        if low.contains("0xc0000035") || low.contains("object_name_collision") {
-            return "已经有同名文件了"
-        }
-        if low.contains("0xc0000043") || low.contains("sharing_violation") {
-            return "文件正被占用（可能在播放或上传），稍后再试"
-        }
-        if low.contains("0xc0000022") || low.contains("access_denied") {
-            return "没有权限改这个文件"
-        }
-        if low.contains("not connected") || low.contains("server not connected") {
-            return "SMB 连接断了，重进一次文件夹再试"
-        }
-        return msg
-    }
-
-    /// 在父目录里找真实名字：先比完全相等，再比「归一化后相等」，最后比「只留文字数字」
-    private func realItemPath(in dir: String, name: String, client c: SMB2Manager) async -> String? {
-        let raw = (try? await c.contentsOfDirectory(atPath: dir)) ?? []
-        var names: [String] = []
-        for e in raw {
-            if let n = e[.nameKey] as? String, !n.isEmpty, n != ".", n != ".." { names.append(n) }
-        }
-        if names.contains(name) { return normalize(FnUtils.join(dir, name)) }
-
-        let want = Self.nameKey(name)
-        if let hit = names.first(where: { Self.nameKey($0) == want }) {
-            return normalize(FnUtils.join(dir, hit))
-        }
-
-        let loose = Self.looseKey(name)
-        if !loose.isEmpty, let hit = names.first(where: { Self.looseKey($0) == loose }) {
-            return normalize(FnUtils.join(dir, hit))
-        }
-        return nil
-    }
-
-    /// 只用于「比较」，绝不用于发送：消掉全角/半角、大小写、首尾与中间空白、零宽字符
-    static func nameKey(_ s: String) -> String {
-        var t = s.precomposedStringWithCanonicalMapping
-        t = t.folding(options: [.widthInsensitive, .caseInsensitive], locale: nil)
-        t = t.components(separatedBy: .whitespacesAndNewlines).joined()
-        for z in ["\u{200B}", "\u{200C}", "\u{200D}", "\u{FEFF}", "\u{200E}", "\u{200F}"] {
-            t = t.replacingOccurrences(of: z, with: "")
-        }
-        return t
-    }
-
-    /// 最宽松的一层：只保留文字和数字
-    static func looseKey(_ s: String) -> String {
-        var out = String.UnicodeScalarView()
-        for u in nameKey(s).unicodeScalars where CharacterSet.alphanumerics.contains(u) {
-            out.append(u)
-        }
-        return String(out)
+    func rename(server: ServerConfig, password: String, from: String, to: String) async throws {
+        let c = try await client(server, password: password)
+        try await c.moveItem(atPath: from, toPath: to)
     }
 
     func move(server: ServerConfig, password: String, from: String, to: String) async throws {
