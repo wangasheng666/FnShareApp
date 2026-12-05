@@ -663,8 +663,22 @@ struct FnMenuItem {
 /// 只有 iPad 会切到 6 列卡片、菜单 8 个一行并限宽，避免整块被拉满屏导致按钮又扁又宽。
 enum FnPad {
     static var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
-    /// 卡片网格列数
-    static var gridColumns: Int { isPad ? 6 : 3 }
+    /// 现在是不是横屏（以窗口场景的真实方向为准，UIScreen.main.bounds 在部分机型不跟着转）
+    static var isLandscapeNow: Bool {
+        if let s = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) {
+            return s.interfaceOrientation.isLandscape
+        }
+        let b = UIScreen.main.bounds
+        return b.width > b.height
+    }
+
+    /// 卡片网格列数：平板固定 6；手机竖屏 3，横屏 5（横过来不能还是 3 列大卡片）
+    static var gridColumns: Int {
+        if isPad { return 6 }
+        return isLandscapeNow ? 5 : 3
+    }
     /// 卡片横向间距：平板要求和纵向间距（14）完全一致，手机维持 9
     static var gridGap: CGFloat { isPad ? 14 : 9 }
     /// 卡片网格左右内边距：平板收得更紧一点（卡片变窄但高度不变），手机只多收 3

@@ -399,6 +399,8 @@ struct PlayerView: View {
             warmTask = nil
             controller.stop()
             FnLocalProxy.shared.stop()
+            // 不管从哪条路离开（点返回 / 下滑关掉 / 被系统回收），都把方向交还系统
+            FnOrientation.followDevice()
         }
     }
 
@@ -647,8 +649,7 @@ struct PlayerView: View {
     private func toggleOrientation() {
         guard let scene = activeScene else { return }
         let target: UIInterfaceOrientationMask = scene.interfaceOrientation.isLandscape ? .portrait : .landscapeRight
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
-        UIViewController.attemptRotationToDeviceOrientation()
+        FnOrientation.rotate(to: target)
     }
 
     private func topBar(topInset: CGFloat) -> some View {
@@ -1871,6 +1872,9 @@ struct PlayerView: View {
         controller.stop()
         FnLocalProxy.shared.stop()
         dismiss()
+        // 播放页可能被手动转过屏（requestGeometryUpdate），退出时把方向控制交还系统：
+        // 手机横着拿 → 列表就是横屏；竖着拿 → 竖屏；开了旋转锁就保持锁定方向
+        FnOrientation.followDevice()
     }
 }
 
