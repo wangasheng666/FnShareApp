@@ -43,7 +43,7 @@ struct HomeView: View {
                                         .id(server.id)
                                 }
                             }
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, FnPad.gridHPadding)
                             .padding(.top, 0)
                             .padding(.bottom, 16)
                             .background(
@@ -184,7 +184,7 @@ struct HomeView: View {
     }
 
     private var cols: [GridItem] {
-        Array(repeating: GridItem(.flexible(), spacing: 9, alignment: .top), count: FnPad.gridColumns)
+        Array(repeating: GridItem(.flexible(), spacing: FnPad.gridGap, alignment: .top), count: FnPad.gridColumns)
     }
 
     private var visibleServers: [ServerConfig] {
@@ -290,6 +290,13 @@ struct HomeView: View {
     private var cardWidth: CGFloat {
         let n = CGFloat(FnPad.gridColumns)
         guard gridW > 0 else { return 0 }
+        return max(60, (gridW - FnPad.gridHPadding * 2 - FnPad.gridGap * (n - 1)) / n)
+    }
+
+    /// 卡片高度的基准宽度：和文件页同一套「改动前」列宽，卡片变窄但高度不变
+    private var heightBasisWidth: CGFloat {
+        let n = CGFloat(FnPad.gridColumns)
+        guard gridW > 0 else { return 0 }
         return max(60, (gridW - 20 - 9 * (n - 1)) / n)
     }
 
@@ -307,7 +314,8 @@ struct HomeView: View {
                    onTitleTap: {
                        if selectMode { toggleSelect(server.id) } else { editTarget = server }
                    },
-                   cardWidth: cardWidth)
+                   cardWidth: cardWidth,
+                   heightWidth: heightBasisWidth)
             .contentShape(Rectangle())
             .onTapGesture {
                 if selectMode {
