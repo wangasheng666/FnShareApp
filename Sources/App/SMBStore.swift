@@ -71,6 +71,13 @@ actor SMBStore {
 
     /// 每个服务器一条长连接
     private var clients: [UUID: SMB2Manager] = [:]
+    /// 备份专用的独立连接：绝不复用播放/浏览那条，坏掉就整条扔掉重新建
+    private var backupClients: [UUID: SMB2Manager] = [:]
+    /// 已经弃用但仍卡在底层读里的连接条数（判断 NAS 是不是彻底不行了）
+    private var abandonedConnections = 0
+
+    func abandonedCount() -> Int { abandonedConnections }
+    func resetAbandoned() { abandonedConnections = 0 }
 
     private func normalize(_ p: String) -> String {
         let t = p.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -94,7 +101,29 @@ actor SMBStore {
     /// 取（或建立）某个服务器的连接
     private func client(_ server: ServerConfig, password: String) async throws -> SMB2Manager {
         if let c = clients[server.id] { return c }
+        let manager = try await makeManager(server, password: password, timeout: 30)
+        clients[server.id] = manager
+        return manager
+    }
 
+    /// 备份专用连接（超时更短，坏了直接丢）
+    private func backupClient(_ server: ServerConfig, password: String) async throws -> SMB2Manager {
+        if let c = backupClients[server.id] { return c }
+        let manager = try await makeManager(server, password: password, timeout: 10)
+        backupClients[server.id] = manager
+        return manager
+    }
+
+    /// 扔掉备份连接。故意只丢引用、不去 await disconnectShare：
+    /// 那条请求正卡在同一把锁上，去 disconnect 会跟着一起卡死
+    func dropBackupConnection(_ server: ServerConfig) {
+        if backupClients.removeValue(forKey: server.id) != nil {
+            abandonedConnections += 1
+        }
+    }
+
+    private func makeManager(_ server: ServerConfig, password: String,
+                             timeout: Double) async throws -> SMB2Manager {
         var comps = URLComponents()
         comps.scheme = "smb"
         comps.host = server.host
@@ -104,19 +133,17 @@ actor SMBStore {
         let user = server.user.isEmpty ? "guest" : server.user
         let credential = URLCredential(user: user, password: password, persistence: .forSession)
         guard let manager = SMB2Manager(url: url, credential: credential) else { throw SMBError.badHost }
-        manager.timeout = 30
+        manager.timeout = timeout
 
         do {
             try await manager.connectShare(name: server.share, encrypted: false)
         } catch {
-            try? await manager.disconnectShare(gracefully: false)
+            Task { try? await manager.disconnectShare(gracefully: false) }
             if !server.user.isEmpty {
                 throw SMBError.denied(error.localizedDescription)
             }
             throw SMBError.notConnected
         }
-
-        clients[server.id] = manager
         return manager
     }
 
@@ -205,8 +232,11 @@ actor SMBStore {
                          chunk: Int = 256 * 1024,
                          expectedSize: Int64 = 0,
                          chunkTimeout: Double = 8,
+                         useBackupConnection: Bool = false,
                          progress: ((Int64, Int64) -> Void)? = nil) async throws {
-        let c = try await client(server, password: password)
+        let c = useBackupConnection
+            ? try await backupClient(server, password: password)
+            : try await client(server, password: password)
 
         var total: Int64 = max(0, expectedSize)
         if let attrs = try? await c.attributesOfItem(atPath: path) {
@@ -262,25 +292,28 @@ actor SMBStore {
         progress?(offset, max(offset, total))
     }
 
-    /// 带就地重试的分块下载：一张卡住就换一条干净连接再来，最多 attempts 次。
-    /// 单次上限 perAttemptSeconds，到点直接放弃这一次，转头重连
+    /// 带就地重试的分块下载：一张卡住就把这条备份连接整个扔掉，换一条全新的再来。
+    /// 单次上限 perAttemptSeconds，到点直接放弃这一次，换连接重试
     func downloadChunkedWithRetry(server: ServerConfig, password: String, path: String, to dest: URL,
                                   expectedSize: Int64 = 0, attempts: Int = 3,
-                                  perAttemptSeconds: Double = 25,
+                                  perAttemptSeconds: Double = 20,
+                                  chunkTimeout: Double = 6,
                                   progress: ((Int64, Int64) -> Void)? = nil) async throws {
         var lastError: Error = SMBError.denied("下载失败")
         let tries = max(1, attempts)
         for i in 0..<tries {
             if Task.isCancelled { throw CancellationError() }
             if i > 0 {
-                // 上一把可能把连接挂死了：断开重连，换一条干净的通道
-                disconnect(server)
+                // 上一把十有八九把连接卡死了：整条丢掉，下一次必然新建 socket
+                dropBackupConnection(server)
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
             do {
                 try await fnWithTimeout(seconds: perAttemptSeconds) {
                     try await self.downloadChunked(server: server, password: password, path: path,
                                                    to: dest, expectedSize: expectedSize,
+                                                   chunkTimeout: chunkTimeout,
+                                                   useBackupConnection: true,
                                                    progress: progress)
                 }
                 return
@@ -288,6 +321,8 @@ actor SMBStore {
                 lastError = error
             }
         }
+        // 最后一把也失败，这条连接也别留着了
+        dropBackupConnection(server)
         throw lastError
     }
 

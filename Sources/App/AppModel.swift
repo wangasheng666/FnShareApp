@@ -152,6 +152,7 @@ final class AppModel: ObservableObject {
 
     private func runImageBackup(server: ServerConfig, root: String) async {
         let pwd = password(for: server)
+        await SMBStore.shared.resetAbandoned()
 
         // 第一遍：只往下走当前这一棵树，绝不越到上一级、也不碰别的共享
         var found: [FileItem] = []
@@ -218,6 +219,14 @@ final class AppModel: ObservableObject {
             case .some(let why):
                 failed += 1
                 failedItems.append((f, why))
+                // 连着把好几条连接彻底卡死，说明 NAS 这会儿是真不行了：
+                // 继续硬推只会把线程/句柄堆满然后被系统杀掉，及时收手
+                if await SMBStore.shared.abandonedCount() >= 4 {
+                    backupLabel = "已停止"
+                    backupDetail = "NAS 连接连续卡死，已保存进度"
+                    await finishBackup(message: "NAS 连接连着卡死 4 次，先停了避免闪退；已完成的都在，再点备份会接着做")
+                    return
+                }
             }
             backupFileValue = 0
             // 一张写完先喘口气：让上一张的缓冲真正释放掉再开下一张
@@ -254,6 +263,13 @@ final class AppModel: ObservableObject {
                         added += 1
                     case .some(let why):
                         stillFailed.append((f, why))
+                        if await SMBStore.shared.abandonedCount() >= 4 {
+                            failedItems = stillFailed
+                            backupLabel = "已停止"
+                            backupDetail = "NAS 连接连续卡死，已保存进度"
+                            await finishBackup(message: "NAS 连接连着卡死 4 次，先停了避免闪退；再点备份会从没用过的图接着做")
+                            return
+                        }
                     }
                     backupFileValue = 0
                     await Task.yield()
