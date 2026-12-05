@@ -403,7 +403,13 @@ struct FnFileCard: View {
     /// 量不到宽度时按手机 3 列时的真实卡片宽度兜底
     private var baseWidth: CGFloat { cardWidth > 0 ? cardWidth : 120 }
     private var coverHeight: CGFloat { baseWidth / coverRatio }
+    /// 标题栏固定 38pt：文字贴底、只留 4pt 呼吸，省下来的高度全部给封面
+    private var titleBarHeight: CGFloat { 38 }
+    /// 卡片总高配方不变：普通卡 cover+50、视频卡 cover+38，所以列宽行高全都不动
     private var cardHeight: CGFloat { coverHeight + (compactVideo ? 38 : 50) }
+    /// 封面实际显示高度 = 卡片总高 − 标题栏。普通卡因此比原来高 12pt；
+    /// 视频卡本来就是 cover+38，等于没有变化
+    private var coverShown: CGFloat { cardHeight - titleBarHeight }
     private var titleSize: CGFloat { compactVideo ? 13 : 14 }
     private var metaSize: CGFloat { compactVideo ? 11 : 10 }
 
@@ -420,7 +426,7 @@ struct FnFileCard: View {
                 ZStack(alignment: .bottom) {
                     coverArea
                         .frame(maxWidth: .infinity)
-                        .frame(height: coverHeight)
+                        .frame(height: coverShown)
                         .clipped()
 
                     // 网页：点文字栏后，封面下沿上方浮出两个 36px 黑色半透明圆钮（左右各 8px）
@@ -434,6 +440,9 @@ struct FnFileCard: View {
                         .padding(.bottom, 8)
                     }
                 }
+
+                // 标题栏贴底：上面留 Spacer 把文字压到卡片下沿，下面只留 4pt
+                Spacer(minLength: 0)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.name)
@@ -449,13 +458,12 @@ struct FnFileCard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, 6)
                 .padding(.trailing, 6)
-                .padding(.top, 4)
+                .padding(.top, 0)
+                .padding(.bottom, 4)
                 .contentShape(Rectangle())
                 .onTapGesture { onTitleTap() }
                 // 标题栏长按 = 进入 / 退出选择模式
                 .onLongPressGesture(minimumDuration: 0.4) { onTitleLongPress() }
-
-                Spacer(minLength: 0)
             }
 
             if selectMode {
