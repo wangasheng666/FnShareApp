@@ -110,8 +110,10 @@ final class AppModel: ObservableObject {
         "$recycle.bin", "system volume information", ".thumbnails", ".git"
     ]
 
-    /// 单张图片上限：再大基本不是普通配图，硬下会顶爆内存
-    private static let backupMaxBytes: Int64 = 64 * 1024 * 1024
+    /// 扫描出来的图片按路径排好序，一张一张按顺序下（不并发，也不限大小）
+    private func sortedForBackup(_ items: [FileItem]) -> [FileItem] {
+        items.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    }
 
     /// 点「备份图片」：只扫当前这一个文件夹（子文件夹全部包含）。
     /// 在共享根目录点，就是扫这个共享的整个目录；绝不再去翻别的共享。
@@ -178,25 +180,30 @@ final class AppModel: ObservableObject {
             return
         }
 
-        // 第二遍：本地已有且大小一致的直接跳过（不再重下一遍），只补新增/变化的
+        // 第二遍：按路径顺序一张一张地备份（一次只跑一张，不并发）。
+        // 本地已有且大小一致的直接跳过，只补新增/变化的
+        let ordered = sortedForBackup(found)
         var added = 0, replaced = 0, failed = 0, skipped = 0
-        for (i, f) in found.enumerated() {
+        for (i, f) in ordered.enumerated() {
             if Task.isCancelled { await finishBackup(message: "已取消备份"); return }
-            backupValue = Double(i) / Double(found.count)
-            backupLabel = "备份 \(i + 1) / \(found.count)"
-            backupDetail = "新增 \(added) · 覆盖 \(replaced) · 跳过 \(skipped)" + (failed > 0 ? " · 失败 \(failed)" : "")
+            backupValue = Double(i) / Double(ordered.count)
+            backupLabel = "备份 \(i + 1) / \(ordered.count)"
+            let sizeText = ByteCountFormatter.string(fromByteCount: max(0, f.size), countStyle: .file)
+            backupDetail = "\(sizeText) · 新增 \(added) · 覆盖 \(replaced) · 跳过 \(skipped)"
+                + (failed > 0 ? " · 失败 \(failed)" : "")
 
             let local = CoverStore.shared.localSize(share: server.share, path: f.path)
             if local > 0 && local == f.size { skipped += 1; continue }
-            if f.size > Self.backupMaxBytes { skipped += 1; continue }
 
             if await backupOne(server: server, pwd: pwd, item: f) {
                 if local > 0 { replaced += 1 } else { added += 1 }
             } else {
                 failed += 1
             }
-            // 每两张让出一次，进度条和滑动不被长时间占住
-            if i % 2 == 1 { await Task.yield() }
+            // 一张写完先喘口气：让上一张的缓冲真正释放掉再开下一张，
+            // 这样连着一两百张、还夹着大图也不会堆内存把自己顶崩
+            await Task.yield()
+            try? await Task.sleep(nanoseconds: 40_000_000)
         }
 
         backupValue = 1
