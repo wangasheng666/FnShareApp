@@ -36,6 +36,8 @@ struct PlayerView: View {
 
     @StateObject private var controller = KSController()
     @State private var seekValue: Double = 0
+    /// 左右滑一格跳多少秒（在「播放设置」里改，2/4/5/10/15/30/60 任选，记住上次的选择）
+    @AppStorage("fn.seekStep") private var seekStep: Int = 10
     @State private var rate: Float = 1
     @State private var started = false
     @State private var locked = false
@@ -221,10 +223,12 @@ struct PlayerView: View {
 
             // 横向拖动快进时的目标时间提示
             if let t = seekTarget {
+                let dur = max(1, controller.durationSeconds())
+                let diff = Int((t - controller.position) * dur)
                 VStack(spacing: 4) {
-                    Text(t >= controller.position ? "快进" : "快退")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.8))
+                    Text(diff >= 0 ? "快进 \(diff) 秒" : "快退 \(-diff) 秒")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.9))
                     Text(timeText(t))
                         .font(.system(size: 18, weight: .semibold)).monospacedDigit()
                         .foregroundStyle(.white)
@@ -473,17 +477,23 @@ struct PlayerView: View {
                 guard !isSwitching else { return }
 
                 if abs(w) > abs(h) {
-                    // 横向滑动 = 快进 / 快退（全宽约 4 分钟）
+                    // 横向滑动 = 按「格」快进 / 快退，一格多少秒在播放设置里定（默认 10 秒）
                     let dur = controller.durationSeconds()
                     guard dur > 1 else { return }
                     if seekStartPos == nil {
                         seekStartPos = controller.position
                         // 一开始拖就标记为「用户在定位」，进度条别跟播放头抢
                         controller.isUserSeeking = true
+                        lastScrubSeek = 0
                     }
                     let base = seekStartPos ?? 0
-                    let delta = Double(w) / Double(max(1, UIScreen.main.bounds.width)) * 240.0
-                    let t = min(1, max(0, base + delta / dur))
+                    let step = Double(max(1, seekStep))
+                    // 一格的位移距离：屏幕宽的三分之一（约 130pt），短促一划也算一格
+                    let unit = max(80, UIScreen.main.bounds.width / 3)
+                    let cells = max(1, Int((abs(w) / unit).rounded()))
+                    let seconds = step * Double(cells) * (w > 0 ? 1 : -1)
+                    let target = min(dur, max(0, base + seconds))
+                    let t = target / dur
                     seekTarget = t
                     seekValue = t
                     // 跟手预览：最多 6Hz 真跳一次，画面跟着手指走又不至于把 SMB 拖死
@@ -1169,6 +1179,38 @@ struct PlayerView: View {
             toggleRow("超级解码", isOn: $superDecode)
             toggleRow("硬件解码", isOn: $hwDecode)
             toggleRow("长按倍速", isOn: $longPressBoost)
+
+            // 左右滑一格跳多少秒：滑一下就是这个数，滑得远按格数累加
+            VStack(alignment: .leading, spacing: 8) {
+                Text("左右滑动快进/快退：一格 = \(seekStep) 秒")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.9))
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach([2, 4, 5, 10, 15, 30, 60], id: \.self) { s in
+                            Button {
+                                seekStep = s
+                                model.toast("滑动一格 = \(s) 秒")
+                            } label: {
+                                Text("\(s)秒")
+                                    .font(.system(size: 12, weight: seekStep == s ? .semibold : .regular))
+                                    .foregroundStyle(seekStep == s ? .white : .white.opacity(0.7))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(seekStep == s ? FnColor.blue : Color.white.opacity(0.10),
+                                                in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                Text("向左滑 = 快退，向右滑 = 快进；拖得越长按格数累加（比如一格 10 秒，拖两格就是 20 秒）。进度条上拖动仍然是精确定位。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
 
             // 外接 VLC：内置播放器打不开 / 没声音时，把这一集整个交给 VLC 去放
             Button {
