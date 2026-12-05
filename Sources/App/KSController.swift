@@ -102,6 +102,8 @@ final class KSController: NSObject, ObservableObject {
     /// 同一个文件的多种 URL 写法，逐个试
     private var openCandidates: [URL] = []
     private var candidateIndex = 0
+    /// 当前这一组候选共用的播放参数（换写法、重开一次都要带上，否则凭据会丢）
+    private var currentOptions: [String] = []
 
     /// 这一集是否已知“硬解会无声”，需要直接软解
     func needsSoftDecode(path: String) -> Bool { softOnlyPaths.contains(path) }
@@ -186,20 +188,25 @@ final class KSController: NSObject, ObservableObject {
     }
 
     /// 同一个文件可能有几种 URL 写法（名字里的特殊字符各有各的坑），打不开就自动换下一种
-    func open(urls: [URL], autoplay: Bool = true, size: Int64 = 0, retry: Bool = false) {
+    /// - Parameter options: 额外的播放参数，例如把账号密码单独传给 VLC（`:smb-user=` / `:smb-pwd=`），
+    ///   这样网址里就不必出现密码，避免解析器把中文共享名和密码切错段。
+    func open(urls: [URL], autoplay: Bool = true, size: Int64 = 0, retry: Bool = false,
+              options: [String] = []) {
         guard let first = urls.first else { return }
         openCandidates = urls
+        currentOptions = options
         candidateIndex = 0
         if !retry { vlcRetryUsed = false }
-        startVLCOpen(first, size: size, autoplay: autoplay)
+        startVLCOpen(first, size: size, autoplay: autoplay, options: options)
     }
 
-    private func startVLCOpen(_ url: URL, size: Int64, autoplay: Bool) {
+    private func startVLCOpen(_ url: URL, size: Int64, autoplay: Bool, options: [String] = []) {
         backend = .vlc
         teardownAV()
         usingHTTP = false
         lastURL = url
         let media = VLCMedia(url: url)
+        for o in options { media.addOption(o) }
         // 起播速度就卡在这个缓存量上：4 秒缓存 = 必须先攒够 4 秒的码流才出画面。
         // 局域网 / CloudDrive 缓存命中时完全没必要等这么久，收到 1.5 秒就出画，
         // 卡顿了 VLC 自己会接着缓冲，表现只会「少等几秒」而不是「没缓冲」。
@@ -928,7 +935,7 @@ extension KSController: VLCMediaPlayerDelegate {
                         self.errorText = nil
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                             guard let self else { return }
-                            self.startVLCOpen(next, size: sz, autoplay: true)
+                            self.startVLCOpen(next, size: sz, autoplay: true, options: self.currentOptions)
                         }
                     // ② 写法都试过了：SMB 偶发握手失败，同一个再重开一次
                     } else if !self.vlcRetryUsed, let u = self.lastURL {
@@ -937,7 +944,7 @@ extension KSController: VLCMediaPlayerDelegate {
                         self.errorText = nil
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                             guard let self, self.lastURL == u else { return }
-                            self.startVLCOpen(u, size: sz, autoplay: true)
+                            self.startVLCOpen(u, size: sz, autoplay: true, options: self.currentOptions)
                         }
                     } else if let cb = self.onVLCGiveUp {
                         // 三种写法 + 重开一次全失败：交给应用内 SMB 读取（不经过任何字符串编码）

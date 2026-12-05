@@ -1691,43 +1691,84 @@ struct PlayerView: View {
                 controller.seek(resume)
             }
         }
-        // 看门狗：8 秒还没画面就退回 VLC，避免一直转圈
+        // 和 VLC 一样按「真实编码」判断，不看后缀：读文件头拿到 codec/位深/色度，
+        // 芯片判死（RV40、MPEG-4 Part 2、10bit 4:2:2 之类）就立刻换软解，不陪着等看门狗。
+        let srv = server
+        let pw = model.password(for: server)
+        let p = item.path
+        let sz = item.size
+        Task {
+            guard let info = await VideoProbe.inspect(server: srv, password: pw, path: p, size: sz) else { return }
+            guard !info.hardSupported else { return }
+            guard controller.openToken == tok, controller.backend == .av else { return }
+            openViaSMB(item: item, resume: resume,
+                       reason: "编码 \(info.line) 硬解不支持", token: tok)
+        }
+        // 看门狗：3 秒还没出画面就退回 VLC。硬解真能解的片子 1 秒内就出画，
+        // 超过 3 秒基本就是这条路走不通了，没必要让用户干等 8 秒。
         let file = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in
             guard controller.openToken == tok else { return }
             if controller.backend == .av,
                controller.stateText == "正在打开" || controller.stateText == "准备中" {
-                openViaSMB(item: file, resume: resume, reason: "SMB 直读 8 秒没出画面", token: tok)
+                openViaSMB(item: file, resume: resume, reason: "SMB 直读 3 秒没出画面", token: tok)
             }
         }
     }
 
-    /// SMB 直连兜底（原来的路径）
+    /// SMB 直连（VLC 软解）
+    /// 网址里不再塞账号密码，凭据改成播放参数单独传给 VLC —— 和 VLC app 内部的做法一致：
+    /// 它的 URL 只有「主机/共享/路径」，密码存在自己的凭据库里。
+    /// 中文共享名 + 密码挤在一个字符串里，解析器很容易切错段，这就是「打不开片源」的根因。
+    /// 万一这个 VLCKit 版本不认这两个参数，自动退回旧的带密码写法，能播的片子不会倒退。
     private func openViaSMB(item: FileItem, resume: Double, reason: String?, token: Int? = nil) {
         FnLocalProxy.shared.note(reason == nil ? "SMB 直连中（不走缓存）" : "回退 SMB：\(reason ?? "")")
-        // 文件夹名/文件名里可能有 ！…？#%&+ 空格 括号 甚至很长，一次给出几种编码写法，打不开自动换
-        let urls = FnUtils.smbURLCandidates(server: server,
-                                            path: item.path,
-                                            password: model.password(for: server))
-        guard !urls.isEmpty else { return }
+        let pwd = model.password(for: server)
+        // ① 新写法：smb://主机/共享/路径（不带 user:pass@）
+        let noAuth = FnUtils.smbURLCandidates(server: server, path: item.path, password: pwd,
+                                              includeCredentials: false)
+        // ② 旧写法：账号密码拼在网址里（兜底）
+        let withAuth = FnUtils.smbURLCandidates(server: server, path: item.path, password: pwd)
+        guard !noAuth.isEmpty || !withAuth.isEmpty else { return }
         fnFallbackTag = "共享 · VLC 软解"
         fallbackWhy = reason ?? ""
         controller.cacheFraction = nil
         controller.fallbackHandler = nil
         controller.backend = .vlc
-        // 软解连打开都失败（名字超长/字符太怪，地址怎么拼都对不上）：改用内置 SMB 读取 + 硬解
         let curTok = token ?? controller.openToken
-        controller.onVLCGiveUp = { [self] in
+        // 0 = 新写法，1 = 旧写法，2 = 内置 SMB 读取（全程不经过任何字符串/编码）
+        var stage = noAuth.isEmpty ? 1 : 0
+        func handleGiveUp() {
             guard controller.openToken == curTok else { return }
-            if vlcGiveUpUsed {
-                controller.stateText = "播放失败"
-                controller.errorText = "这个文件打不开（名字太长或字符不支持），可点重试"
+            if stage == 0, !withAuth.isEmpty {
+                stage = 1
+                controller.onVLCGiveUp = { handleGiveUp() }   // 换一组写法后要重新挂上
+                controller.stateText = "换用旧方式打开…"
+                controller.errorText = nil
+                controller.open(urls: withAuth, size: item.size)
                 return
             }
-            vlcGiveUpUsed = true
-            openViaRawSMB(item: item, resume: resume, token: curTok)
+            if stage <= 1 {
+                stage = 2
+                openViaRawSMB(item: item, resume: resume, token: curTok)
+                return
+            }
+            controller.stateText = "播放失败"
+            controller.errorText = "这个文件打不开（名字太长或字符不支持），可点重试"
         }
-        controller.open(urls: urls, size: item.size)
+        controller.onVLCGiveUp = { handleGiveUp() }
+        // 凭据单独传：VLC 的 smb 模块认 smb-user / smb-pwd / smb-domain
+        var opts: [String] = []
+        if !server.user.isEmpty {
+            opts.append(":smb-user=\(server.user)")
+            if !pwd.isEmpty { opts.append(":smb-pwd=\(pwd)") }
+            opts.append(":smb-domain=WORKGROUP")
+        }
+        if noAuth.isEmpty {
+            controller.open(urls: withAuth, size: item.size)
+        } else {
+            controller.open(urls: noAuth, size: item.size, options: opts)
+        }
         probeDecodeInfo(item: item)
         let tok = token ?? controller.openToken
         if resume > 0 {

@@ -34,22 +34,36 @@ enum VideoProbe {
             if chroma != "4:2:0" { return "\(chroma) 色度，硬解只吃 4:2:0" }
             return nil
         }
+
+        /// 芯片到底能不能硬解这个片子。和 VLC 一样按「真实编码」判断，不看后缀名。
+        /// VideoToolbox 只吃 H.264 / HEVC 的 4:2:0；RV40、MPEG-4 Part 2 这些永硬解不了。
+        var hardSupported: Bool {
+            let c = codec.lowercased()
+            if c == "avc1" || c == "avc3" {
+                return bitDepth <= 8 && chroma == "4:2:0"
+            }
+            if c == "hev1" || c == "hvc1" || c == "hevc" {
+                return bitDepth <= 10 && chroma == "4:2:0"
+            }
+            return false
+        }
+    }
+
+    /// 只读文件头，把编码信息整份返回（播放前用它决定硬解还是直接软解）
+    static func inspect(server: ServerConfig, password: String, path: String, size: Int64) async -> Info? {
+        guard size > 0 else { return nil }
+        guard let moov = try? await locateMoov(server: server, password: password, path: path, size: UInt64(size))
+        else { return nil }
+        guard let data = try? await SMBStore.shared.readRange(server: server, password: password, path: path,
+                                                              offset: moov.offset,
+                                                              length: Int(min(moov.length, 6 * 1024 * 1024)))
+        else { return nil }
+        return parseMoov(data)
     }
 
     static func describe(server: ServerConfig, password: String, path: String, size: Int64) async -> (String, String?)? {
-        guard size > 0 else { return nil }
-        do {
-            guard let moov = try await locateMoov(server: server, password: password, path: path, size: UInt64(size)) else {
-                return nil
-            }
-            let data = try await SMBStore.shared.readRange(server: server, password: password, path: path,
-                                                           offset: moov.offset,
-                                                           length: Int(min(moov.length, 6 * 1024 * 1024)))
-            guard let info = parseMoov(data) else { return nil }
-            return (info.line, info.hardBlockReason)
-        } catch {
-            return nil
-        }
+        guard let info = await inspect(server: server, password: password, path: path, size: size) else { return nil }
+        return (info.line, info.hardBlockReason)
     }
 
     // MARK: 找 moov（顺序读 box 头，遇到 mdat 直接跳过，不用读它内容）

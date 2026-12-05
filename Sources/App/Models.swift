@@ -119,11 +119,15 @@ enum FnUtils {
 
     /// 同一个文件给出几种「编码写法」。文件夹名/文件名里带 ！…？#%&+ 空格 括号 等特殊字符时，
     /// 不同写法喂给 VLC 的 smb 模块结果不一样，所以一次性都准备好，打不开就换下一种。
-    static func smbURLCandidates(server: ServerConfig, path: String, password: String) -> [URL] {
+    /// - Parameter includeCredentials: false 时网址里**不带**账号密码，凭据改由播放参数单独传。
+    ///   这是 VLC 自己的做法：它把凭据存在自己的凭据库里，URL 只留主机/共享/路径。
+    ///   账号密码、中文共享名混在一个字符串里，解析器很容易切错段，所以这是首选写法。
+    static func smbURLCandidates(server: ServerConfig, path: String, password: String,
+                                 includeCredentials: Bool = true) -> [URL] {
         let encUser = server.user.addingPercentEncoding(withAllowedCharacters: .urlUserAllowed) ?? server.user
         let encPass = password.addingPercentEncoding(withAllowedCharacters: .urlPasswordAllowed) ?? password
         var auth = ""
-        if !server.user.isEmpty {
+        if includeCredentials, !server.user.isEmpty {
             auth = encUser + (password.isEmpty ? "" : ":" + encPass) + "@"
         }
         let portPart = (server.port == 445) ? "" : ":\(server.port)"
