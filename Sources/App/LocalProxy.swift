@@ -12,6 +12,15 @@ final class FnLocalProxy {
         let token: String
         let guid: String
         let total: Int64
+        /// 走内置 SMB 读取时用。这时播放器拿到的地址里完全不含文件名，
+        /// 所以文件名带 ～ ○ ー 全角符号、超长、怪编码都不影响播放。
+        var smb: SMBSource? = nil
+    }
+
+    struct SMBSource {
+        let server: ServerConfig
+        let password: String
+        let path: String
     }
 
     static let block: Int64 = 2 * 1024 * 1024
@@ -56,13 +65,23 @@ final class FnLocalProxy {
     // MARK: - 启动 / 停止
 
     func start(host: String, token: String, guid: String, total: Int64) async -> URL? {
+        await startRoute(Route(host: host, token: token, guid: guid, total: total))
+    }
+
+    /// 用内置 SMB 读取起代理：地址是 http://127.0.0.1:端口/m/随机key，文件名不出现在任何地方。
+    /// 给「smb:// 拼不对、VLC 打不开」的怪名字文件用，播放器只管按字节区间要数据。
+    func startSMB(server: ServerConfig, password: String, path: String, total: Int64) async -> URL? {
+        await startRoute(Route(host: "", token: "", guid: "", total: total,
+                               smb: SMBSource(server: server, password: password, path: path)))
+    }
+
+    private func startRoute(_ route: Route) async -> URL? {
         await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
             queue.async {
-                self.statusText = "代理启动中…"
-                self.connCount = 0
+                self.statusText = self.statusText.hasPrefix("代理") ? self.statusText : "代理启动中…"
                 if self.routes.count > 40 { self.routes.removeAll() }
                 let k = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(10))
-                self.routes[k] = Route(host: host, token: token, guid: guid, total: total)
+                self.routes[k] = route
                 if self.port > 0, self.server != nil {
                     let u = URL(string: "http://127.0.0.1:\(self.port)/m/\(k)")
                     self.localURL = u
@@ -467,6 +486,12 @@ final class MediaCache {
         let f = Fetch(start: s, len: realLen)
         fetches.append(f)
 
+        // 内置 SMB 读取：不建 HTTP 连接，直接按区间向 NAS 要数据
+        if let src = route.smb {
+            startFetchSMB(f, src: src)
+            return
+        }
+
         let conn = NWConnection(host: NWEndpoint.Host(route.host), port: port, using: .tcp)
         f.conn = conn
         var req = "GET /v/api/v1/media/range/\(route.guid) HTTP/1.1\r\n"
@@ -490,6 +515,32 @@ final class MediaCache {
             }
         }
         conn.start(queue: FnLocalProxy.shared.queue)
+    }
+
+    /// 走应用内 SMB（AMSMB2）分段读：每次 1MB，按顺序填进缓存文件。
+    /// 完全按「字节偏移 + 原始路径」取数，播放器地址里没有文件名，所以怪名字也能播。
+    private func startFetchSMB(_ f: Fetch, src: FnLocalProxy.SMBSource) {
+        let q = FnLocalProxy.shared.queue
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var off = f.start
+            let end = f.start + f.len
+            while off < end {
+                if f.finished || f.written >= f.len { break }
+                let n = min(Int64(1024 * 1024), end - off)
+                var got: Data?
+                do {
+                    got = try await SMBStore.shared.readRange(server: src.server, password: src.password,
+                                                              path: src.path, offset: UInt64(off),
+                                                              length: Int(n), lane: .play)
+                } catch {
+                    got = nil
+                }
+                guard let d = got, !d.isEmpty else { break }
+                off += Int64(d.count)
+                q.sync { self?.append(f, d) }
+            }
+            q.sync { self?.finishFetch(f) }
+        }
     }
 
     private func readFetch(_ f: Fetch) {
