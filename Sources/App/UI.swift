@@ -399,11 +399,11 @@ struct FnFileCard: View {
     private var isBracketName: Bool { item.name.contains("[") || item.name.contains("]") }
     private var compactVideo: Bool { item.isVideo && !isBracketName }
     /// 封面宽高比（宽 / 高）：普通卡 120×145、视频小卡 120×80
-    private var coverRatio: CGFloat { compactVideo ? 1.5 : 0.81 }
+    private var coverRatio: CGFloat { compactVideo ? 1.2 : 0.81 }
     /// 量不到宽度时按手机 3 列时的真实卡片宽度兜底
     private var baseWidth: CGFloat { cardWidth > 0 ? cardWidth : 120 }
     private var coverHeight: CGFloat { baseWidth / coverRatio }
-    private var cardHeight: CGFloat { coverHeight + (compactVideo ? 44 : 50) }
+    private var cardHeight: CGFloat { coverHeight + (compactVideo ? 38 : 50) }
     private var titleSize: CGFloat { compactVideo ? 13 : 14 }
     private var metaSize: CGFloat { compactVideo ? 11 : 10 }
 
@@ -526,7 +526,7 @@ struct FnFileCard: View {
                     // 没有封面（或还在加载）时给一张默认占位图，不再是空白灰块
                     VStack(spacing: 6) {
                         Image(systemName: "play.rectangle.fill")
-                            .font(.system(size: compactVideo ? 26 : 34))
+                            .font(.system(size: compactVideo ? 30 : 34))
                             .foregroundStyle(Color(hex: 0xC6CCD8))
                         if !compactVideo {
                             Text("暂无封面")

@@ -804,7 +804,7 @@ struct BrowseView: View {
     /// 平板上卡片变宽、封面变高，这里的判定线也要跟着变，否则框选会误判成点在标题上
     private func coverHeight(of item: FileItem) -> CGFloat {
         let bracket = item.name.contains("[") || item.name.contains("]")
-        let ratio: CGFloat = (item.isVideo && !bracket) ? 1.5 : 0.83
+        let ratio: CGFloat = (item.isVideo && !bracket) ? 1.2 : 0.83
         guard let r = frames[item.path], r.width > 0 else {
             return (item.isVideo && !bracket) ? 80 : 145
         }
