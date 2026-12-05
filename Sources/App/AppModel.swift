@@ -278,6 +278,8 @@ final class AppModel: ObservableObject {
 
         // 先把这个文件夹（含子文件夹）在 NAS 上现存的全部文件列出来
         var remote = Set<String>()
+        // 每个目录里「还在的视频」的同名基（用来判断封面图还该不该留）
+        var videoBases: [String: Set<String>] = [:]
         var queue: [String] = [root]
         var seen = Set<String>()
         var scanned = 0
@@ -298,6 +300,10 @@ final class AppModel: ObservableObject {
                         queue.append(it.path)
                     } else {
                         remote.insert(it.path)
+                        if it.isVideo {
+                            let base = ((it.name as NSString).deletingPathExtension).lowercased()
+                            videoBases[dir, default: []].insert(base)
+                        }
                     }
                 }
             } catch {
@@ -316,7 +322,9 @@ final class AppModel: ObservableObject {
             return
         }
 
-        // 再逐个比对本地备份：源上没有的直接删
+        // 再逐个比对本地备份：源上没有的才删。
+        // 关键例外：手动/批量提取的封面只存在手机里（不写 NAS），
+        // 只要「对应那一集视频还在」，这张封面就必须留着，否则一清理就把封面全删光
         let locals = CoverStore.shared.listLocalFiles(share: server.share, subPath: root)
         var removed = 0
         var kept = 0
@@ -326,6 +334,7 @@ final class AppModel: ObservableObject {
             backupLabel = "清理 \(i + 1) / \(locals.count)"
             backupDetail = FnUtils.fileName(p)
             if remote.contains(p) { kept += 1; continue }
+            if Self.isCoverOfLivingVideo(localPath: p, videoBases: videoBases) { kept += 1; continue }
             CoverStore.shared.remove(share: server.share, path: p)
             removed += 1
             if i % 20 == 19 { await Task.yield() }
@@ -336,6 +345,24 @@ final class AppModel: ObservableObject {
         backupLabel = "清理完成"
         backupDetail = "保留 \(kept) · 删除 \(removed)"
         await finishBackup(message: "清理完成：删掉 \(removed) 个已不存在的文件，保留 \(kept) 个")
+    }
+
+    /// 这张本地文件是不是「某一集还在的视频」的封面：
+    /// 1) 放在 图片/ 里、名字（去掉扩展名）跟上一级目录中某个现存视频同名 → 留着
+    /// 2) 就是 封面.jpg / cover.jpg / folder.jpg / poster.jpg 这类目录封面 → 留着
+    private static func isCoverOfLivingVideo(localPath: String, videoBases: [String: Set<String>]) -> Bool {
+        let name = FnUtils.fileName(localPath)
+        if MediaKind.isCoverName(name) { return true }
+        let dir = FnUtils.parentPath(localPath)
+        let base = ((name as NSString).deletingPathExtension)
+            .precomposedStringWithCanonicalMapping.lowercased()
+
+        if FnUtils.fileName(dir) == "图片" {
+            let videoDir = FnUtils.parentPath(dir)
+            if let set = videoBases[videoDir], set.contains(base) { return true }
+        }
+        if let set = videoBases[dir], set.contains(base) { return true }
+        return false
     }
 
     private func finishBackup(message: String) async {
