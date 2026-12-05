@@ -142,8 +142,17 @@ actor SMBStore {
         }
     }
 
-    private func warmClient(_ server: ServerConfig, password: String) async throws -> SMB2Manager {
-        if let c = warmClients[server.id] { return c }
+    /// 上传专用连接：往 NAS 写大文件（粘贴进来的视频）时独占一条，不跟浏览/封面抢
+    private var uploadClients: [UUID: SMB2Manager] = [:]
+
+    private func uploadClient(_ server: ServerConfig, password: String) async throws -> SMB2Manager {
+        if let c = uploadClients[server.id] { return c }
+        let manager = try await makeManager(server, password: password, timeout: 30)
+        uploadClients[server.id] = manager
+        return manager
+    }
+
+    private func warmClient(_ server: ServerConfig, password: String) async throws -> SMB2Manager {        if let c = warmClients[server.id] { return c }
         let manager = try await makeManager(server, password: password, timeout: 10)
         warmClients[server.id] = manager
         return manager
@@ -542,6 +551,49 @@ actor SMBStore {
     func write(server: ServerConfig, password: String, data: Data, to path: String) async throws {
         let c = try await client(server, password: password)
         try await c.write(data: data, toPath: path, progress: nil)
+    }
+
+    /// 分块上传（大文件专用）：从手机上的临时文件按块写入 NAS，
+    /// 内存里永远只有一块（默认 2MB），几百 MB / 几 GB 的视频都不会把 App 顶崩。
+    /// progress: (已写字节, 总字节)，在后台线程回调，调用方自己切主线程
+    func uploadChunked(server: ServerConfig, password: String, from file: URL,
+                       to path: String, chunk: Int = 2 * 1024 * 1024,
+                       progress: ((Int64, Int64) -> Void)? = nil) async throws {
+        let c = try await uploadClient(server, password: password)
+        let p = normalize(path)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: file.path)
+        let total = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let fh = try FileHandle(forReadingFrom: file)
+        var offset: Int64 = 0
+        do {
+            if total == 0 {
+                // 空文件也要真的建出来
+                try await fnWithTimeout(seconds: 30) {
+                    try await c.append(data: Data(), toPath: p, offset: 0) { _ in true }
+                }
+            }
+            while offset < total {
+                if Task.isCancelled { throw CancellationError() }
+                let data = try fh.read(upToCount: max(64 * 1024, chunk)) ?? Data()
+                if data.isEmpty { break }
+                let at = offset
+                // 单块也上超时：NAS 不响应就抛错，不会一直挂着
+                try await fnWithTimeout(seconds: 60) {
+                    try await c.append(data: data, toPath: p, offset: at) { _ in true }
+                }
+                offset += Int64(data.count)
+                progress?(offset, total)
+            }
+            if total > 0 && offset < total {
+                throw SMBError.denied("上传不完整（\(offset)/\(total) 字节）")
+            }
+        } catch {
+            try? fh.close()
+            // 传一半的文件别留着冒充完整视频
+            try? await removeRobust(server: server, password: password, path: p)
+            throw error
+        }
+        try? fh.close()
     }
 
     /// 覆盖写入：目标已存在就先删掉再写（SMB 的 create 不允许直接盖掉同名文件）。

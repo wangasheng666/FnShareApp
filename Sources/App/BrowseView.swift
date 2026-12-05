@@ -100,6 +100,8 @@ struct BrowseView: View {
     @State private var gateKey = ""    /// 下载到手机：选好目标（相册 / 文件）再跑
     @State private var showDownloadOptions = false
     @State private var downloading = false
+    /// 正在把系统剪贴板里的图片/视频/文件粘到 NAS（按块上传，中间显示进度条）
+    @State private var pasting = false
     @State private var showPhotoPicker = false
     @State private var photoItem: PhotosPickerItem?
     /// 「手动提取封面」模式里正在抽帧的那个视频
@@ -519,8 +521,14 @@ struct BrowseView: View {
         })
         items.append(FnMenuItem(title: "复制", style: model.clipMode == .copy ? .blue : .white,
                                 disabled: selected.isEmpty) { setClipboard(move: false) })
-        items.append(FnMenuItem(title: "粘贴", style: .white, disabled: model.clipboard.isEmpty) {
-            Task { await runPaste(model.clipboard, to: currentPath, move: false, from: model.clipboardDir) }
+        items.append(FnMenuItem(title: "粘贴", style: .white,
+                                disabled: model.clipboard.isEmpty && !FnClipboard.hasContent()) {
+            if model.clipboard.isEmpty {
+                // 剪贴板里是手机拷来的图片 / 视频 / 文件：按块上传，进度条会出现在中间
+                Task { await pasteFromClipboard() }
+            } else {
+                Task { await runPaste(model.clipboard, to: currentPath, move: false, from: model.clipboardDir) }
+            }
         })
         items.append(FnMenuItem(title: "移动", style: model.clipMode == .move ? .blue : .white,
                                 disabled: selected.isEmpty) { setClipboard(move: true) })
@@ -1827,22 +1835,41 @@ struct BrowseView: View {
     private func handleImport(_ result: Result<[URL], Error>) async {
         guard let server else { return }
         guard case .success(let urls) = result else { model.toast("选择文件失败"); return }
+        guard !urls.isEmpty else { return }
+        syncVisible = true
+        syncValue = 0
+        syncLabel = "准备上传 \(urls.count) 个文件…"
         var ok = 0
-        for url in urls {
+        var fail = 0
+        let total = urls.count
+        for (i, url) in urls.enumerated() {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            guard let data = try? Data(contentsOf: url) else { continue }
-            if data.count > 400 * 1024 * 1024 {
-                model.toast("\(url.lastPathComponent) 超过 400MB，暂不支持")
-                continue
-            }
+            let name = FnDownload.sanitize(url.lastPathComponent)
+            syncLabel = "上传 \(i + 1)/\(total)：\(name)"
             do {
-                try await SMBStore.shared.write(server: server, password: pwd, data: data,
-                                                to: FnUtils.join(currentPath, url.lastPathComponent))
+                // 也走分块上传：以前是把整个文件读进内存（还限 400MB），大视频传不了
+                try await SMBStore.shared.uploadChunked(
+                    server: server, password: pwd, from: url,
+                    to: FnUtils.join(currentPath, name)
+                ) { done, all in
+                    let frac = all > 0 ? Double(done) / Double(all) : 0
+                    let base = Double(i) / Double(max(1, total))
+                    DispatchQueue.main.async {
+                        syncValue = min(1, base + frac / Double(max(1, total)))
+                        syncLabel = "上传 \(i + 1)/\(total)：\(name)  \(Int(frac * 100))%"
+                    }
+                }
                 ok += 1
-            } catch { model.lastError = error.localizedDescription }
+            } catch {
+                fail += 1
+                model.lastError = error.localizedDescription
+            }
         }
-        model.toast("已上传 \(ok) 个文件")
+        syncValue = 1
+        syncLabel = "上传完成"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { syncVisible = false }
+        model.toast(fail == 0 ? "已上传 \(ok) 个文件" : "完成 \(ok) 个，失败 \(fail) 个")
         CoverStore.shared.clearLookupCaches()
         await load()
     }
@@ -1927,6 +1954,76 @@ struct BrowseView: View {
             model.toast("封面已更新")
             await load()
         } catch { model.lastError = error.localizedDescription }
+    }
+
+    // MARK: 从系统剪贴板粘贴（图片 / 视频 / 任意文件，按块上传，带进度条）
+
+    private func pasteFromClipboard() async {
+        guard let server else { model.toast("还没连上共享"); return }
+        guard !pasting else { model.toast("上一批还在粘贴，等它传完"); return }
+        let entries = FnClipboard.entries()
+        guard !entries.isEmpty else {
+            model.toast("剪贴板里没有可粘贴的图片或视频")
+            return
+        }
+        pasting = true
+        syncVisible = true
+        syncValue = 0
+        syncLabel = "准备粘贴 \(entries.count) 个文件…"
+        var ok = 0
+        var fail = 0
+        let total = entries.count
+        for (i, e) in entries.enumerated() {
+            if Task.isCancelled { break }
+            syncLabel = "读取第 \(i + 1)/\(total) 个：\(e.name)"
+            guard let (tmp, rawName) = await FnClipboard.materialize(e) else {
+                fail += 1
+                continue
+            }
+            // 同名不覆盖：自动变成「名字 (2).扩展名」
+            var name = rawName
+            var dest = FnUtils.join(currentPath, name)
+            var n = 2
+            while await SMBStore.shared.exists(server: server, password: pwd, path: dest) {
+                name = keepBothName(rawName, n)
+                dest = FnUtils.join(currentPath, name)
+                n += 1
+                if n > 999 { break }
+            }
+            do {
+                // 分块上传：内存里只有一块，视频再大也能粘
+                try await SMBStore.shared.uploadChunked(
+                    server: server, password: pwd, from: tmp, to: dest
+                ) { done, all in
+                    let frac = all > 0 ? Double(done) / Double(all) : 0
+                    let base = Double(i) / Double(max(1, total))
+                    DispatchQueue.main.async {
+                        syncValue = min(1, base + frac / Double(max(1, total)))
+                        syncLabel = "上传 \(i + 1)/\(total)：\(name)  \(Int(frac * 100))%"
+                    }
+                }
+                ok += 1
+            } catch {
+                fail += 1
+                model.lastError = error.localizedDescription
+            }
+            FnClipboard.cleanTemp(tmp)
+        }
+        syncValue = 1
+        syncLabel = "粘贴完成"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { syncVisible = false }
+        pasting = false
+        model.toast(fail == 0 ? "已粘贴 \(ok) 个文件" : "完成 \(ok) 个，失败 \(fail) 个")
+        CoverStore.shared.clearLookupCaches()
+        await load()
+    }
+
+    /// 同名时生成「名字 (2).扩展名」
+    private func keepBothName(_ name: String, _ n: Int) -> String {
+        let ns = name as NSString
+        let ext = ns.pathExtension
+        let base = ns.deletingPathExtension
+        return ext.isEmpty ? "\(base) (\(n))" : "\(base) (\(n)).\(ext)"
     }
 
     // MARK: 粘贴 / 移动
