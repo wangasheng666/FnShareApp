@@ -682,9 +682,9 @@ enum FnPad {
     /// 卡片横向间距：平板要求和纵向间距（14）完全一致，手机维持 9
     static var gridGap: CGFloat { isPad ? 14 : 9 }
     /// 卡片网格左右内边距：平板收得更紧一点（卡片变窄但高度不变），手机只多收 3
-    static var gridHPadding: CGFloat { isPad ? 30 : 13 }
+    static var gridHPadding: CGFloat { isPad ? 20 : 13 }
     /// 导航条左右边距：Logo / 当前路径贴左、搜索框 /「…」贴右，跟着卡片网格一起收
-    static var navHPadding: CGFloat { isPad ? 30 : 13 }
+    static var navHPadding: CGFloat { isPad ? 20 : 13 }
     /// 下拉面板每行按钮数
     static var menuPerRow: Int { isPad ? 8 : 4 }
     /// 下拉面板最大宽度：都铺满（平板也不留两侧空白），靠内部 padding 收边

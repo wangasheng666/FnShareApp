@@ -409,7 +409,7 @@ struct BrowseView: View {
                 showStrip = false
                 Task { await doStrip(text, scope: scope) }
             }
-            .presentationDetents([.height(470)])
+            .presentationDetents([.height(520)])
             .presentationDragIndicator(.visible)
         }
         .confirmationDialog(bracketPreviewText, isPresented: $showBracketConfirm, titleVisibility: .visible) {
@@ -2429,8 +2429,52 @@ struct FnStripSheet: View {
 
     private var targetCount: Int { counts[scope] ?? 0 }
 
+    /// 固定预设：52 个浊点 / 半浊点假名（平假名 26 + 片假名 26）
+    static let dakutenPreset = "がぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽゔガギグゲゴザジズゼゾダヂヅデドバビブベボパピプペポヴ"
+
+    /// 自定义预设存成一句话：条目之间用 U+001E 分隔，标题和内容之间用 U+001F 分隔
+    @AppStorage("fn.stripPresets") private var presetsRaw = ""
+    @State private var showAddPreset = false
+    @State private var newPresetText = ""
+
+    private var customPresets: [(title: String, body: String)] {
+        presetsRaw.split(separator: "\u{1E}").compactMap { part in
+            let f = part.split(separator: "\u{1F}", maxSplits: 1, omittingEmptySubsequences: false)
+            guard f.count == 2, !f[1].isEmpty else { return nil }
+            return (String(f[0]), String(f[1]))
+        }
+    }
+
+    private func savePresets(_ list: [(String, String)]) {
+        presetsRaw = list.map { $0.0 + "\u{1F}" + $0.1 }.joined(separator: "\u{1E}")
+    }
+
+    /// 点预设：直接把这串字符填进输入框（已经有了就不重复加）
+    private func insert(_ body: String) {
+        guard !body.isEmpty else { return }
+        if text.isEmpty { text = body }
+        else if !text.contains(body) { text += body }
+        focused = true
+    }
+
+    private func presetChip(_ title: String, _ count: Int, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title).font(.system(size: 13, weight: .medium))
+                Text("\(count)").font(.system(size: 11)).foregroundStyle(FnColor.blue.opacity(0.6))
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+            .background(FnColor.blue.opacity(0.12), in: Capsule())
+            .foregroundStyle(FnColor.blue)
+        }
+        .buttonStyle(.plain)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(spacing: 12) {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 12) {
             Text("去除字符")
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(.primary)
@@ -2458,7 +2502,7 @@ struct FnStripSheet: View {
                     .padding(.horizontal, 9)
                     .padding(.vertical, 8)
             }
-            .frame(height: 116)
+            .frame(height: 96)
 
             HStack(spacing: 10) {
                 Button {
@@ -2492,6 +2536,49 @@ struct FnStripSheet: View {
                     .foregroundStyle(.secondary)
             }
 
+            // 预设：点一下就把整串字符填进输入框
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    presetChip("浊点假名", 52) { insert(Self.dakutenPreset) }
+                    ForEach(Array(customPresets.enumerated()), id: \.offset) { idx, p in
+                        presetChip(p.title, FnUtils.looseName(p.body).count) {
+                            insert(p.body)
+                        }
+                        .contextMenu {
+                            Button("删除这个预设", role: .destructive) {
+                                var list = customPresets
+                                if idx < list.count {
+                                    list.remove(at: idx)
+                                    savePresets(list)
+                                }
+                            }
+                        }
+                    }
+                    Button {
+                        newPresetText = ""
+                        showAddPreset = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(width: 32, height: 32)
+                            .background(Color(UIColor.secondarySystemBackground), in: Circle())
+                            .foregroundStyle(FnColor.blue)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 1)
+            }
+
+            // 使用说明（灰色备注）
+            VStack(alignment: .leading, spacing: 3) {
+                Text("怎么输入字符：直接在上面框里打字，一个字符一个字符输入；也可以一次贴一整串，空格、换行、逗号都会被忽略。")
+                Text("怎么加一个字符：键盘打出那个字就行。怎么加很多字符：先在别处把它们连成一串复制，点「粘贴」一次灌进来，或者点下面的预设。")
+                Text("点「+」把当前输入框里的字符存成新预设，以后一点就填回来；长按自定义预设可以删除。")
+            }
+            .font(.system(size: 11.5))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
             // 范围
             Picker("范围", selection: $scope) {
                 ForEach(FnStripScope.allCases) { s in
@@ -2510,6 +2597,8 @@ struct FnStripSheet: View {
             Text("将处理 \(targetCount) 项")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(targetCount > 0 ? FnColor.blue : Color.secondary)
+                }
+            }
 
             HStack(spacing: 10) {
                 Button {
@@ -2543,6 +2632,19 @@ struct FnStripSheet: View {
             Spacer(minLength: 0)
         }
         .padding(20)
+        .alert("新建字符预设", isPresented: $showAddPreset) {
+            TextField("把这组字符粘进来", text: $newPresetText)
+            Button("保存") {
+                let body = newPresetText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !body.isEmpty else { return }
+                var list = customPresets
+                list.append((String(body.prefix(8)), body))
+                savePresets(list)
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("保存后点一下这个预设，就能把这串字符填进输入框；长按预设可以删除。")
+        }
         .onAppear {
             if text.isEmpty { text = seed }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { focused = true }
