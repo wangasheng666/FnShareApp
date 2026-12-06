@@ -118,7 +118,7 @@ struct FnSelectionLayer: UIViewRepresentable {
                 // 两个方向对着顶，看着就是「卡住 + 方向反了」
                 if abs(dy) > 0.3 {
                     lastDir = dy > 0 ? 1 : -1
-                    _ = scrollBy(-dy)
+                    _ = scrollBy(dy)
                 }
                 parent.onMove(lastPoint)
                 // 页面刚滚过，卡片位置要下一帧才更新：等布局落定再补一次框选，
@@ -151,9 +151,9 @@ struct FnSelectionLayer: UIViewRepresentable {
             guard scrollTimer == nil else { return }
             scrollTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
                 guard let self, self.marquee else { return }
-                // 手指还在动的时候，页面完全由手指带；只有手指停在边缘不动超过 0.15 秒，
+                // 手指还在动的时候，页面完全由手指带；只有手指停在边缘不动超过 0.1 秒，
                 // 才由这里慢慢继续滚，避免两边同时推页面造成卡顿和方向打架
-                guard Date().timeIntervalSince(self.lastMoveTime) > 0.15 else { return }
+                guard Date().timeIntervalSince(self.lastMoveTime) > 0.1 else { return }
                 if self.autoScroll(self.lastPoint) {
                     self.parent.onMove(self.lastPoint)
                     self.reapplySoon()
@@ -197,7 +197,7 @@ struct FnSelectionLayer: UIViewRepresentable {
             // 方向延续刚才手指滑动的方向：刚才往上滑就继续往上滑慢慢滚，
             // 刚才往下滑就继续往下滑慢慢滚；这次拖动还没产生方向时才按所在边缘推断
             var dir: CGFloat = nearTop ? -1 : 1
-            if lastDir != 0 { dir = -lastDir }
+            if lastDir != 0 { dir = lastDir }
             return scrollBy(dir * speed)
         }
 
