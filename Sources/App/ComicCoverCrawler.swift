@@ -117,8 +117,9 @@ final class ComicCoverCrawler: ObservableObject {
         await loadHome(homeURL)
         ua = (await js("navigator.userAgent") as? String) ?? uaFallback
 
-        if (await js("document.querySelector('#searInput') !== null") as? Bool) != true {
-            fatal = "首页没找到搜索框（#searInput）。请确认网址对不对、在 Safari 里能打开并搜索"
+        if (await js("(\(Self.inputFindJS)) !== null") as? Bool) != true {
+            let diag = await pageDiag()
+            fatal = "首页没找到搜索框。\(diag)"
             return
         }
 
@@ -171,11 +172,11 @@ final class ComicCoverCrawler: ObservableObject {
     @MainActor
     private func crawl(keyword: String, item: FileItem, home: URL) async -> Outcome {
         // 1) 保证当前页有搜索框（结果页也有，省一次加载）
-        var hasInput = (await js("document.querySelector('#searInput') !== null") as? Bool) ?? false
+        var hasInput = (await js("(\(Self.inputFindJS)) !== null") as? Bool) ?? false
         if !hasInput {
             await loadHome(home)
-            hasInput = (await js("document.querySelector('#searInput') !== null") as? Bool) ?? false
-            guard hasInput else { return .failed("搜索框 #searInput 不见了（站点可能改版）") }
+            hasInput = (await js("(\(Self.inputFindJS)) !== null") as? Bool) ?? false
+            guard hasInput else { return .failed("搜索框不见了：\(await pageDiag())") }
         }
 
         await dismissPopup()
@@ -186,14 +187,15 @@ final class ComicCoverCrawler: ObservableObject {
         // 2) 填词并提交表单（等价于输入后回车，不行再点搜索按钮）
         let code = """
         (function(){
-          var i = document.querySelector('#searInput');
+          var i = (\(Self.inputFindJS));
           if (!i) return 'noinput';
+          i.focus();
           i.value = \(jsQuote(keyword));
           i.dispatchEvent(new Event('input', {bubbles:true}));
           i.dispatchEvent(new Event('change', {bubbles:true}));
-          var f = document.querySelector('#searchForm');
+          var f = document.querySelector('#searchForm') || (i.form || null);
           if (f) { try { f.submit(); return 'submit'; } catch(e) {} }
-          var b = document.querySelector('a.searBtn');
+          var b = document.querySelector('a.searBtn') || document.querySelector('.searBtn') || document.querySelector('button[type=submit]');
           if (b) { b.click(); return 'click'; }
           if (i.form) { try { i.form.submit(); return 'form'; } catch(e) {} }
           return 'nobutton';
@@ -253,9 +255,44 @@ final class ComicCoverCrawler: ObservableObject {
     @MainActor
     private func loadHome(_ url: URL) async {
         webView.load(URLRequest(url: url))
-        _ = await waitJS("document.readyState === 'complete'", timeout: 25)
-        _ = await waitJS("document.querySelector('#searInput') !== null", timeout: 8)
+        _ = await waitJS("document.readyState === 'complete'", timeout: 30)
+        _ = await waitJS("(\(Self.inputFindJS)) !== null", timeout: 12)
+
+        // 有的模板是点顶部放大镜之后才把搜索框塞进 DOM
+        if (await js("(\(Self.inputFindJS)) !== null") as? Bool) != true {
+            let toggle = """
+            (function(){
+              var sels = ['a.icon.serch','a.icon.search','a.serch','.searBtn','a.searchBtn','.search-icon'];
+              for (var i = 0; i < sels.length; i++) {
+                var el = document.querySelector(sels[i]);
+                if (el) { el.click(); return sels[i]; }
+              }
+              return '';
+            })()
+            """
+            _ = await js(toggle)
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            _ = await waitJS("(\(Self.inputFindJS)) !== null", timeout: 6)
+        }
         await dismissPopup()
+    }
+
+    /// 页面到底加载成了什么（失败时给用户看，方便下次定位）
+    @MainActor
+    private func pageDiag() async -> String {
+        let js = """
+        (function(){
+          var u = location.href || '';
+          var t = document.title || '';
+          var inputs = document.querySelectorAll('input').length;
+          var forms = document.forms.length;
+          var imgs = document.querySelectorAll('img').length;
+          var body = (document.body && document.body.innerText || '').replace(/\\s+/g,' ').slice(0,60);
+          return '地址=' + u + '｜标题=' + t + '｜input数=' + inputs + '｜form数=' + forms + '｜图片数=' + imgs + '｜正文=' + body;
+        })()
+        """
+        let s = (await js(js) as? String) ?? "（取不到页面信息，可能根本没加载出来）"
+        return s
     }
 
     /// 关掉进页面弹窗：点「回头再说」#cancel
@@ -300,6 +337,16 @@ final class ComicCoverCrawler: ObservableObject {
     }
 
     // MARK: - 取封面 JS
+
+    /// 找搜索框：先认站点原来的 #searInput，再兜底几个常见写法
+    static let inputFindJS = """
+    (function(){
+      return document.querySelector('#searInput')
+          || document.querySelector('input.searInput')
+          || document.querySelector('input[name="key"]')
+          || document.querySelector('input[type="search"]');
+    })()
+    """
 
     private static let extractJS = """
     (function(){
