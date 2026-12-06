@@ -8,6 +8,10 @@ target 'FnShare' do
   # VLC 只保留给「挑封面」抽帧用（VLCCompat.swift / CoverPickView.swift），不再参与播放
   pod 'MobileVLCKit', '3.6.0'
 
+  # 漫画阅读器：rar/cbr 用 UnrarKit，7z/cb7/tar/cbt 用 SWCompression
+  pod 'UnrarKit', '~> 2.10'
+  pod 'SWCompression', '~> 4.8'
+
   use_frameworks! :linkage => :static
 end
 

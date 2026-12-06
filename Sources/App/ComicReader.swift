@@ -90,7 +90,7 @@ final class ComicModel: ObservableObject {
     @Published var enhancedTick = 0
     @Published var progress: Double = 0
 
-    var archive: FnRemoteZip?
+    var archive: FnAnyArchive?
     private var allEntries: [FnZipArchive.Entry] = []
     private(set) var imageEntries: [FnZipArchive.Entry] = []
     var zipPassword: String?
@@ -138,7 +138,6 @@ final class ComicModel: ObservableObject {
     // MARK: 解锁
 
     func unlock(_ pwd: String, encoding: FnComicEncoding) async {
-        guard let z = archive else { return }
         let p = pwd.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !p.isEmpty else {
             passwordError = "密码不能为空"
@@ -148,6 +147,24 @@ final class ComicModel: ObservableObject {
         status = "正在验证密码…"
         passwordError = nil
         passwordHint = nil
+        // RAR / 7Z 可能是整包加密（连目录都读不到），这时才第一次带着密码打开
+        if archive == nil {
+            do {
+                archive = try await FnAnyArchive.open(server: server, password: password, path: item.path,
+                                                       size: item.size, trace: trace, archivePassword: p)
+                allEntries = archive?.entries ?? []
+                refresh(encoding: encoding)
+                note("带密码打开成功，条目 \(allEntries.count) 个")
+            } catch {
+                loading = false
+                passwordError = "密码不对，再试一次"
+                passwordHint = error.localizedDescription
+                needsPassword = true
+                syncDiag()
+                return
+            }
+        }
+        guard let z = archive else { return }
         // 先把图片条目挑出来，验证时用真正的一张图，别拿 index.html 去验
         if imageEntries.isEmpty { refresh(encoding: encoding) }
         note("开始验证密码（长度 \(p.count)）")
@@ -189,7 +206,7 @@ final class ComicModel: ObservableObject {
     }
 
     /// 只读第一张图来验证密码，不用等整包
-    private func verify(password pwd: String, in z: FnRemoteZip) async -> VerifyResult {
+    private func verify(password pwd: String, in z: FnAnyArchive) async -> VerifyResult {
         let e = imageEntries.first ?? allEntries.first
         guard let e else { return .ok }
         note("验证用条目：\(String(decoding: e.rawName, as: UTF8.self))（\(e.cryptoName)）")
@@ -245,9 +262,19 @@ final class ComicModel: ObservableObject {
                 loading = false
                 return
             }
-            let z = FnRemoteZip(server: server, password: password, path: item.path, size: item.size, trace: trace)
+            let opened: FnAnyArchive
             do {
-                try await z.open()
+                opened = try await FnAnyArchive.open(server: server, password: password, path: item.path,
+                                                      size: item.size, trace: trace,
+                                                      archivePassword: zipPassword) { p in
+                    Task { @MainActor in self.status = "正在准备压缩包 \(Int(p * 100))%…" }
+                }
+            } catch FnZipArchive.ZipError.encrypted {
+                self.needsPassword = true
+                self.loading = false
+                self.status = ""
+                syncDiag()
+                return
             } catch {
                 self.error = "打不开压缩包"
                 self.errorDetail = error.localizedDescription
@@ -255,7 +282,7 @@ final class ComicModel: ObservableObject {
                 syncDiag()
                 return
             }
-            archive = z
+            archive = opened
             syncDiag()
         }
         guard let z = archive else { return }
