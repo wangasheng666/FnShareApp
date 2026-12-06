@@ -541,17 +541,44 @@ actor SMBStore {
     /// 最近一次改名失败的具体报错（界面直接显示，不再只报「失败 N 项」）
     private(set) var lastRenameError: String = ""
 
-    /// 改名（稳）：先走 SMB2 原生 rename；
-    /// 飞牛的 samba 会拒掉 libsmb2 发的 rename（回 0xc0000034），这时退「服务端复制 + 删源」：
-    /// 复制走 COPYCHUNK 在 NAS 自己内部拷，不下载不上传；拷完先确认新文件真的在，才删旧文件。
+    /// 改名（稳）：
+    /// 1) 先用原始名字直接 rename；
+    /// 2) 失败就用「宽松写法」重新列一遍父目录，找出服务器眼里真正的那一条（浊点码位可能不同），
+    ///    再用它的原始名字 rename 一次；
+    /// 3) 还不行才退「服务端复制 + 删源」（COPYCHUNK，NAS 内部拷，校验存在后才删旧文件）。
     func renameRobust(server: ServerConfig, password: String, from: String, to: String) async throws {
         let c = try await client(server, password: password)
+        var firstError = ""
         do {
             try await c.moveItem(atPath: from, toPath: to)
             lastRenameError = ""
             return
         } catch {
-            lastRenameError = "原生改名: " + (error as NSError).localizedDescription
+            firstError = (error as NSError).localizedDescription
+            lastRenameError = "原生改名: " + firstError
+        }
+
+        // 2) 重列父目录，按宽松写法找回真实名字再改一次
+        let parent = (from as NSString).deletingLastPathComponent
+        let wantName = (from as NSString).lastPathComponent
+        let destParent = (to as NSString).deletingLastPathComponent
+        let destName = (to as NSString).lastPathComponent
+        if let list = try? await c.contentsOfDirectory(atPath: parent.isEmpty ? "/" : parent) {
+            let looseWant = FnUtils.looseName(wantName)
+            for entry in list {
+                guard let n = entry[.nameKey] as? String else { continue }
+                guard FnUtils.looseName(n) == looseWant else { continue }
+                let realFrom = FnUtils.join(parent.isEmpty ? "/" : parent, n)
+                let realTo = FnUtils.join(destParent.isEmpty ? "/" : destParent, destName)
+                do {
+                    try await c.moveItem(atPath: realFrom, toPath: realTo)
+                    lastRenameError = ""
+                    return
+                } catch {
+                    lastRenameError = "重找名字改名: " + (error as NSError).localizedDescription
+                }
+                break
+            }
         }
 
         var one: SMB2Manager?

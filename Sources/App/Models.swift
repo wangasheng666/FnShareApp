@@ -170,6 +170,17 @@ enum FnUtils {
         return d + "/" + name
     }
 
+    /// 名字比较 / 剔除用的「宽松写法」：
+    /// 日语浊点有两种码位（组合用 U+3099 / U+309A 与独立符号 U+309B / U+309C），
+    /// 服务器上的名字可能存的是独立符号那种，肉眼看一样字却不同，
+    /// 统一换成组合用码位再 NFC 合成，比较和剔除都在这个写法上做。
+    static func looseName(_ s: String) -> String {
+        var t = s
+        t = t.replacingOccurrences(of: "\u{309B}", with: "\u{3099}")
+        t = t.replacingOccurrences(of: "\u{309C}", with: "\u{309A}")
+        return t.precomposedStringWithCanonicalMapping
+    }
+
     static func fileName(_ path: String) -> String {
         path.split(separator: "/").last.map(String.init) ?? path
     }

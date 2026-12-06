@@ -1814,7 +1814,9 @@ struct BrowseView: View {
 
     private func doStrip(_ raw: String, scope: FnStripScope) async {
         guard let server else { return }
-        let keys = BrowseView.stripKeySet(raw)
+        // 粘贴的字和文件名都先过一遍「宽松写法」，浊点两种码位（合成/分解、独立符号）
+        // 统一成同一种，再逐字比较，避免肉眼一样、字节不同导致匹配不上
+        let keys = BrowseView.stripKeySet(FnUtils.looseName(raw))
         guard !keys.isEmpty else { model.toast("先粘贴要去掉的字符"); return }
         let targets = stripTargets(scope)
         guard !targets.isEmpty else { model.toast("这个范围里没有可改名的文件"); return }
@@ -1827,10 +1829,11 @@ struct BrowseView: View {
         for it in targets {
             let ext = (it.name as NSString).pathExtension
             let base0 = ext.isEmpty ? it.name : String(it.name.dropLast(ext.count + 1))
-            let stripped = String(base0.filter { !keys.contains($0) })
+            let baseLoose = FnUtils.looseName(base0)
+            let stripped = String(baseLoose.filter { !keys.contains($0) })
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if stripped.isEmpty { failed += 1; continue }
-            if stripped == base0 { skipped += 1; continue }
+            if stripped == baseLoose { skipped += 1; continue }
             var newName = ext.isEmpty ? stripped : stripped + "." + ext
             var i = 2
             while taken.contains(newName.lowercased()) {
@@ -2403,7 +2406,7 @@ struct FnStripSheet: View {
     }
 
     private var keyCount: Int {
-        BrowseView.stripKeySet(text).count
+        BrowseView.stripKeySet(FnUtils.looseName(text)).count
     }
 
     private var targetCount: Int { counts[scope] ?? 0 }
