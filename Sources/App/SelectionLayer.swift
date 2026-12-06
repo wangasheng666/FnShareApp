@@ -69,6 +69,8 @@ struct FnSelectionLayer: UIViewRepresentable {
         private var lastPoint = CGPoint.zero
         private var lastY: CGFloat = 0
         private var lastMoveTime = Date.distantPast
+        /// 本次拖动最后一次的手指纵向方向：+1 往下滑，-1 往上滑，0 还没滑过
+        private var lastDir: CGFloat = 0
         private var scrollTimer: Timer?
         private var reapplyScheduled = false
 
@@ -101,6 +103,7 @@ struct FnSelectionLayer: UIViewRepresentable {
                 lastPoint = windowPoint(g)
                 lastY = lastPoint.y
                 lastMoveTime = Date()
+                lastDir = 0
                 parent.onBegin(lastPoint)
                 startEdgeTimer()
             case .changed:
@@ -114,6 +117,7 @@ struct FnSelectionLayer: UIViewRepresentable {
                 // 这里绝不能再叠边缘自动滚动，否则手指往上滑的同时边缘往回推，
                 // 两个方向对着顶，看着就是「卡住 + 方向反了」
                 if abs(dy) > 0.3 {
+                    lastDir = dy > 0 ? 1 : -1
                     _ = scrollBy(-dy)
                 }
                 parent.onMove(lastPoint)
@@ -182,18 +186,19 @@ struct FnSelectionLayer: UIViewRepresentable {
             let p = sv.convert(windowPoint, from: nil)
             let h = sv.bounds.height
             let edge: CGFloat = 120
-            var delta: CGFloat = 0
-            if p.y < edge {
-                // 往上顶：越靠近上边缘滚得越快（最快 8pt/帧，约 480pt/秒，不再一下甩到底）
-                let depth = min(1, max(0, (edge - p.y) / edge))
-                delta = -max(3, 8 * depth)
-            } else if p.y > h - edge {
-                let depth = min(1, max(0, (p.y - (h - edge)) / edge))
-                delta = max(3, 8 * depth)
-            } else {
-                return false
-            }
-            return scrollBy(delta)
+            let nearTop = p.y < edge
+            let nearBottom = p.y > h - edge
+            guard nearTop || nearBottom else { return false }
+            // 越靠近边缘滚得越快（最快 8pt/帧，约 480pt/秒，不再一下甩到底）
+            let depth = nearTop
+                ? min(1, max(0, (edge - p.y) / edge))
+                : min(1, max(0, (p.y - (h - edge)) / edge))
+            let speed = max(3, 8 * depth)
+            // 方向延续刚才手指滑动的方向：刚才往上滑就继续往上滑慢慢滚，
+            // 刚才往下滑就继续往下滑慢慢滚；这次拖动还没产生方向时才按所在边缘推断
+            var dir: CGFloat = nearTop ? -1 : 1
+            if lastDir != 0 { dir = -lastDir }
+            return scrollBy(dir * speed)
         }
 
         func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool { true }
