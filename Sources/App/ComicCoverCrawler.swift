@@ -280,7 +280,7 @@ final class ComicCoverCrawler: ObservableObject {
     /// 页面到底加载成了什么（失败时给用户看，方便下次定位）
     @MainActor
     private func pageDiag() async -> String {
-        let js = """
+        let script = """
         (function(){
           var u = location.href || '';
           var t = document.title || '';
@@ -291,7 +291,7 @@ final class ComicCoverCrawler: ObservableObject {
           return '地址=' + u + '｜标题=' + t + '｜input数=' + inputs + '｜form数=' + forms + '｜图片数=' + imgs + '｜正文=' + body;
         })()
         """
-        let s = (await js(js) as? String) ?? "（取不到页面信息，可能根本没加载出来）"
+        let s = (await js(script) as? String) ?? "（取不到页面信息，可能根本没加载出来）"
         return s
     }
 
