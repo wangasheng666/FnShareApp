@@ -835,7 +835,7 @@ struct ComicReaderView: View {
                     }
                     .pickerStyle(.segmented)
                 }
-                Section("降噪") {
+                Section {
                     Picker("降噪档位", selection: $enhanceDenoise) {
                         Text("0").tag(0)
                         Text("1").tag(1)
@@ -843,6 +843,8 @@ struct ComicReaderView: View {
                         Text("3").tag(3)
                     }
                     .pickerStyle(.segmented)
+                } header: {
+                    Text("降噪")
                 } footer: {
                     Text("档位越高越干净，但线条也会变软；扫图/噪点多的包建议 2–3，清晰原图建议 0–1。")
                 }
