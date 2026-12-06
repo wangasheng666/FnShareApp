@@ -45,6 +45,9 @@ struct BrowseView: View {
     @State private var err: String?
     @State private var page = 1
     @State private var ascending = true
+    /// 排序字段（名称 / 修改日期 / 类型 / 大小），记住上次选的
+    @AppStorage("fn.sortKey") private var sortKeyRaw = "name"
+    private var sortKey: FnSortKey { FnSortKey(rawValue: sortKeyRaw) ?? .name }
     @State private var menuOpen = false
     @State private var sidebarOpen = false
     // 导航条高度写死（搜索行 31 + 上边距 14 + 路径行 40 + 10 + 6 = 101）：
@@ -506,6 +509,14 @@ struct BrowseView: View {
         items.append(FnMenuItem(title: "倒序", style: ascending ? .white : .blue, disabled: false) {
             ascending = false; resort()
         })
+        // 排序字段：跟电脑资源管理器一样四种，点哪个按哪个排（再点正/倒序就是升/降）
+        for k in FnSortKey.allCases {
+            items.append(FnMenuItem(title: k.title, style: sortKey == k ? .blue : .white,
+                                    disabled: all.count < 2) {
+                sortKeyRaw = k.rawValue
+                resort()
+            })
+        }
         items.append(FnMenuItem(title: "显示数量", style: .white, disabled: false) {
             pageSizeDraft = pageSize
             showPageSize = true
@@ -1342,8 +1353,7 @@ struct BrowseView: View {
         err = nil
         do {
             let list = try await SMBStore.shared.list(server: server, password: pwd, path: currentPath)
-            all = FnUtils.sorted(list)
-            all = ascending ? all : Array(all.reversed())
+            all = FnUtils.sorted(list, key: sortKey, ascending: ascending)
             // 从子文件夹退回来：先算出那个文件夹在第几页，切过去再高亮，绝不跳回第一页
             if keepFocusPage, let p = pendingFocus,
                let idx = all.firstIndex(where: { $0.path == p }) {
@@ -1438,8 +1448,8 @@ struct BrowseView: View {
     }
 
     private func resort() {
-        let base = FnUtils.sorted(all)
-        all = ascending ? base : Array(base.reversed())
+        all = FnUtils.sorted(all, key: sortKey, ascending: ascending)
+        if page > totalPages { page = max(1, totalPages) }
     }
 
     private func toggle(_ p: String) {

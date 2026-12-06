@@ -101,14 +101,41 @@ enum FnUtils {
             == .orderedAscending
     }
 
-    /// 目录项排序：文件夹在前、「图片」目录与封面文件排到最后、其余自然排序
-    static func sorted(_ items: [FileItem]) -> [FileItem] {
+    /// 排序方式（跟电脑资源管理器一致）：名称 / 修改日期 / 类型 / 大小
+    static func sorted(_ items: [FileItem], key: FnSortKey = .name, ascending: Bool = true) -> [FileItem] {
         items.sorted { lhs, rhs in
+            // 文件夹永远在前、「图片」目录与封面文件永远在最后，倒序也不动这个规则
             let lLast = lhs.isDirectory ? (lhs.name == "图片") : lhs.isFolderCover
             let rLast = rhs.isDirectory ? (rhs.name == "图片") : rhs.isFolderCover
             if lLast != rLast { return !lLast }
             if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-            return naturalCompare(lhs.name, rhs.name)
+
+            let cmp = compare(lhs, rhs, key: key)
+            if cmp == 0 { return naturalCompare(lhs.name, rhs.name) }
+            return ascending ? cmp < 0 : cmp > 0
+        }
+    }
+
+    /// 按字段比较两个条目：返回 -1 / 0 / 1（升序语义）
+    private static func compare(_ lhs: FileItem, _ rhs: FileItem, key: FnSortKey) -> Int {
+        switch key {
+        case .name:
+            if naturalCompare(lhs.name, rhs.name) { return -1 }
+            if naturalCompare(rhs.name, lhs.name) { return 1 }
+            return 0
+        case .date:
+            let l = lhs.modified ?? Date.distantPast
+            let r = rhs.modified ?? Date.distantPast
+            if l == r { return 0 }
+            return l < r ? -1 : 1
+        case .type:
+            let le = (lhs.name as NSString).pathExtension.lowercased()
+            let re = (rhs.name as NSString).pathExtension.lowercased()
+            if le == re { return 0 }
+            return le < re ? -1 : 1
+        case .size:
+            if lhs.size == rhs.size { return 0 }
+            return lhs.size < rhs.size ? -1 : 1
         }
     }
 
@@ -324,6 +351,22 @@ final class ImageCache {
             let img = data.flatMap { self.decode($0) }
             if let img { self.store(img, for: k) } else { self.markMissing(k) }
             await MainActor.run { completion(img) }
+        }
+    }
+}
+
+// MARK: - 目录排序方式
+
+/// 跟电脑资源管理器一样的四种排序字段
+enum FnSortKey: String, CaseIterable, Identifiable {
+    case name, date, type, size
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .name: return "名称"
+        case .date: return "修改日期"
+        case .type: return "类型"
+        case .size: return "大小"
         }
     }
 }
