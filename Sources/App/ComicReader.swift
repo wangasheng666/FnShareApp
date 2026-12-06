@@ -79,17 +79,26 @@ final class ComicModel: ObservableObject {
     @Published var loading = true
     @Published var status = "正在读取压缩包…"
     @Published var error: String?
+    @Published var errorDetail: String?
     @Published var pages: [String] = []          // 解出来的图片名（已排序）
     @Published var needsPassword = false
     @Published var passwordError: String?
+    @Published var passwordHint: String?         // 密码面板下面那行小字：卡在哪一步
+    @Published var diag: [String] = []
+    @Published var pageErrors: [Int: String] = [:]
+    @Published var reloadToken = 0
     @Published var progress: Double = 0
 
     var archive: FnRemoteZip?
     private var allEntries: [FnZipArchive.Entry] = []
     private(set) var imageEntries: [FnZipArchive.Entry] = []
     var zipPassword: String?
+    var enhancerOn = false
+    var targetPixel: CGFloat = 2400
+
     var cache: [Int: UIImage] = [:]
     private var fetching: Set<Int> = []
+    private let trace = FnZipTrace()
 
     init(server: ServerConfig, password: String, item: FileItem) {
         self.server = server
@@ -97,7 +106,29 @@ final class ComicModel: ObservableObject {
         self.item = item
     }
 
-    /// 输完密码点解锁：先单独验一次，验不过立刻给提示，不会干等着没反应
+    // MARK: 诊断
+
+    func note(_ s: String) {
+        trace.add(s)
+        diag = trace.lines
+    }
+
+    private func syncDiag() { diag = trace.lines }
+
+    var diagText: String {
+        var head = [
+            "文件：\(item.path)",
+            "大小：\(item.size) 字节",
+            "服务器：\(server.host):\(server.port)",
+            "增强：\(enhancerOn ? "开" : "关")，目标像素 \(Int(targetPixel))",
+            "——"
+        ]
+        head.append(contentsOf: trace.lines.isEmpty ? ["（还没有日志）"] : trace.lines)
+        return head.joined(separator: "\n")
+    }
+
+    // MARK: 解锁
+
     func unlock(_ pwd: String, encoding: FnComicEncoding) async {
         guard let z = archive else { return }
         let p = pwd.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -108,94 +139,147 @@ final class ComicModel: ObservableObject {
         loading = true
         status = "正在验证密码…"
         passwordError = nil
+        passwordHint = nil
+        // 先把图片条目挑出来，验证时用真正的一张图，别拿 index.html 去验
+        if imageEntries.isEmpty { refresh(encoding: encoding) }
+        note("开始验证密码（长度 \(p.count)）")
+
         let result = await verify(password: p, in: z)
+        syncDiag()
         switch result {
         case .ok:
             zipPassword = p
             needsPassword = false
             await load(encoding: encoding)
-        case .wrong:
+        case .wrong(let why):
             zipPassword = nil
             loading = false
             passwordError = "密码不对，再试一次"
+            passwordHint = why
             needsPassword = true
-        case .aes:
+        case .aesUnsupported:
             loading = false
             needsPassword = false
-            error = "这个压缩包用了 AES 加密，暂不支持"
-        case .failed:
+            error = "这个压缩包用了少见的加密方式，当前版本解不开"
+            errorDetail = trace.lines.last
+        case .failed(let why):
             zipPassword = nil
             loading = false
-            passwordError = "读取失败（网络或文件问题），再试一次"
+            passwordError = "读取失败，再试一次"
+            passwordHint = why
             needsPassword = true
         }
     }
 
-    private enum VerifyResult { case ok, wrong, aes, failed }
+    private enum VerifyResult {
+        case ok
+        case wrong(String)
+        case aesUnsupported
+        case failed(String)
+    }
 
-    /// 只读第一张图的开头那一小段来验证密码，不用等整包
+    /// 只读第一张图来验证密码，不用等整包
     private func verify(password pwd: String, in z: FnRemoteZip) async -> VerifyResult {
-        guard let e = allEntries.first else { return .ok }
+        let e = imageEntries.first ?? allEntries.first
+        guard let e else { return .ok }
+        note("验证用条目：\(String(decoding: e.rawName, as: UTF8.self))（\(e.cryptoName)）")
         do {
             let data = try await z.read(e, password: pwd)
-            return data.isEmpty ? .failed : .ok
+            note("验证读取出 \(data.count) 字节，图片格式 \(FnImageCodec.kind(data))")
+            if data.isEmpty { return .failed("读出来是 0 字节") }
+            let img = await FnImageCodec.decodeAsync(data, maxPixel: 900, enhance: false)
+            if img == nil {
+                return .failed("解密解压都成功，但图片解不开（\(FnImageCodec.kind(data))）")
+            }
+            return .ok
         } catch let err as FnZipArchive.ZipError {
+            note("验证失败：\(err.errorDescription ?? "未知")")
             switch err {
-            case .wrongPassword, .encrypted: return .wrong
-            case .cipher: return .aes
-            default: return .failed
+            case .wrongPassword, .aesWrongPassword, .aesAuth:
+                return .wrong("校验没通过：\(err.errorDescription ?? "")")
+            case .encrypted:
+                return .wrong("这个条目仍被标记为加密")
+            case .cipher:
+                return .aesUnsupported
+            case .shortData(let got, let need):
+                return .failed("数据不完整：读到 \(got) / 需要 \(need) 字节")
+            case .inflate:
+                return .failed("解密成功但解压失败（数据可能损坏）")
+            case .badFormat:
+                return .failed("条目结构异常（本地头不是 PK\\x03\\x04）")
+            case .wrongFileType(let t):
+                return .failed(t)
+            case .notFound, .unsupported, .zip64:
+                return .failed(err.errorDescription ?? "读取失败")
             }
         } catch {
-            return .failed
+            return .failed("网络/读取异常：\(error.localizedDescription)")
         }
     }
+
+    // MARK: 加载
 
     func load(password pwd: String? = nil, encoding: FnComicEncoding) async {
         if let pwd, !pwd.isEmpty { zipPassword = pwd }
         if archive == nil {
             loading = true
             error = nil
+            errorDetail = nil
             status = "正在读取压缩包目录…"
+            note("打开 \(item.path)")
             guard item.size > 0 else {
-                error = "读不到文件大小，回上一页刷新列表再试"
+                error = "读不到文件大小"
+                errorDetail = "列表里的 size 是 0，回上一页下拉刷新再试"
                 loading = false
                 return
             }
-            let z = FnRemoteZip(server: server, password: password, path: item.path, size: item.size)
+            let z = FnRemoteZip(server: server, password: password, path: item.path, size: item.size, trace: trace)
             do {
                 try await z.open()
             } catch {
-                self.error = "打不开压缩包：\(error.localizedDescription)"
+                self.error = "打不开压缩包"
+                self.errorDetail = error.localizedDescription
                 self.loading = false
+                syncDiag()
                 return
             }
             archive = z
+            syncDiag()
         }
         guard let z = archive else { return }
         allEntries = z.entries.filter { !$0.isDirectory }
         guard !allEntries.isEmpty else {
             error = "压缩包里没有文件"
+            errorDetail = "目录能读到，但条目全是文件夹"
             loading = false
             return
         }
-        if allEntries.contains(where: { $0.isEncrypted }) && (zipPassword ?? "").isEmpty {
+        let encs = allEntries.filter { $0.isEncrypted }
+        note("非目录条目 \(allEntries.count) 个，加密 \(encs.count) 个")
+
+        if !encs.isEmpty && (zipPassword ?? "").isEmpty {
             needsPassword = true
             loading = false
+            syncDiag()
             return
         }
         refresh(encoding: encoding)
         guard !imageEntries.isEmpty else {
             error = "压缩包里没有图片"
+            errorDetail = "识别到 \(allEntries.count) 个条目，但按当前编码没有一条是图片（可以换编码试试）"
             loading = false
             return
         }
-        // 试读第一张，确认密码对不对（只读这一张的几个字节，不下载整包）
-        if allEntries.contains(where: { $0.isEncrypted }) {
+        // 试读第一张，确认密码对不对
+        if !encs.isEmpty {
             let e = imageEntries[0]
-            if await fetchEntry(e) == nil {
+            let first = await fetchEntry(e, index: 0, silent: true)
+            syncDiag()
+            if first == nil {
                 needsPassword = true
                 error = nil
                 passwordError = "密码不对，再试一次"
+                passwordHint = pageErrors[0] ?? trace.lines.last
                 cache.removeAll()
                 zipPassword = nil
                 loading = false
@@ -204,6 +288,7 @@ final class ComicModel: ObservableObject {
         }
         needsPassword = false
         error = nil
+        errorDetail = nil
         loading = false
         prefetch(0)
     }
@@ -217,6 +302,8 @@ final class ComicModel: ObservableObject {
         imageEntries.sort { FnUtils.naturalCompare(name(of: $0, encoding: encoding), name(of: $1, encoding: encoding)) }
         pages = imageEntries.map { name(of: $0, encoding: encoding) }
         cache.removeAll()
+        pageErrors.removeAll()
+        note("按 \(encoding.title) 识别出 \(imageEntries.count) 张图")
     }
 
     func name(of e: FnZipArchive.Entry, encoding: FnComicEncoding) -> String {
@@ -225,43 +312,78 @@ final class ComicModel: ObservableObject {
         return String(decoding: e.rawName, as: UTF8.self)
     }
 
+    func setEnhance(_ on: Bool) {
+        guard enhancerOn != on else { return }
+        enhancerOn = on
+        cache.removeAll()
+        pageErrors.removeAll()
+        reloadToken += 1
+        note("画质增强 \(on ? "开" : "关")，清空缓存")
+    }
+
     func image(at index: Int) async -> UIImage? {
         if let hit = cache[index] { return hit }
         guard imageEntries.indices.contains(index) else { return nil }
-        let img = await fetchEntry(imageEntries[index])
+        let img = await fetchEntry(imageEntries[index], index: index)
         if let img { trimCache(around: index) }
         prefetch(index)
         return img
     }
 
+    func retry(index: Int) async -> UIImage? {
+        pageErrors[index] = nil
+        cache[index] = nil
+        guard imageEntries.indices.contains(index) else { return nil }
+        return await fetchEntry(imageEntries[index], index: index)
+    }
+
     /// 只读这一张图对应的那段压缩数据（外加本地头 30 字节）
-    private func fetchEntry(_ e: FnZipArchive.Entry) async -> UIImage? {
+    private func fetchEntry(_ e: FnZipArchive.Entry, index: Int, silent: Bool = false) async -> UIImage? {
         guard let z = archive else { return nil }
         let pwd = zipPassword
-        for attempt in 0..<3 {
-            if let d = try? await z.read(e, password: pwd), let img = UIImage(data: d) {
-                return img
+        var lastReason = ""
+        for attempt in 0..<2 {
+            do {
+                let data = try await z.read(e, password: pwd)
+                let img = await FnImageCodec.decodeAsync(data, maxPixel: targetPixel, enhance: enhancerOn)
+                if let img {
+                    pageErrors[index] = nil
+                    if !silent { note("第 \(index + 1) 页就绪（\(data.count) 字节，\(FnImageCodec.kind(data))）") }
+                    return img
+                }
+                lastReason = "解出来 \(data.count) 字节，格式 \(FnImageCodec.kind(data))，但解码失败"
+            } catch let err as FnZipArchive.ZipError {
+                lastReason = err.errorDescription ?? "读取失败"
+            } catch {
+                lastReason = error.localizedDescription
             }
-            if attempt < 2 { try? await Task.sleep(nanoseconds: 250_000_000) }
+            note("第 \(index + 1) 页失败（第 \(attempt + 1) 次）：\(lastReason)")
+            if attempt == 0 { try? await Task.sleep(nanoseconds: 300_000_000) }
         }
+        pageErrors[index] = lastReason
+        syncDiag()
         return nil
     }
 
-    /// 预读后面两页，滑过去就基本是现成的
+    /// 预读后两页 + 前一页，滑过去就基本是现成的
     private func prefetch(_ i: Int) {
-        for j in [i + 1, i + 2] where imageEntries.indices.contains(j) {
+        for j in [i + 1, i + 2, i - 1] where imageEntries.indices.contains(j) {
             if cache[j] != nil || fetching.contains(j) { continue }
             fetching.insert(j)
             Task { [weak self] in
                 guard let self else { return }
-                guard let z = self.archive else {
+                guard self.archive != nil else {
                     self.fetching.remove(j)
                     return
                 }
                 let e = self.imageEntries[j]
                 let pwd = self.zipPassword
+                let pixel = self.targetPixel
+                let enh = self.enhancerOn
                 var pic: UIImage?
-                if let d = try? await z.read(e, password: pwd) { pic = UIImage(data: d) }
+                if let z = self.archive, let d = try? await z.read(e, password: pwd) {
+                    pic = await FnImageCodec.decodeAsync(d, maxPixel: pixel, enhance: enh)
+                }
                 self.fetching.remove(j)
                 if let pic, self.cache[j] == nil { self.cache[j] = pic }
             }
@@ -294,6 +416,7 @@ struct ComicReaderView: View {
     @AppStorage("fn.comic.spacing") private var spacing: Double = 6
     @AppStorage("fn.comic.margin") private var margin: Double = 0
     @AppStorage("fn.comic.enc") private var encID = "gb18030"
+    @AppStorage("fn.comic.enhance") private var enhanceOn = false
 
     @State private var showUI = true
     @State private var index = 0
@@ -301,6 +424,7 @@ struct ComicReaderView: View {
     @State private var jumpTo: Int? = nil
     @State private var pwdInput = ""
     @State private var bmTick = 0
+    @State private var showDiag = false
 
     init(server: ServerConfig, password: String, item: FileItem) {
         _model = StateObject(wrappedValue: ComicModel(server: server, password: password, item: item))
@@ -336,7 +460,9 @@ struct ComicReaderView: View {
         }
         .statusBarHidden()
         .task { await model.load(encoding: enc) }
+        .onAppear { model.enhancerOn = enhanceOn }
         .onDisappear { model.cleanup() }
+        .sheet(isPresented: $showDiag) { diagSheet }
     }
 
     // MARK: 阅读区
@@ -372,6 +498,7 @@ struct ComicReaderView: View {
                     }
                 }
                 .onAppear {
+                    model.targetPixel = max(geo.size.width, geo.size.height) * UIScreen.main.scale
                     if let b = bookmark {
                         index = b; sliderPos = Double(b)
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { jumpTo = b }
@@ -407,6 +534,16 @@ struct ComicReaderView: View {
                     .padding(.horizontal, 10).frame(height: 30)
                     .background(.black.opacity(0.45), in: Capsule())
                 Spacer()
+                Button {
+                    enhanceOn.toggle()
+                    model.setEnhance(enhanceOn)
+                } label: {
+                    Text(enhanceOn ? "增强 ✓" : "增强")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(enhanceOn ? .black : .white)
+                        .padding(.horizontal, 12).frame(height: 34)
+                        .background(enhanceOn ? Color.white : Color.black.opacity(0.45), in: Capsule())
+                }
                 Menu {
                     ForEach(["Unicode", "中文", "日文", "韩文"], id: \.self) { g in
                         Section(g) {
@@ -488,6 +625,7 @@ struct ComicReaderView: View {
                             UserDefaults.standard.removeObject(forKey: bookmarkKey)
                             bmTick &+= 1
                         }
+                        Button("诊断日志") { showDiag = true }
                     }
                 }
 
@@ -550,11 +688,23 @@ struct ComicReaderView: View {
                     Text(model.status).font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
                 }
             } else if let msg = model.passwordError {
-                Text(msg).font(.system(size: 12)).foregroundStyle(.orange)
+                VStack(spacing: 4) {
+                    Text(msg).font(.system(size: 12)).foregroundStyle(.orange)
+                    if let hint = model.passwordHint, !hint.isEmpty {
+                        Text(hint)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.55))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(3)
+                    }
+                }
             }
             HStack(spacing: 12) {
                 Button("取消") { dismiss() }
                     .foregroundStyle(.white.opacity(0.8))
+                Button("看诊断") { showDiag = true }
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.7))
                 Button {
                     let pwd = pwdInput
                     Task { await model.unlock(pwd, encoding: enc) }
@@ -584,10 +734,59 @@ struct ComicReaderView: View {
     private func errorPanel(_ err: String) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-            Text(err).font(.system(size: 14)).foregroundStyle(.white).multilineTextAlignment(.center)
-            Button("关闭") { dismiss() }.foregroundStyle(.white.opacity(0.85))
+            Text(err).font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+            if let d = model.errorDetail, !d.isEmpty {
+                Text(d)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.65))
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+            }
+            HStack(spacing: 16) {
+                Button("看诊断") { showDiag = true }
+                    .foregroundStyle(.white.opacity(0.8))
+                Button("重试") {
+                    Task {
+                        model.error = nil
+                        model.errorDetail = nil
+                        model.loading = true
+                        model.archive = nil
+                        await model.load(encoding: enc)
+                    }
+                }
+                .foregroundStyle(.white)
+                Button("关闭") { dismiss() }.foregroundStyle(.white.opacity(0.85))
+            }
+            .font(.system(size: 14))
         }
         .padding(24)
+    }
+
+    // MARK: 诊断面板
+
+    private var diagSheet: some View {
+        NavigationStack {
+            ScrollView {
+                Text(model.diagText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+            }
+            .navigationTitle("诊断日志")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { showDiag = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("复制") {
+                        UIPasteboard.general.string = model.diagText
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -602,6 +801,7 @@ struct ComicPage: View {
     let screenH: CGFloat
 
     @State private var image: UIImage?
+    @State private var loadError: String?
 
     private var marginPts: CGFloat { CGFloat(margin) * 120 }
 
@@ -611,6 +811,7 @@ struct ComicPage: View {
                 if dir == .vertical {
                     Image(uiImage: image)
                         .resizable()
+                        .interpolation(.high)
                         .scaledToFit()
                         .frame(width: max(40, screenW - marginPts * 2))
                         .frame(width: screenW)
@@ -618,11 +819,33 @@ struct ComicPage: View {
                 } else {
                     Image(uiImage: image)
                         .resizable()
+                        .interpolation(.high)
                         .scaledToFit()
                         .frame(height: max(60, screenH - marginPts * 2))
                         .frame(width: screenW, height: screenH)
                         .clipped()
                 }
+            } else if let err = loadError {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                    Text("第 \(index + 1) 页加载失败")
+                        .font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
+                    Text(err)
+                        .font(.system(size: 10)).foregroundStyle(.white.opacity(0.5))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                        .padding(.horizontal, 16)
+                    Button("重试") {
+                        loadError = nil
+                        Task { await load(force: true) }
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14).frame(height: 30)
+                    .background(.white.opacity(0.18), in: Capsule())
+                }
+                .frame(width: screenW,
+                       height: dir == .vertical ? max(160, screenW * 1.4) : screenH)
             } else {
                 Color.black
                     .frame(width: screenW,
@@ -630,9 +853,25 @@ struct ComicPage: View {
                     .overlay(ProgressView().tint(.white.opacity(0.6)))
             }
         }
-        .task {
-            guard image == nil else { return }
-            image = await model.image(at: index)
+        .task(id: model.reloadToken) {
+            if image == nil { await load(force: false) }
+        }
+    }
+
+    private func load(force: Bool) async {
+        if force {
+            let img = await model.retry(index: index)
+            await MainActor.run {
+                if let img { image = img; loadError = nil }
+                else { loadError = model.pageErrors[index] ?? "读取失败" }
+            }
+            return
+        }
+        guard image == nil else { return }
+        let img = await model.image(at: index)
+        await MainActor.run {
+            if let img { image = img }
+            else if let e = model.pageErrors[index] { loadError = e }
         }
     }
 }
