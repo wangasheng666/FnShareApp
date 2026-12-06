@@ -99,6 +99,9 @@ final class ComicModel: ObservableObject {
 
     var cache: [Int: UIImage] = [:]
     var aiCache: [Int: UIImage] = [:]
+    /// 每页高宽比：占位高度用它，图片到货后高度不变 → 上下滑动不跳画
+    var ratios: [Int: CGFloat] = [:]
+    private(set) var lastRatio: CGFloat = 1.42
     private var aiRunning: Set<Int> = []
     private var origCache: [Int: UIImage] = [:]
     private var fetching: Set<Int> = []
@@ -380,6 +383,7 @@ final class ComicModel: ObservableObject {
                 let img = await FnImageCodec.decodeAsync(data, maxPixel: pixel, enhance: mode)
                 if let img {
                     pageErrors[index] = nil
+                    remember(img, index: index)
                     if !silent {
                         note("第 \(index + 1) 页就绪（\(data.count) 字节，\(FnImageCodec.kind(data))，\(Int(img.size.width))×\(Int(img.size.height))）")
                     }
@@ -439,8 +443,21 @@ final class ComicModel: ObservableObject {
     }
 
     /// 预读后两页 + 前一页，滑过去就基本是现成的
+    /// 记下这一页的高宽比，页面用固定高度占位，图片到货后不再改高度
+    func remember(_ img: UIImage, index: Int) {
+        guard img.size.width > 4 else { return }
+        let r = img.size.height / img.size.width
+        if ratios[index] == nil { ratios[index] = r }
+        lastRatio = r
+    }
+
+    /// 还没有任何信息时用上一页的比例预测
+    func ratio(for index: Int) -> CGFloat {
+        ratios[index] ?? lastRatio
+    }
+
     private func prefetch(_ i: Int) {
-        for j in [i + 1, i + 2, i - 1] where imageEntries.indices.contains(j) {
+        for j in [i + 1, i + 2, i + 3, i - 1, i - 2] where imageEntries.indices.contains(j) {
             if cache[j] != nil || fetching.contains(j) { continue }
             fetching.insert(j)
             Task { [weak self] in
@@ -458,15 +475,18 @@ final class ComicModel: ObservableObject {
                     pic = await FnImageCodec.decodeAsync(d, maxPixel: pixel, enhance: enh)
                 }
                 self.fetching.remove(j)
-                if let pic, self.cache[j] == nil { self.cache[j] = pic }
+                if let pic, self.cache[j] == nil {
+                    self.cache[j] = pic
+                    self.remember(pic, index: j)
+                }
             }
         }
     }
 
     private func trimCache(around index: Int) {
-        guard cache.count > 14 else { return }
+        guard cache.count > 18 else { return }
         let keep = Set([index, index - 1, index + 1, index - 2, index + 2, index - 3, index + 3,
-                        index - 4, index + 4])
+                        index - 4, index + 4, index - 5, index + 5, index - 6, index + 6])
         cache = cache.filter { keep.contains($0.key) }
     }
 
@@ -550,12 +570,17 @@ struct ComicReaderView: View {
 
     // MARK: 阅读区
 
+    /// 间隙填 0 时改用 -1：让上下两页重叠 1pt，把半像素抗锯齿露出的那条细线盖掉
+    private var pageGap: CGFloat {
+        spacing <= 0.01 ? -1 : CGFloat(spacing)
+    }
+
     private var reader: some View {
         GeometryReader { geo in
             ScrollViewReader { proxy in
                 ScrollView(dir == .vertical ? .vertical : .horizontal, showsIndicators: false) {
                     if dir == .vertical {
-                        LazyVStack(spacing: spacing) {
+                        LazyVStack(spacing: pageGap) {
                             ForEach(model.pages.indices, id: \.self) { i in
                                 ComicPage(model: model, index: i, dir: dir,
                                           margin: margin, screenW: geo.size.width, screenH: geo.size.height)
@@ -564,7 +589,7 @@ struct ComicReaderView: View {
                             }
                         }
                     } else {
-                        LazyHStack(spacing: spacing) {
+                        LazyHStack(spacing: pageGap) {
                             ForEach(model.pages.indices, id: \.self) { i in
                                 ComicPage(model: model, index: i, dir: dir,
                                           margin: margin, screenW: geo.size.width, screenH: geo.size.height)
@@ -715,10 +740,14 @@ struct ComicReaderView: View {
                 sliderRow(title: dir == .vertical ? "左右边距" : "上下边距", value: $margin, range: -1...1)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(.black.opacity(0.55))
+            .padding(.top, 12)
+            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity)
+            .background {
+                // 半透明底一直铺到屏幕最下沿，不留白缝
+                Color.black.opacity(0.55).ignoresSafeArea(edges: .bottom)
+            }
         }
-        .padding(.bottom, 8)
     }
 
     private func directionButton(_ title: String, _ d: FnComicDir) -> some View {
@@ -942,6 +971,10 @@ struct ComicPage: View {
     @State private var loadError: String?
 
     private var marginPts: CGFloat { CGFloat(margin) * 120 }
+    /// 正文宽度（扣掉左右边距）
+    private var contentW: CGFloat { max(40, screenW - marginPts * 2) }
+    /// 页面高度按高宽比算成定值：占位和真图共用，图片到货不会改高度，滚动不跳
+    private var pageH: CGFloat { max(40, contentW * model.ratio(for: index)) }
 
     var body: some View {
         Group {
@@ -951,9 +984,8 @@ struct ComicPage: View {
                         .resizable()
                         .interpolation(.high)
                         .scaledToFit()
-                        .frame(width: max(40, screenW - marginPts * 2))
+                        .frame(width: contentW, height: pageH)
                         .frame(width: screenW)
-                        .clipped()
                 } else {
                     Image(uiImage: showOriginal ? (original ?? image) : (aiImage ?? image))
                         .resizable()
@@ -983,11 +1015,11 @@ struct ComicPage: View {
                     .background(.white.opacity(0.18), in: Capsule())
                 }
                 .frame(width: screenW,
-                       height: dir == .vertical ? max(160, screenW * 1.4) : screenH)
+                       height: dir == .vertical ? pageH : screenH)
             } else {
                 Color.black
                     .frame(width: screenW,
-                           height: dir == .vertical ? max(160, screenW * 1.4) : screenH)
+                           height: dir == .vertical ? pageH : screenH)
                     .overlay(ProgressView().tint(.white.opacity(0.6)))
             }
         }
@@ -1014,6 +1046,11 @@ struct ComicPage: View {
                 showOriginal = false
             }
         }, perform: {})
+        .onAppear {
+            // 缓存里有就立刻上屏，别先黑一下再跳
+            if image == nil { image = model.cache[index] }
+            aiImage = model.aiCache[index]
+        }
         .onChange(of: model.enhancedTick) { _, _ in
             aiImage = model.aiCache[index]
         }
