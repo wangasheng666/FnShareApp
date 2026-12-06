@@ -39,6 +39,17 @@ enum FnImageCodec {
         return "未知（开头 " + b.prefix(4).map { String(format: "%02X", $0) }.joined(separator: " ") + "）"
     }
 
+    /// 只靠头部字节能拿到图片原始宽高（不解全图），用来提前把页高算准
+    static func size(of data: Data) -> CGSize? {
+        guard !data.isEmpty else { return nil }
+        let src = CGImageSourceCreateIncremental(nil)
+        CGImageSourceUpdateData(src, data as CFData, false)
+        guard let props = CGImageSourceCopyPropertiesAtIndex(src, 0, [kCGImageSourceShouldCache: false] as CFDictionary) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int, w > 4, h > 4 else { return nil }
+        return CGSize(width: CGFloat(w), height: CGFloat(h))
+    }
+
     /// 同步解码（调用方负责不在主线程）
     static func decode(_ data: Data, maxPixel: CGFloat, enhance: FnEnhance) -> UIImage? {
         guard !data.isEmpty else { return nil }

@@ -297,6 +297,19 @@ final class FnRemoteZip {
                 Int64(bitPattern: FnZipParser.u64(d, z + 48)))
     }
 
+    /// 只读条目开头若干字节（用来飞快认出图片宽高），不做 CRC/HMAC 校验
+    func readPrefix(_ entry: FnZipArchive.Entry, password zipPwd: String?, maxBytes: Int) async throws -> Data {
+        let head = try await read(entry.localOffset, 30, what: "本地头")
+        guard FnZipParser.u32(head, 0) == 0x04034B50 else { throw FnZipArchive.ZipError.badFormat }
+        let nameLen = Int(FnZipParser.u16(head, 26))
+        let extraLen = Int(FnZipParser.u16(head, 28))
+        let dataStart = entry.localOffset + 30 + Int64(nameLen + extraLen)
+        let take = min(maxBytes, Int(entry.compSize))
+        guard take > 0 else { return Data() }
+        let raw = [UInt8](try await read(dataStart, take, what: "图片头"))
+        return try FnZipDecoder.decodePrefix(entry: entry, payload: raw, password: zipPwd)
+    }
+
     /// 只读这一张图需要的字节
     func read(_ entry: FnZipArchive.Entry, password zipPwd: String?) async throws -> Data {
         let head = try await read(entry.localOffset, 30, what: "本地头")
@@ -500,6 +513,23 @@ enum FnZipDecoder {
             trace?.add("不支持的压缩方式 \(method)")
             throw FnZipArchive.ZipError.unsupported
         }
+    }
+
+    /// 只解头部若干字节（不校验 CRC、不验 HMAC），给"提前量页高"用
+    /// 只支持未压缩存储的条目，其余直接抛错由调用方兜底
+    static func decodePrefix(entry: FnZipArchive.Entry, payload: [UInt8], password: String?) throws -> Data {
+        guard entry.payloadMethod == 0 else { throw FnZipArchive.ZipError.unsupported }
+        guard !entry.isAES else { throw FnZipArchive.ZipError.unsupported }
+        var data = payload
+        if entry.isEncrypted {
+            guard let pwd = password, !pwd.isEmpty else { throw FnZipArchive.ZipError.encrypted }
+            guard data.count >= 12 else { throw FnZipArchive.ZipError.shortData(data.count, 12) }
+            var cipher = FnZipCrypto(password: pwd)
+            _ = cipher.decryptHeader(&data)
+            cipher.decrypt(&data, from: 12)
+            data.removeFirst(12)
+        }
+        return Data(data)
     }
 }
 

@@ -456,6 +456,47 @@ final class ComicModel: ObservableObject {
         ratios[index] ?? lastRatio
     }
 
+    private var ratioQueue: [Int] = []
+    private var ratioScanning = false
+    private var ratioAsked: Set<Int> = []
+
+    /// 后台预扫「当前页往下 25 页」的图片头拿宽高，页面进入视野前高度就是真值
+    /// 只扫下面不扫上面：上面改动高度会把视口顶走
+    func scanRatios(around index: Int) {
+        guard archive != nil else { return }
+        let lo = max(0, index + 3)
+        let hi = min(imageEntries.count - 1, index + 25)
+        guard lo <= hi else { return }
+        for j in lo...hi where ratios[j] == nil && !ratioAsked.contains(j) {
+            ratioAsked.insert(j)
+            ratioQueue.append(j)
+        }
+        pumpRatioScan()
+    }
+
+    private func pumpRatioScan() {
+        guard !ratioScanning, let j = ratioQueue.first else { return }
+        ratioQueue.removeFirst()
+        ratioScanning = true
+        Task { [weak self] in
+            await self?.scanOneRatio(j)
+            self?.ratioScanning = false
+            self?.pumpRatioScan()
+        }
+    }
+
+    private func scanOneRatio(_ j: Int) async {
+        guard ratios[j] == nil, imageEntries.indices.contains(j), let z = archive else { return }
+        do {
+            let d = try await z.readPrefix(imageEntries[j], password: zipPassword, maxBytes: 65536)
+            guard let sz = FnImageCodec.size(of: d) else { return }
+            let r = sz.height / sz.width
+            if r > 0.2, r < 8 { ratios[j] = r }
+        } catch {
+            // 存储方式不支持前缀解（deflate/AES）就放弃，退回按上一页比例预测
+        }
+    }
+
     private func prefetch(_ i: Int) {
         for j in [i + 1, i + 2, i + 3, i - 1, i - 2] where imageEntries.indices.contains(j) {
             if cache[j] != nil || fetching.contains(j) { continue }
@@ -512,6 +553,7 @@ struct ComicReaderView: View {
     @AppStorage("fn.comic.enhance") private var enhanceOn = false
     @AppStorage("fn.comic.enhance.scale") private var enhanceScale = 2.0
     @AppStorage("fn.comic.enhance.denoise") private var enhanceDenoise = 2
+    @AppStorage("fn.comic.compare") private var compareOn = false
 
     @State private var showUI = true
     @State private var index = 0
@@ -583,7 +625,8 @@ struct ComicReaderView: View {
                         LazyVStack(spacing: pageGap) {
                             ForEach(model.pages.indices, id: \.self) { i in
                                 ComicPage(model: model, index: i, dir: dir,
-                                          margin: margin, screenW: geo.size.width, screenH: geo.size.height)
+                                          margin: margin, compare: compareOn,
+                                          screenW: geo.size.width, screenH: geo.size.height)
                                     .id(i)
                                     .onAppear { markVisible(i) }
                             }
@@ -592,7 +635,8 @@ struct ComicReaderView: View {
                         LazyHStack(spacing: pageGap) {
                             ForEach(model.pages.indices, id: \.self) { i in
                                 ComicPage(model: model, index: i, dir: dir,
-                                          margin: margin, screenW: geo.size.width, screenH: geo.size.height)
+                                          margin: margin, compare: compareOn,
+                                          screenW: geo.size.width, screenH: geo.size.height)
                                     .id(i)
                                     .onAppear { markVisible(i) }
                             }
@@ -619,6 +663,7 @@ struct ComicReaderView: View {
     }
 
     private func markVisible(_ i: Int) {
+        model.scanRatios(around: i)
         guard i != index else { return }
         index = i
         sliderPos = Double(i)
@@ -642,6 +687,15 @@ struct ComicReaderView: View {
                     .padding(.horizontal, 10).frame(height: 30)
                     .background(.black.opacity(0.45), in: Capsule())
                 Spacer()
+                Button {
+                    compareOn.toggle()
+                } label: {
+                    Text(compareOn ? "对比 ✓" : "对比")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(compareOn ? .black : .white)
+                        .padding(.horizontal, 12).frame(height: 34)
+                        .background(compareOn ? Color.white : Color.black.opacity(0.45), in: Capsule())
+                }
                 Button {
                     showEnhance = true
                 } label: {
@@ -961,6 +1015,7 @@ struct ComicPage: View {
     let index: Int
     let dir: FnComicDir
     let margin: Double
+    let compare: Bool
     let screenW: CGFloat
     let screenH: CGFloat
 
@@ -983,8 +1038,9 @@ struct ComicPage: View {
                     Image(uiImage: showOriginal ? (original ?? image) : (aiImage ?? image))
                         .resizable()
                         .interpolation(.high)
-                        .scaledToFit()
+                        .scaledToFill()
                         .frame(width: contentW, height: pageH)
+                        .clipped()
                         .frame(width: screenW)
                 } else {
                     Image(uiImage: showOriginal ? (original ?? image) : (aiImage ?? image))
@@ -1034,6 +1090,11 @@ struct ComicPage: View {
             }
         }
         .onLongPressGesture(minimumDuration: 0.18, maximumDistance: 30, pressing: { pressing in
+            // 只有「对比」开关打开时，按住才切原图
+            guard compare else {
+                if showOriginal { showOriginal = false }
+                return
+            }
             if pressing {
                 showOriginal = true
                 if original == nil {
@@ -1046,6 +1107,9 @@ struct ComicPage: View {
                 showOriginal = false
             }
         }, perform: {})
+        .onChange(of: compare) { _, on in
+            if !on { showOriginal = false }
+        }
         .onAppear {
             // 缓存里有就立刻上屏，别先黑一下再跳
             if image == nil { image = model.cache[index] }
@@ -1055,25 +1119,23 @@ struct ComicPage: View {
             aiImage = model.aiCache[index]
         }
         .task(id: model.reloadToken) {
-            // 换了画质设置或编码，这一页必须作废重解，否则屏幕上永远是旧图
-            image = nil
-            aiImage = nil
+            // 切画质/编码：旧图先留着，新图算完原地替换，不能先变黑块把人顶走
             original = nil
             loadError = nil
-            await load(force: false)
+            await load(force: false, keepOld: true)
         }
     }
 
-    private func load(force: Bool) async {
+    private func load(force: Bool, keepOld: Bool = false) async {
         if force {
             let img = await model.retry(index: index)
             await MainActor.run {
-                if let img { image = img; loadError = nil }
-                else { loadError = model.pageErrors[index] ?? "读取失败" }
+                if let img { image = img; aiImage = model.aiCache[index]; loadError = nil }
+                else if image == nil { loadError = model.pageErrors[index] ?? "读取失败" }
             }
             return
         }
-        guard image == nil else { return }
+        guard keepOld || image == nil else { return }
         let img = await model.image(at: index)
         await MainActor.run {
             if let img { image = img }
