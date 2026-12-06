@@ -91,6 +91,11 @@ struct BrowseView: View {
     @State private var removeText = ""
     /// 去除字符面板（可粘贴字符集 + 选范围）
     @State private var showStrip = false
+    /// 漫画模式：打开后点 .zip 直接进漫画阅读器
+    @State private var comicMode = false
+    @State private var comicTarget: FileItem?
+    /// 裁剪：只处理一张选中的图片
+    @State private var cropTarget: FileItem?
     /// 上次用的字符集，下次打开自动带回来
     @AppStorage("fn.stripChars") private var stripChars = ""
     @State private var showBracketConfirm = false
@@ -412,6 +417,18 @@ struct BrowseView: View {
             .presentationDetents([.height(520)])
             .presentationDragIndicator(.visible)
         }
+        .sheet(item: $cropTarget) { item in
+            CropSheet(server: server!,
+                      password: server.map { model.password(for: $0) } ?? "",
+                      item: item) { _, _ in
+                Task { await load() }
+            }
+        }
+        .fullScreenCover(item: $comicTarget) { item in
+            ComicReaderView(server: server!,
+                            password: server.map { model.password(for: $0) } ?? "",
+                            item: item)
+        }
         .confirmationDialog(bracketPreviewText, isPresented: $showBracketConfirm, titleVisibility: .visible) {
             Button("确认改名（\(bracketTargets.count) 项）") { Task { await doBracket() } }
             Button("取消", role: .cancel) {}
@@ -501,6 +518,12 @@ struct BrowseView: View {
 
     private var allSelected: Bool {
         !pageItems.isEmpty && pageItems.allSatisfy { selected.contains($0.path) }
+    }
+
+    /// 只选中了一张图片时，才允许裁剪
+    private var cropCandidate: FileItem? {
+        let imgs = all.filter { selected.contains($0.path) && $0.isImage }
+        return imgs.count == 1 ? imgs[0] : nil
     }
 
     private var menuItems: [FnMenuItem] {
@@ -610,6 +633,16 @@ struct BrowseView: View {
         // 上传封面（从相册选图当封面，写给选中的文件夹 / 当前目录的 封面.jpg）
         items.append(FnMenuItem(title: "上传封面", style: .white, disabled: false) {
             showPhotoPicker = true
+        })
+        // 裁剪图片：选中一张图片后点这里，进裁剪界面，保存直接覆盖服务器上那张图
+        items.append(FnMenuItem(title: "裁剪图片", style: .white, disabled: cropCandidate == nil) {
+            cropTarget = cropCandidate
+        })
+        // 漫画模式：打开后点文件夹里的 .zip 就是看漫画
+        items.append(FnMenuItem(title: comicMode ? "漫画模式 ✓" : "漫画模式",
+                                style: comicMode ? .blue : .white, disabled: false) {
+            comicMode.toggle()
+            model.toast(comicMode ? "已进入漫画模式：点 ZIP 解压看漫画" : "已退出漫画模式")
         })
         items.append(FnMenuItem(title: "新建文件夹", style: .white, disabled: false) {
             newFolderName = ""
@@ -1506,6 +1539,12 @@ struct BrowseView: View {
         if item.isText {
             actionsOpenPath = nil
             Task { await copyFileContent(item) }
+            return
+        }
+        // 漫画模式：点 ZIP 进漫画阅读器
+        if comicMode && item.isZip {
+            actionsOpenPath = nil
+            comicTarget = item
             return
         }
         if item.isVideo {

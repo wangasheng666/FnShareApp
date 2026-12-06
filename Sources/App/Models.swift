@@ -35,6 +35,8 @@ struct FileItem: Identifiable, Hashable {
     var isText: Bool { MediaKind.isText(fileExtension) }
     /// 快捷方式类（url / lnk）：点卡片复制链接
     var isShortcut: Bool { MediaKind.isShortcut(fileExtension) }
+    /// 压缩包（漫画模式里点它进漫画阅读器）
+    var isZip: Bool { fileExtension == "zip" }
     /// 需要像视频那样加载封面（视频 / txt / url / lnk）
     var usesVideoCover: Bool { isVideo || isText || isShortcut }
     var isFolderCover: Bool { MediaKind.isCoverName(name) }
