@@ -89,7 +89,7 @@ final class FnAnyArchive {
             }
             let infos: [URKFileInfo]
             do {
-                infos = try ark.listFileInfo() ?? []
+                infos = try ark.listFileInfo()
             } catch {
                 trace.add("RAR 列目录失败：\(error.localizedDescription)")
                 throw (archivePassword ?? "").isEmpty ? FnZipArchive.ZipError.encrypted : FnZipArchive.ZipError.wrongPassword
@@ -243,7 +243,7 @@ final class FnAnyArchive {
             if let pwd { rar.password = pwd }
             do {
                 let data = try rar.extractData(rarInfos[entry.index])
-                if let data, !data.isEmpty { return data }
+                if !data.isEmpty { return data }
                 throw FnZipArchive.ZipError.unsupported
             } catch let e as FnZipArchive.ZipError {
                 throw e
