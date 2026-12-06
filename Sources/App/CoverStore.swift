@@ -237,6 +237,51 @@ final class CoverStore {
         return nil
     }
 
+    /// 压缩包卡片：拿包内第一张图当封面，走和视频封面同一套缓存与占位逻辑
+    func zipCover(server: ServerConfig, password: String, zipPath: String, size: Int64, nameKey: String) async -> UIImage? {
+        if let hit = ImageCache.shared.image(for: nameKey) { return hit }
+        if isMiss(nameKey) { return nil }
+        // 本地镜像（保存过就直接用）
+        if let local = localImage(share: server.share, path: zipPath) {
+            ImageCache.shared.store(local, for: nameKey)
+            return local
+        }
+        guard size > 1024 else { noteMiss(nameKey); return nil }
+
+        let z = FnRemoteZip(server: server, password: password, path: zipPath, size: size)
+        do {
+            try await z.open()
+        } catch {
+            noteMiss(nameKey)
+            return nil
+        }
+        let imgs = z.entries.filter { e in
+            guard !e.isDirectory else { return false }
+            let n = String(decoding: e.rawName, as: UTF8.self).lowercased()
+            let ext = (n as NSString).pathExtension
+            return MediaKind.isImage(ext) && !n.hasPrefix("__macosx") && !n.contains("/._")
+        }.sorted { String(decoding: $0.rawName, as: UTF8.self) < String(decoding: $1.rawName, as: UTF8.self) }
+        guard let first = imgs.first else { noteMiss(nameKey); return nil }
+
+        // 加密包要看有没有存过密码；没密码就先不给封面，等用户在阅读器里解锁
+        let pwd = FnZipPassword.stored(zipPath)
+        if first.isEncrypted, (pwd ?? "").isEmpty { return nil }
+        guard let data = try? await z.read(first, password: pwd), data.count < 24 * 1024 * 1024 else {
+            noteMiss(nameKey)
+            return nil
+        }
+        guard let img = FnImageCodec.decode(data, maxPixel: 720, enhance: FnEnhance()) else {
+            noteMiss(nameKey)
+            return nil
+        }
+        // 只留小图当封面，别把整页原图塞进缓存目录
+        if let jpeg = img.jpegData(compressionQuality: 0.82) {
+            _ = save(jpeg, share: server.share, path: zipPath)
+        }
+        ImageCache.shared.store(img, for: nameKey)
+        return img
+    }
+
     /// 普通图片：优先本地
     func imageCover(server: ServerConfig, password: String, imagePath: String, nameKey: String) async -> UIImage? {
         if let hit = ImageCache.shared.image(for: nameKey) { return hit }
@@ -397,5 +442,21 @@ final class CoverStore {
             let contents = (try? fm.contentsOfDirectory(atPath: d.path)) ?? []
             if contents.isEmpty { try? fm.removeItem(at: d) }
         }
+    }
+}
+
+/// 记住解压密码：阅读器解锁成功后存下来，列表里的封面要用它去取包内第一张图
+enum FnZipPassword {
+    private static func key(_ path: String) -> String { "fn.comic.pwd." + path }
+
+    static func stored(_ path: String) -> String? {
+        let v = UserDefaults.standard.string(forKey: key(path)) ?? ""
+        return v.isEmpty ? nil : v
+    }
+
+    static func save(_ pwd: String, path: String) {
+        let p = pwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty else { return }
+        UserDefaults.standard.set(p, forKey: key(path))
     }
 }

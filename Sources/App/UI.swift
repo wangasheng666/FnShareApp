@@ -565,6 +565,18 @@ struct FnFileCard: View {
                     Image(systemName: "folder.fill")
                         .font(.system(size: 46))
                         .foregroundStyle(FnColor.orange)
+                } else if item.isZip {
+                    // 压缩包没有封面时，给和视频一样的「暂无封面」占位
+                    VStack(spacing: 6) {
+                        Image(systemName: "doc.zipper")
+                            .font(.system(size: compactVideo ? 30 : 34))
+                            .foregroundStyle(Color(hex: 0xC6CCD8))
+                        if !compactVideo {
+                            Text("暂无封面")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color(hex: 0xB9C0CC))
+                        }
+                    }
                 } else if item.isVideo {
                     // 没有封面（或还在加载）时给一张默认占位图，不再是空白灰块
                     VStack(spacing: 6) {
@@ -639,6 +651,10 @@ struct FnFileCard: View {
             // txt / url / lnk 与视频用同一套封面逻辑：去找「图片/<同名图>」
             img = await CoverStore.shared.videoCover(server: server, password: password,
                                                      videoPath: item.path, nameKey: key)
+        } else if item.isZip {
+            // 压缩包：拿包内第一张图当封面，跟视频封面一样缓存、一样淡入
+            img = await CoverStore.shared.zipCover(server: server, password: password,
+                                                   zipPath: item.path, size: item.size, nameKey: key)
         } else if item.isImage {
             img = await CoverStore.shared.imageCover(server: server, password: password,
                                                      imagePath: item.path, nameKey: key)

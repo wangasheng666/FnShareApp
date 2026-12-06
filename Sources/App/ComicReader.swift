@@ -157,6 +157,8 @@ final class ComicModel: ObservableObject {
         switch result {
         case .ok:
             zipPassword = p
+            // 记住密码，列表里这个包的封面也要靠它去取第一张图
+            FnZipPassword.save(p, path: item.path)
             needsPassword = false
             await load(encoding: encoding)
         case .wrong(let why):
@@ -229,6 +231,8 @@ final class ComicModel: ObservableObject {
 
     func load(password pwd: String? = nil, encoding: FnComicEncoding) async {
         if let pwd, !pwd.isEmpty { zipPassword = pwd }
+        // 没传密码就用上次记住的（第二本起免输）
+        if zipPassword == nil { zipPassword = FnZipPassword.stored(item.path) }
         if archive == nil {
             loading = true
             error = nil

@@ -1489,6 +1489,9 @@ struct BrowseView: View {
                         } else if it.usesVideoCover {
                             _ = await CoverStore.shared.videoCover(server: server, password: pwd,
                                                                    videoPath: it.path, nameKey: key)
+                        } else if it.isZip {
+                            _ = await CoverStore.shared.zipCover(server: server, password: pwd,
+                                                                 zipPath: it.path, size: it.size, nameKey: key)
                         } else if it.isImage {
                             _ = await CoverStore.shared.imageCover(server: server, password: pwd,
                                                                    imagePath: it.path, nameKey: key)
