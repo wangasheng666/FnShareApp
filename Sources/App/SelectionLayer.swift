@@ -149,7 +149,7 @@ struct FnSelectionLayer: UIViewRepresentable {
 
         private func startEdgeTimer() {
             guard scrollTimer == nil else { return }
-            scrollTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
+            let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
                 guard let self, self.marquee else { return }
                 // 手指还在动的时候，页面完全由手指带；只有手指停在边缘不动超过 0.1 秒，
                 // 才由这里慢慢继续滚，避免两边同时推页面造成卡顿和方向打架
@@ -159,6 +159,10 @@ struct FnSelectionLayer: UIViewRepresentable {
                     self.reapplySoon()
                 }
             }
+            // 关键：手指按住不放时 RunLoop 处于 tracking 模式，只加在 default 模式的计时器会
+            // 被降频、抽帧，看起来就是一顿一顿。加进 common 模式才能保持 60fps 连续滚
+            RunLoop.main.add(t, forMode: .common)
+            scrollTimer = t
         }
 
         private func stopEdgeTimer() {

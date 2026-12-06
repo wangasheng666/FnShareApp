@@ -129,6 +129,8 @@ struct BrowseView: View {
     @State private var marqueeRect: CGRect?
     /// 按下时已经选中的那批（框选时在它基础上叠加，不会误清掉之前选的）
     @State private var selectionBase: Set<String> = []
+    /// 本次框选里被框到过的全部条目（页面滚动后滑出框的也留着，避免来回取消选中）
+    @State private var marqueeHits: Set<String> = []
     @State private var lastSwipe: CGFloat = 0
     @State private var topTick = 0
 
@@ -920,6 +922,7 @@ struct BrowseView: View {
                 marquee = true
                 marqueeAnchor = pt
                 selectionBase = selected
+                marqueeHits = []
                 marqueeRect = CGRect(origin: pt, size: .zero)
                 applyMarquee(to: pt)
             },
@@ -932,6 +935,7 @@ struct BrowseView: View {
                 marqueeAnchor = nil
                 marqueeRect = nil
                 selectionBase = []
+                marqueeHits = []
             },
             onTitleLongPress: { _ in toggleSelectMode() },
             isTitlePoint: { pt in isTitlePoint(pt) }
@@ -950,7 +954,11 @@ struct BrowseView: View {
         let valid = Set(pageItems.map(\.path))
         for (k, f) in frames where valid.contains(k) && f.intersects(r) {
             next.insert(k)
+            // 划过一次就记下来：页面滚动时卡片会从框里滑出去，不能因此把它取消掉
+            marqueeHits.insert(k)
         }
+        // 之前划过、现在因为页面滚动已经不在框里的，也保持选中
+        next.formUnion(marqueeHits)
         selected = next
     }
 
