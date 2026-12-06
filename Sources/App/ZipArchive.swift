@@ -602,7 +602,8 @@ enum FnZipAes {
         let check = Array(keys[(2 * keyLen)..<(2 * keyLen + 2)])
 
         guard check[0] == pv[0], check[1] == pv[1] else {
-            trace?.add("AES 密码校验值不符（\(pv[0)),\(pv[1]) ≠ \(check[0]),\(check[1])）")
+            let msg = "AES 密码校验值不符：文件 " + String(pv[0]) + "," + String(pv[1]) + " / 算出 " + String(check[0]) + "," + String(check[1])
+            trace?.add(msg)
             throw FnZipArchive.ZipError.aesWrongPassword
         }
 

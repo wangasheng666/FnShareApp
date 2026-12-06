@@ -13,7 +13,7 @@ enum FnImageCodec {
     /// 只读图片头判断类型，给诊断用
     static func kind(_ data: Data) -> String {
         let b = [UInt8](data.prefix(12))
-        guard b.count >= 3 else { return "数据太短" }
+        guard b.count >= 4 else { return "数据太短" }
         if b[0] == 0xFF, b[1] == 0xD8, b[2] == 0xFF { return "JPEG" }
         if b[0] == 0x89, b[1] == 0x50, b[2] == 0x4E, b[3] == 0x47 { return "PNG" }
         if b[0] == 0x47, b[1] == 0x49, b[2] == 0x46 { return "GIF" }
@@ -36,11 +36,12 @@ enum FnImageCodec {
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true
         ]
-        guard var cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else {
+        var thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+        if thumb == nil {
             // 有些老格式缩略图失败，退回整图
-            guard let full = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
-            cg = full
+            thumb = CGImageSourceCreateImageAtIndex(src, 0, nil)
         }
+        guard var cg = thumb else { return nil }
         if enhance, let up = enhanceImage(cg) { cg = up }
         return UIImage(cgImage: cg)
     }
