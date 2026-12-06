@@ -71,7 +71,7 @@ actor SMBStore {
 
     /// 读数据走哪条连接：浏览（列目录 / 封面）和播放必须分开，
     /// 否则播放大块读会把封面加载堵死，切集时旧流的读还会把新流堵在后面
-    enum Lane { case browse, play }
+    enum Lane { case browse, play, comic }
 
     /// 每个服务器一条长连接
     private var clients: [UUID: SMB2Manager] = [:]
@@ -132,6 +132,23 @@ actor SMBStore {
         let manager = try await makeManager(server, password: password, timeout: 15)
         playClients[server.id] = manager
         return manager
+    }
+
+    /// 漫画专用连接：按页随机读，独占一条，卡住也不拖累列表和播放
+    private var comicClients: [UUID: SMB2Manager] = [:]
+
+    private func comicClient(_ server: ServerConfig, password: String) async throws -> SMB2Manager {
+        if let c = comicClients[server.id] { return c }
+        let manager = try await makeManager(server, password: password, timeout: 15)
+        comicClients[server.id] = manager
+        return manager
+    }
+
+    private func quarantineComicConnection(_ server: ServerConfig) {
+        if let m = comicClients.removeValue(forKey: server.id) {
+            quarantined.append(m)
+            quarantinedTotal += 1
+        }
     }
 
     /// 播放连接出问题：挪进隔离区（只搬引用、绝不析构），下次新建一条
@@ -293,15 +310,19 @@ actor SMBStore {
     func readRange(server: ServerConfig, password: String, path: String,
                    offset: UInt64, length: Int,
                    lane: Lane = .browse) async throws -> Data {
-        let c = lane == .play
-            ? try await playClient(server, password: password)
-            : try await client(server, password: password)
+        let c: SMB2Manager
+        switch lane {
+        case .play: c = try await playClient(server, password: password)
+        case .comic: c = try await comicClient(server, password: password)
+        case .browse: c = try await client(server, password: password)
+        }
         do {
             return try await c.contents(atPath: path, range: offset..<(offset + UInt64(max(1, length))),
                                         progress: nil)
         } catch {
             // 播放这条连接坏了：丢进隔离区，下次重开一条，别让后面的集全跟着卡住
             if lane == .play { quarantinePlayConnection(server) }
+            if lane == .comic { quarantineComicConnection(server) }
             throw error
         }
     }

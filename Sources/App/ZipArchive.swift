@@ -227,8 +227,12 @@ final class FnRemoteZip {
         let off = UInt64(offset)
         let len = min(length, Int(max(0, totalSize - offset)))
         guard len > 0 else { return Data() }
-        return try await SMBStore.shared.readRange(server: server, password: password,
-                                                   path: path, offset: off, length: len)
+        let s = server, p = password, f = path
+        // 读一条卡死不能把整个阅读器吊死：15 秒没响应就当这次读失败
+        return try await fnWithTimeout(seconds: 15) {
+            try await SMBStore.shared.readRange(server: s, password: p, path: f,
+                                                offset: off, length: len, lane: .comic)
+        }
     }
 
     private func u16(_ d: Data, _ i: Int) -> UInt16 {

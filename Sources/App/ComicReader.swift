@@ -81,6 +81,7 @@ final class ComicModel: ObservableObject {
     @Published var error: String?
     @Published var pages: [String] = []          // 解出来的图片名（已排序）
     @Published var needsPassword = false
+    @Published var passwordError: String?
     @Published var progress: Double = 0
 
     var archive: FnRemoteZip?
@@ -94,6 +95,59 @@ final class ComicModel: ObservableObject {
         self.server = server
         self.password = password
         self.item = item
+    }
+
+    /// 输完密码点解锁：先单独验一次，验不过立刻给提示，不会干等着没反应
+    func unlock(_ pwd: String, encoding: FnComicEncoding) async {
+        guard let z = archive else { return }
+        let p = pwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty else {
+            passwordError = "密码不能为空"
+            return
+        }
+        loading = true
+        status = "正在验证密码…"
+        passwordError = nil
+        let result = await verify(password: p, in: z)
+        switch result {
+        case .ok:
+            zipPassword = p
+            needsPassword = false
+            await load(encoding: encoding)
+        case .wrong:
+            zipPassword = nil
+            loading = false
+            passwordError = "密码不对，再试一次"
+            needsPassword = true
+        case .aes:
+            loading = false
+            needsPassword = false
+            error = "这个压缩包用了 AES 加密，暂不支持"
+        case .failed:
+            zipPassword = nil
+            loading = false
+            passwordError = "读取失败（网络或文件问题），再试一次"
+            needsPassword = true
+        }
+    }
+
+    private enum VerifyResult { case ok, wrong, aes, failed }
+
+    /// 只读第一张图的开头那一小段来验证密码，不用等整包
+    private func verify(password pwd: String, in z: FnRemoteZip) async -> VerifyResult {
+        guard let e = allEntries.first else { return .ok }
+        do {
+            let data = try await z.read(e, password: pwd)
+            return data.isEmpty ? .failed : .ok
+        } catch let err as FnZipArchive.ZipError {
+            switch err {
+            case .wrongPassword, .encrypted: return .wrong
+            case .cipher: return .aes
+            default: return .failed
+            }
+        } catch {
+            return .failed
+        }
     }
 
     func load(password pwd: String? = nil, encoding: FnComicEncoding) async {
@@ -141,6 +195,7 @@ final class ComicModel: ObservableObject {
             if await fetchEntry(e) == nil {
                 needsPassword = true
                 error = nil
+                passwordError = "密码不对，再试一次"
                 cache.removeAll()
                 zipPassword = nil
                 loading = false
@@ -488,16 +543,28 @@ struct ComicReaderView: View {
                 .foregroundStyle(.white)
                 .autocorrectionDisabled(true)
                 .textInputAutocapitalization(.never)
+                .disabled(model.loading)
+            if model.loading {
+                HStack(spacing: 8) {
+                    ProgressView().tint(.white)
+                    Text(model.status).font(.system(size: 12)).foregroundStyle(.white.opacity(0.8))
+                }
+            } else if let msg = model.passwordError {
+                Text(msg).font(.system(size: 12)).foregroundStyle(.orange)
+            }
             HStack(spacing: 12) {
                 Button("取消") { dismiss() }
                     .foregroundStyle(.white.opacity(0.8))
-                Button("解锁") {
+                Button {
                     let pwd = pwdInput
-                    Task { await model.load(password: pwd, encoding: enc) }
+                    Task { await model.unlock(pwd, encoding: enc) }
+                } label: {
+                    Text("解锁")
+                        .padding(.horizontal, 18).frame(height: 38)
+                        .background(.white.opacity(model.loading ? 0.4 : 1), in: Capsule())
+                        .foregroundStyle(.black)
                 }
-                .padding(.horizontal, 18).frame(height: 38)
-                .background(.white, in: Capsule())
-                .foregroundStyle(.black)
+                .disabled(model.loading)
             }
         }
         .padding(22)
