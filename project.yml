@@ -29,6 +29,10 @@ targets:
         excludes:
           - "Info.plist"
           - "*.md"
+          - "App/Models"
+      # Core ML 模型必须走编译阶段，Xcode 才会生成 .mlmodelc
+      - path: Sources/App/Models
+        buildPhase: sources
     dependencies:
       - package: AMSMB2
         product: AMSMB2

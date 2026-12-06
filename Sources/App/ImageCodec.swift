@@ -72,6 +72,21 @@ enum FnImageCodec {
         }
     }
 
+    /// 给 AI 放大用的全图解码：最长边压到 maxSide，返回 CGImage
+    static func decodeFull(_ data: Data, maxSide: CGFloat) -> CGImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(maxSide, 320),
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        if let thumb = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) { return thumb }
+        return CGImageSourceCreateImageAtIndex(src, 0, nil)
+    }
+
     /// 画质增强：降噪 → Lanczos 放大 → 亮度锐化 → 重档 unsharp
     /// 全部走 Core Image + GPU，参数按档位递增，肉眼可见
     static func enhanceImage(_ cg: CGImage, scale: Double, denoise: Int) -> CGImage? {

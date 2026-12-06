@@ -87,6 +87,7 @@ final class ComicModel: ObservableObject {
     @Published var diag: [String] = []
     @Published var pageErrors: [Int: String] = [:]
     @Published var reloadToken = 0
+    @Published var enhancedTick = 0
     @Published var progress: Double = 0
 
     var archive: FnRemoteZip?
@@ -97,6 +98,8 @@ final class ComicModel: ObservableObject {
     var targetPixel: CGFloat = 2400
 
     var cache: [Int: UIImage] = [:]
+    var aiCache: [Int: UIImage] = [:]
+    private var aiRunning: Set<Int> = []
     private var origCache: [Int: UIImage] = [:]
     private var fetching: Set<Int> = []
     private let trace = FnZipTrace()
@@ -122,6 +125,7 @@ final class ComicModel: ObservableObject {
             "大小：\(item.size) 字节",
             "服务器：\(server.host):\(server.port)",
             "增强：\(enhance.title)，目标像素 \(Int(targetPixel))",
+            "AI 模型：\(FnWaifu2x.shared.lastError ?? "就绪（2 倍 anime，降噪 0–3）")",
             "——"
         ]
         head.append(contentsOf: trace.lines.isEmpty ? ["（还没有日志）"] : trace.lines)
@@ -317,9 +321,12 @@ final class ComicModel: ObservableObject {
         guard enhance != s else { return }
         enhance = s
         cache.removeAll()
+        aiCache.removeAll()
+        aiRunning.removeAll()
         origCache.removeAll()
         pageErrors.removeAll()
         reloadToken += 1
+        enhancedTick += 1
         note("画质增强改为：\(s.title)，清空缓存重解")
     }
 
@@ -349,6 +356,11 @@ final class ComicModel: ObservableObject {
         return await fetchEntry(imageEntries[index], index: index)
     }
 
+    /// 2 倍 + 开着增强 = 走 Waifu2x 模型；模型缺失时退回 GPU 滤镜
+    private var aiPath: Bool {
+        enhance.enabled && enhance.scale > 1.9
+    }
+
     /// 增强 2 倍时按 2 倍像素解码，否则放大没意义
     private var decodePixel: CGFloat {
         min(4096, targetPixel * CGFloat(max(1, enhance.scale)))
@@ -358,8 +370,9 @@ final class ComicModel: ObservableObject {
     private func fetchEntry(_ e: FnZipArchive.Entry, index: Int, silent: Bool = false) async -> UIImage? {
         guard let z = archive else { return nil }
         let pwd = zipPassword
-        let mode = enhance
-        let pixel = decodePixel
+        // AI 路径下先出屏幕尺寸的原图（快），模型跑完再替换
+        let mode = aiPath ? FnEnhance() : enhance
+        let pixel = aiPath ? targetPixel : decodePixel
         var lastReason = ""
         for attempt in 0..<2 {
             do {
@@ -367,7 +380,10 @@ final class ComicModel: ObservableObject {
                 let img = await FnImageCodec.decodeAsync(data, maxPixel: pixel, enhance: mode)
                 if let img {
                     pageErrors[index] = nil
-                    if !silent { note("第 \(index + 1) 页就绪（\(data.count) 字节，\(FnImageCodec.kind(data))，\(Int(img.size.width))×\(Int(img.size.height))）") }
+                    if !silent {
+                        note("第 \(index + 1) 页就绪（\(data.count) 字节，\(FnImageCodec.kind(data))，\(Int(img.size.width))×\(Int(img.size.height))）")
+                    }
+                    if aiPath { startAI(index: index, data: data) }
                     return img
                 }
                 lastReason = "解出来 \(data.count) 字节，格式 \(FnImageCodec.kind(data))，但解码失败"
@@ -382,6 +398,40 @@ final class ComicModel: ObservableObject {
         pageErrors[index] = lastReason
         syncDiag()
         return nil
+    }
+
+    /// 后台跑 Waifu2x：完成一页就发一次通知，界面自己换图
+    private func startAI(index: Int, data: Data) {
+        guard aiCache[index] == nil, !aiRunning.contains(index) else { return }
+        aiRunning.insert(index)
+        let level = enhance.denoise
+        let side = max(targetPixel * 1.6, 1600)
+        note("第 \(index + 1) 页开始 AI 放大（降噪 \(level)，源图上限 \(Int(side))px）")
+        Task { [weak self] in
+            guard let self else { return }
+            guard let cg = FnImageCodec.decodeFull(data, maxSide: side) else {
+                self.aiRunning.remove(index)
+                self.note("第 \(index + 1) 页 AI 失败：读不出像素")
+                return
+            }
+            let (img, why) = FnWaifu2x.shared.upscale(cg, denoise: level)
+            self.aiRunning.remove(index)
+            if let img {
+                self.aiCache[index] = img
+                self.enhancedTick += 1
+                self.note("第 \(index + 1) 页 AI 完成（\(why)）→ \(Int(img.size.width))×\(Int(img.size.height))")
+                self.trimAI(around: index)
+            } else {
+                self.note("第 \(index + 1) 页 AI 失败：\(why)（保留 GPU 增强版）")
+            }
+            self.syncDiag()
+        }
+    }
+
+    private func trimAI(around index: Int) {
+        guard aiCache.count > 6 else { return }
+        let keep = Set([index, index - 1, index + 1, index + 2])
+        aiCache = aiCache.filter { keep.contains($0.key) }
     }
 
     /// 预读后两页 + 前一页，滑过去就基本是现成的
@@ -882,6 +932,7 @@ struct ComicPage: View {
     let screenH: CGFloat
 
     @State private var image: UIImage?
+    @State private var aiImage: UIImage?
     @State private var original: UIImage?
     @State private var showOriginal = false
     @State private var loadError: String?
@@ -892,7 +943,7 @@ struct ComicPage: View {
         Group {
             if let image {
                 if dir == .vertical {
-                    Image(uiImage: showOriginal ? (original ?? image) : image)
+                    Image(uiImage: showOriginal ? (original ?? image) : (aiImage ?? image))
                         .resizable()
                         .interpolation(.high)
                         .scaledToFit()
@@ -900,7 +951,7 @@ struct ComicPage: View {
                         .frame(width: screenW)
                         .clipped()
                 } else {
-                    Image(uiImage: showOriginal ? (original ?? image) : image)
+                    Image(uiImage: showOriginal ? (original ?? image) : (aiImage ?? image))
                         .resizable()
                         .interpolation(.high)
                         .scaledToFit()
@@ -959,9 +1010,13 @@ struct ComicPage: View {
                 showOriginal = false
             }
         }, perform: {})
+        .onChange(of: model.enhancedTick) { _, _ in
+            aiImage = model.aiCache[index]
+        }
         .task(id: model.reloadToken) {
             // 换了画质设置或编码，这一页必须作废重解，否则屏幕上永远是旧图
             image = nil
+            aiImage = nil
             original = nil
             loadError = nil
             await load(force: false)
