@@ -180,6 +180,9 @@ final class ComicCoverCrawler: ObservableObject {
 
         await dismissPopup()
 
+        // 记下提交前的地址：搜索是同一页换 ?key=，一定要等地址真的变了，别抓到上一次的结果
+        let beforeHref = (await js("location.href") as? String) ?? ""
+
         // 2) 填词并提交表单（等价于输入后回车，不行再点搜索按钮）
         let code = """
         (function(){
@@ -200,11 +203,16 @@ final class ComicCoverCrawler: ObservableObject {
         if action == "noinput" { return .failed("搜索框消失了") }
         if action == "nobutton" { return .failed("找不到搜索按钮 a.searBtn") }
 
-        // 3) 等跳到结果页
-        let jumped = await waitJS("location.href.indexOf('catalog') >= 0 || document.querySelectorAll('.col_3_1 li').length > 0",
-                                  timeout: 18)
+        // 3) 等跳到结果页（地址必须变化）
+        let cond = "location.href !== \(jsQuote(beforeHref)) && document.readyState === 'complete'"
+        var jumped = await waitJS(cond, timeout: 18)
+        if !jumped {
+            // 有的站是站内替换不换地址：再看一眼结果容器
+            jumped = await waitJS("document.querySelectorAll('.col_3_1 li').length > 0", timeout: 3)
+        }
         guard jumped else { return .failed("提交搜索后 18 秒没跳到结果页（可能被拦截或网络慢）") }
-        _ = await waitJS("document.readyState === 'complete'", timeout: 12)
+        _ = await waitJS("document.querySelector('picture img') !== null || document.querySelectorAll('.col_3_1 li').length > 0",
+                         timeout: 10)
         try? await Task.sleep(nanoseconds: 500_000_000)
         await dismissPopup()
 
@@ -358,6 +366,11 @@ final class ComicCoverCrawler: ObservableObject {
     /// 把图片地址单独当网页打开（同源），用 canvas 取原始像素
     @MainActor
     private func canvasData(_ url: URL) async -> (Data?, String) {
+        // 初始化时可能还没有 key window，这里再挂一次，保证离屏网页真的被渲染、canvas 能取到像素
+        if offscreen.superview == nil, let w = fnKeyWindow() {
+            offscreen.frame = CGRect(x: -4000, y: -4000, width: 390, height: 640)
+            w.addSubview(offscreen)
+        }
         offscreen.load(URLRequest(url: url))
         let ok = await waitJS("document.images.length > 0 && document.images[0].complete && document.images[0].naturalWidth > 0",
                               timeout: 20, on: offscreen)
