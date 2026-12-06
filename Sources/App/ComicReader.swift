@@ -93,10 +93,11 @@ final class ComicModel: ObservableObject {
     private var allEntries: [FnZipArchive.Entry] = []
     private(set) var imageEntries: [FnZipArchive.Entry] = []
     var zipPassword: String?
-    var enhancerOn = false
+    var enhance = FnEnhance()
     var targetPixel: CGFloat = 2400
 
     var cache: [Int: UIImage] = [:]
+    private var origCache: [Int: UIImage] = [:]
     private var fetching: Set<Int> = []
     private let trace = FnZipTrace()
 
@@ -120,7 +121,7 @@ final class ComicModel: ObservableObject {
             "文件：\(item.path)",
             "大小：\(item.size) 字节",
             "服务器：\(server.host):\(server.port)",
-            "增强：\(enhancerOn ? "开" : "关")，目标像素 \(Int(targetPixel))",
+            "增强：\(enhance.title)，目标像素 \(Int(targetPixel))",
             "——"
         ]
         head.append(contentsOf: trace.lines.isEmpty ? ["（还没有日志）"] : trace.lines)
@@ -187,7 +188,7 @@ final class ComicModel: ObservableObject {
             let data = try await z.read(e, password: pwd)
             note("验证读取出 \(data.count) 字节，图片格式 \(FnImageCodec.kind(data))")
             if data.isEmpty { return .failed("读出来是 0 字节") }
-            let img = await FnImageCodec.decodeAsync(data, maxPixel: 900, enhance: false)
+            let img = await FnImageCodec.decodeAsync(data, maxPixel: 900, enhance: FnEnhance())
             if img == nil {
                 return .failed("解密解压都成功，但图片解不开（\(FnImageCodec.kind(data))）")
             }
@@ -312,13 +313,14 @@ final class ComicModel: ObservableObject {
         return String(decoding: e.rawName, as: UTF8.self)
     }
 
-    func setEnhance(_ on: Bool) {
-        guard enhancerOn != on else { return }
-        enhancerOn = on
+    func setEnhance(_ s: FnEnhance) {
+        guard enhance != s else { return }
+        enhance = s
         cache.removeAll()
+        origCache.removeAll()
         pageErrors.removeAll()
         reloadToken += 1
-        note("画质增强 \(on ? "开" : "关")，清空缓存")
+        note("画质增强改为：\(s.title)，清空缓存重解")
     }
 
     func image(at index: Int) async -> UIImage? {
@@ -330,6 +332,16 @@ final class ComicModel: ObservableObject {
         return img
     }
 
+    /// 长按对比用的原图（不增强，按屏幕尺寸解码，速度很快）
+    func original(at index: Int) async -> UIImage? {
+        if let hit = origCache[index] { return hit }
+        guard imageEntries.indices.contains(index), let z = archive else { return nil }
+        guard let d = try? await z.read(imageEntries[index], password: zipPassword) else { return nil }
+        let img = await FnImageCodec.decodeAsync(d, maxPixel: targetPixel, enhance: FnEnhance())
+        if let img { origCache[index] = img }
+        return img
+    }
+
     func retry(index: Int) async -> UIImage? {
         pageErrors[index] = nil
         cache[index] = nil
@@ -337,18 +349,25 @@ final class ComicModel: ObservableObject {
         return await fetchEntry(imageEntries[index], index: index)
     }
 
+    /// 增强 2 倍时按 2 倍像素解码，否则放大没意义
+    private var decodePixel: CGFloat {
+        min(4096, targetPixel * CGFloat(max(1, enhance.scale)))
+    }
+
     /// 只读这一张图对应的那段压缩数据（外加本地头 30 字节）
     private func fetchEntry(_ e: FnZipArchive.Entry, index: Int, silent: Bool = false) async -> UIImage? {
         guard let z = archive else { return nil }
         let pwd = zipPassword
+        let mode = enhance
+        let pixel = decodePixel
         var lastReason = ""
         for attempt in 0..<2 {
             do {
                 let data = try await z.read(e, password: pwd)
-                let img = await FnImageCodec.decodeAsync(data, maxPixel: targetPixel, enhance: enhancerOn)
+                let img = await FnImageCodec.decodeAsync(data, maxPixel: pixel, enhance: mode)
                 if let img {
                     pageErrors[index] = nil
-                    if !silent { note("第 \(index + 1) 页就绪（\(data.count) 字节，\(FnImageCodec.kind(data))）") }
+                    if !silent { note("第 \(index + 1) 页就绪（\(data.count) 字节，\(FnImageCodec.kind(data))，\(Int(img.size.width))×\(Int(img.size.height))）") }
                     return img
                 }
                 lastReason = "解出来 \(data.count) 字节，格式 \(FnImageCodec.kind(data))，但解码失败"
@@ -378,8 +397,8 @@ final class ComicModel: ObservableObject {
                 }
                 let e = self.imageEntries[j]
                 let pwd = self.zipPassword
-                let pixel = self.targetPixel
-                let enh = self.enhancerOn
+                let pixel = min(4096, self.targetPixel * CGFloat(max(1, self.enhance.scale)))
+                let enh = self.enhance
                 var pic: UIImage?
                 if let z = self.archive, let d = try? await z.read(e, password: pwd) {
                     pic = await FnImageCodec.decodeAsync(d, maxPixel: pixel, enhance: enh)
@@ -417,6 +436,8 @@ struct ComicReaderView: View {
     @AppStorage("fn.comic.margin") private var margin: Double = 0
     @AppStorage("fn.comic.enc") private var encID = "gb18030"
     @AppStorage("fn.comic.enhance") private var enhanceOn = false
+    @AppStorage("fn.comic.enhance.scale") private var enhanceScale = 2.0
+    @AppStorage("fn.comic.enhance.denoise") private var enhanceDenoise = 2
 
     @State private var showUI = true
     @State private var index = 0
@@ -425,9 +446,14 @@ struct ComicReaderView: View {
     @State private var pwdInput = ""
     @State private var bmTick = 0
     @State private var showDiag = false
+    @State private var showEnhance = false
 
     init(server: ServerConfig, password: String, item: FileItem) {
         _model = StateObject(wrappedValue: ComicModel(server: server, password: password, item: item))
+    }
+
+    private var enhanceSettings: FnEnhance {
+        FnEnhance(enabled: enhanceOn, scale: enhanceScale, denoise: enhanceDenoise)
     }
 
     private var dir: FnComicDir { FnComicDir(rawValue: dirRaw) ?? .horizontal }
@@ -460,9 +486,12 @@ struct ComicReaderView: View {
         }
         .statusBarHidden()
         .task { await model.load(encoding: enc) }
-        .onAppear { model.enhancerOn = enhanceOn }
+        .onAppear {
+            model.setEnhance(enhanceSettings)
+        }
         .onDisappear { model.cleanup() }
         .sheet(isPresented: $showDiag) { diagSheet }
+        .sheet(isPresented: $showEnhance) { enhanceSheet }
     }
 
     // MARK: 阅读区
@@ -535,8 +564,7 @@ struct ComicReaderView: View {
                     .background(.black.opacity(0.45), in: Capsule())
                 Spacer()
                 Button {
-                    enhanceOn.toggle()
-                    model.setEnhance(enhanceOn)
+                    showEnhance = true
                 } label: {
                     Text(enhanceOn ? "增强 ✓" : "增强")
                         .font(.system(size: 13, weight: .medium))
@@ -788,6 +816,57 @@ struct ComicReaderView: View {
             }
         }
     }
+
+    // MARK: 画质增强面板
+
+    private var enhanceSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle("启用画质增强（会有额外功耗）", isOn: $enhanceOn)
+                } footer: {
+                    Text("开启后按倍数重新解码并锐化，翻页首次会比平时略慢；阅读时长按画面可看原图对比。")
+                }
+                Section("放大") {
+                    Picker("放大倍数", selection: $enhanceScale) {
+                        Text("原尺寸").tag(1.0)
+                        Text("1.5 倍").tag(1.5)
+                        Text("2 倍").tag(2.0)
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Section("降噪") {
+                    Picker("降噪档位", selection: $enhanceDenoise) {
+                        Text("0").tag(0)
+                        Text("1").tag(1)
+                        Text("2").tag(2)
+                        Text("3").tag(3)
+                    }
+                    .pickerStyle(.segmented)
+                } footer: {
+                    Text("档位越高越干净，但线条也会变软；扫图/噪点多的包建议 2–3，清晰原图建议 0–1。")
+                }
+                Section {
+                    Text("当前：\(enhanceSettings.title)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("画质增强")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        model.setEnhance(enhanceSettings)
+                        showEnhance = false
+                    }
+                }
+            }
+            .onChange(of: enhanceOn) { _, _ in model.setEnhance(enhanceSettings) }
+            .onChange(of: enhanceScale) { _, _ in model.setEnhance(enhanceSettings) }
+            .onChange(of: enhanceDenoise) { _, _ in model.setEnhance(enhanceSettings) }
+        }
+    }
 }
 
 // MARK: - 单页
@@ -801,6 +880,8 @@ struct ComicPage: View {
     let screenH: CGFloat
 
     @State private var image: UIImage?
+    @State private var original: UIImage?
+    @State private var showOriginal = false
     @State private var loadError: String?
 
     private var marginPts: CGFloat { CGFloat(margin) * 120 }
@@ -809,7 +890,7 @@ struct ComicPage: View {
         Group {
             if let image {
                 if dir == .vertical {
-                    Image(uiImage: image)
+                    Image(uiImage: showOriginal ? (original ?? image) : image)
                         .resizable()
                         .interpolation(.high)
                         .scaledToFit()
@@ -817,7 +898,7 @@ struct ComicPage: View {
                         .frame(width: screenW)
                         .clipped()
                 } else {
-                    Image(uiImage: image)
+                    Image(uiImage: showOriginal ? (original ?? image) : image)
                         .resizable()
                         .interpolation(.high)
                         .scaledToFit()
@@ -853,8 +934,35 @@ struct ComicPage: View {
                     .overlay(ProgressView().tint(.white.opacity(0.6)))
             }
         }
+        .overlay(alignment: .top) {
+            if showOriginal {
+                Text("原图")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8).frame(height: 22)
+                    .background(.black.opacity(0.55), in: Capsule())
+                    .padding(.top, 8)
+            }
+        }
+        .onLongPressGesture(minimumDuration: 0.18, maximumDistance: 30, pressing: { pressing in
+            if pressing {
+                showOriginal = true
+                if original == nil {
+                    Task {
+                        let img = await model.original(at: index)
+                        await MainActor.run { if let img { original = img } }
+                    }
+                }
+            } else {
+                showOriginal = false
+            }
+        }, perform: {})
         .task(id: model.reloadToken) {
-            if image == nil { await load(force: false) }
+            // 换了画质设置或编码，这一页必须作废重解，否则屏幕上永远是旧图
+            image = nil
+            original = nil
+            loadError = nil
+            await load(force: false)
         }
     }
 

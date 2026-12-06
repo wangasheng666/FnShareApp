@@ -4,11 +4,26 @@ import ImageIO
 import CoreImage
 import CoreImage.CIFilterBuiltins
 
+/// 画质增强参数（对齐可达那套：放大倍数 + 降噪档位）
+struct FnEnhance: Equatable {
+    var enabled: Bool = false
+    var scale: Double = 2.0     // 1 / 1.5 / 2
+    var denoise: Int = 2        // 0...3
+
+    var active: Bool { enabled && (scale > 1.001 || denoise > 0) }
+
+    var title: String {
+        if !enabled { return "关" }
+        let s = scale <= 1.001 ? "原尺寸" : String(format: "放大 %.1f 倍", scale)
+        return s + (denoise > 0 ? " · 降噪 \(denoise)" : " · 不降噪")
+    }
+}
+
 /// 图片解码：全部放到后台队列 + 按屏幕尺寸降采样
 /// 目的：大图不全量进内存、不占主线程，翻页才不卡
 enum FnImageCodec {
 
-    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
 
     /// 只读图片头判断类型，给诊断用
     static func kind(_ data: Data) -> String {
@@ -25,7 +40,7 @@ enum FnImageCodec {
     }
 
     /// 同步解码（调用方负责不在主线程）
-    static func decode(_ data: Data, maxPixel: CGFloat, enhance: Bool) -> UIImage? {
+    static func decode(_ data: Data, maxPixel: CGFloat, enhance: FnEnhance) -> UIImage? {
         guard !data.isEmpty else { return nil }
         guard let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             return nil
@@ -42,12 +57,14 @@ enum FnImageCodec {
             thumb = CGImageSourceCreateImageAtIndex(src, 0, nil)
         }
         guard var cg = thumb else { return nil }
-        if enhance, let up = enhanceImage(cg) { cg = up }
+        if enhance.active, let up = enhanceImage(cg, scale: enhance.scale, denoise: enhance.denoise) {
+            cg = up
+        }
         return UIImage(cgImage: cg)
     }
 
     /// 异步解码：不占主线程
-    static func decodeAsync(_ data: Data, maxPixel: CGFloat, enhance: Bool) async -> UIImage? {
+    static func decodeAsync(_ data: Data, maxPixel: CGFloat, enhance: FnEnhance) async -> UIImage? {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
                 cont.resume(returning: decode(data, maxPixel: maxPixel, enhance: enhance))
@@ -55,24 +72,47 @@ enum FnImageCodec {
         }
     }
 
-    /// 画质增强：Lanczos 放大 1.35 倍 + 轻度锐化（成本低，纯 CPU/GPU 现成滤镜）
-    private static func enhanceImage(_ cg: CGImage) -> CGImage? {
-        let input = CIImage(cgImage: cg)
-        let w = input.extent.width, h = input.extent.height
-        guard w > 1, h > 1 else { return nil }
+    /// 画质增强：降噪 → Lanczos 放大 → 亮度锐化 → 重档 unsharp
+    /// 全部走 Core Image + GPU，参数按档位递增，肉眼可见
+    static func enhanceImage(_ cg: CGImage, scale: Double, denoise: Int) -> CGImage? {
+        let level = max(0, min(3, denoise))
+        var img = CIImage(cgImage: cg)
 
-        let scale = CIFilter.lanczosScaleTransform()
-        scale.inputImage = input
-        scale.scale = 1.35
-        scale.aspectRatio = 1.0
-        guard let scaled = scale.outputImage else { return nil }
+        // 1. 降噪（处理 JPEG 噪点、压缩块边缘）
+        if level > 0 {
+            let nr = CIFilter.noiseReduction()
+            nr.inputImage = img
+            nr.noiseLevel = 0.015 * Float(level) + 0.005
+            nr.sharpness = 0.35 + 0.05 * Float(level)
+            if let out = nr.outputImage { img = out }
+        }
 
-        let sharpen = CIFilter.unsharpMask()
-        sharpen.inputImage = scaled
-        sharpen.radius = 1.6
-        sharpen.intensity = 0.55
-        guard let out = sharpen.outputImage else { return nil }
+        // 2. 放大
+        if scale > 1.001 {
+            let lanczos = CIFilter.lanczosScaleTransform()
+            lanczos.inputImage = img
+            lanczos.scale = Float(scale)
+            lanczos.aspectRatio = 1.0
+            if let out = lanczos.outputImage { img = out } else { return nil }
+        }
 
-        return ciContext.createCGImage(out, from: out.extent)
+        // 3. 亮度锐化（线条更实，不容易出白边）
+        let sl = CIFilter.sharpenLuminance()
+        sl.inputImage = img
+        sl.sharpness = 0.30 + 0.22 * Float(level)
+        if let out = sl.outputImage { img = out }
+
+        // 4. 重档再来一道 unsharp，专治发虚的扫图
+        if level >= 2 {
+            let us = CIFilter.unsharpMask()
+            us.inputImage = img
+            us.radius = 2.0 + 0.6 * Float(level - 2)
+            us.intensity = 0.45 + 0.15 * Float(level - 2)
+            if let out = us.outputImage { img = out }
+        }
+
+        let rect = img.extent
+        guard rect.width > 1, rect.height > 1 else { return nil }
+        return ciContext.createCGImage(img, from: rect)
     }
 }
