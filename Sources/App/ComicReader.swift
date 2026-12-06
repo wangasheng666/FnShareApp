@@ -125,7 +125,7 @@ final class ComicModel: ObservableObject {
             "大小：\(item.size) 字节",
             "服务器：\(server.host):\(server.port)",
             "增强：\(enhance.title)，目标像素 \(Int(targetPixel))",
-            "AI 模型：\(FnWaifu2x.shared.lastError ?? "就绪（2 倍 anime，降噪 0–3）")",
+            "AI 模型：\(FnWaifu2x.statusText)",
             "——"
         ]
         head.append(contentsOf: trace.lines.isEmpty ? ["（还没有日志）"] : trace.lines)
@@ -414,7 +414,11 @@ final class ComicModel: ObservableObject {
                 self.note("第 \(index + 1) 页 AI 失败：读不出像素")
                 return
             }
-            let (img, why) = FnWaifu2x.shared.upscale(cg, denoise: level)
+            // 模型推理很重，绝不能放主线程
+            let pair = await Task.detached(priority: .userInitiated) {
+                FnWaifu2x.shared.upscale(cg, denoise: level)
+            }.value
+            let (img, why) = pair
             self.aiRunning.remove(index)
             if let img {
                 self.aiCache[index] = img

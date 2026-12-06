@@ -5,8 +5,8 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 
 /// 真·Waifu2x（Core ML）
-/// 模型来自 imxieyi/waifu2x-ios 的 2 倍 anime 模型：输入 3×H×W 的 float 平面，输出分通道平面
-/// 按 7 像素重叠分块推理，避免整页一次性进模型
+/// 模型来自 imxieyi/waifu2x-ios 的 2 倍 anime 模型：输入 3×156×156 float32（142 有效区 + 7px 边）
+/// 输出 conv7 = 3×284×284，正好是有效区 2 倍。按 142 步进分块，边缘取样做钳位
 final class FnWaifu2x {
 
     static let shared = FnWaifu2x()
@@ -23,11 +23,6 @@ final class FnWaifu2x {
         case 2: return "up_anime_noise2_scale2x_model"
         default: return "up_anime_noise3_scale2x_model"
         }
-    }
-
-    var available: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return !cache.isEmpty || lastError == nil
     }
 
     private func load(denoise: Int) -> (MLModel, String, String)? {
@@ -62,30 +57,28 @@ final class FnWaifu2x {
         }
     }
 
-    /// 2 倍放大，失败返回 nil 并给出原因
+    static var statusText: String {
+        let e = FnWaifu2x.shared.lastError
+        return e ?? "就绪（2 倍 anime，降噪 0–3）"
+    }
+
+    /// 2 倍放大，失败返回 nil 并给出原因。务必在后台线程调用
     func upscale(_ cg: CGImage, denoise: Int) -> (UIImage?, String) {
         guard let (model, inputName, outputName) = load(denoise: denoise) else {
             return (nil, lastError ?? "模型不可用")
         }
         let desc = model.modelDescription
         guard let inC = desc.inputDescriptionsByName[inputName]?.multiArrayConstraint,
-              let outC = desc.outputDescriptionsByName[outputName]?.multiArrayConstraint,
-              inC.shape.count >= 3, outC.shape.count >= 3 else {
-            return (nil, "模型输入输出不是多通道数组")
+              inC.shape.count >= 3 else {
+            return (nil, "模型输入不是多通道数组")
         }
         let inH = inC.shape[inC.shape.count - 2].intValue
         let inW = inC.shape[inC.shape.count - 1].intValue
-        let outH = outC.shape[outC.shape.count - 2].intValue
-        let outW = outC.shape[outC.shape.count - 1].intValue
         let shrink = 7
         let coreW = max(16, inW - 2 * shrink)
         let coreH = max(16, inH - 2 * shrink)
-        let borderX = max(0, outW - coreW * 2)
-        let borderY = max(0, outH - coreH * 2)
-        let halfX = borderX / 2
-        let halfY = borderY / 2
 
-        // 控制耗时/内存：源图最长边超过 1500 先缩一下
+        // 控制耗时/内存：源图最长边超过 1500 先缩一下，输出最大 3000
         var src = cg
         if max(cg.width, cg.height) > 1500, let small = resize(cg, maxSide: 1500) { src = small }
         let w = src.width, h = src.height
@@ -96,30 +89,62 @@ final class FnWaifu2x {
 
         let t0 = Date()
         var blocks = 0
+        var blockOutW = coreW * 2
+        var blockOutH = coreH * 2
+        var halfX = 0
+        var halfY = 0
+
         var y = 0
         while y < h {
             var x = 0
             while x < w {
+                let gx = x, gy = y
                 autoreleasepool {
                     guard let input = makeInput(planes: planes, w: w, h: h,
-                                                x: x, y: y, inW: inW, inH: inH, shrink: shrink) else { return }
+                                                x: gx, y: gy, inW: inW, inH: inH, shrink: shrink) else { return }
                     guard let outArr = predict(model, inputName: inputName, outputName: outputName, input: input) else { return }
-                    let ptr = outArr.dataPointer.bindMemory(to: Float.self, capacity: outArr.count)
-                    let cw = min(coreW * 2, outWImg - x * 2)
-                    let ch = min(coreH * 2, outHImg - y * 2)
-                    for c in 0..<3 {
-                        let planeBase = c * outH * outW
-                        for oy in 0..<ch {
-                            let dy = y * 2 + oy
-                            let sy = oy + halfY
-                            if sy >= outH { continue }
-                            var dst = (dy * outWImg + x * 2) * 4 + c
-                            var srcIdx = planeBase + sy * outW + halfX
-                            for _ in 0..<cw {
-                                let v = ptr[srcIdx]
-                                out[dst] = UInt8(max(0, min(255, v * 255)))
-                                srcIdx += 1
-                                dst += 4
+                    let shape = outArr.shape
+                    if blocks == 0, shape.count >= 2 {
+                        blockOutH = shape[shape.count - 2].intValue
+                        blockOutW = shape[shape.count - 1].intValue
+                        halfX = max(0, blockOutW - coreW * 2) / 2
+                        halfY = max(0, blockOutH - coreH * 2) / 2
+                    }
+                    let cw = min(coreW * 2, outWImg - gx * 2)
+                    let ch = min(coreH * 2, outHImg - gy * 2)
+                    let isDouble = (outArr.dataType == .double)
+                    if isDouble {
+                        let ptr = outArr.dataPointer.bindMemory(to: Double.self, capacity: outArr.count)
+                        for c in 0..<3 {
+                            let planeBase = c * blockOutH * blockOutW
+                            for oy in 0..<ch {
+                                let sy = oy + halfY
+                                if sy >= blockOutH { continue }
+                                var dst = ((gy * 2 + oy) * outWImg + gx * 2) * 4 + c
+                                var srcIdx = planeBase + sy * blockOutW + halfX
+                                for _ in 0..<cw {
+                                    let v = ptr[srcIdx] * 255
+                                    out[dst] = UInt8(max(0, min(255, v)))
+                                    srcIdx += 1
+                                    dst += 4
+                                }
+                            }
+                        }
+                    } else {
+                        let ptr = outArr.dataPointer.bindMemory(to: Float.self, capacity: outArr.count)
+                        for c in 0..<3 {
+                            let planeBase = c * blockOutH * blockOutW
+                            for oy in 0..<ch {
+                                let sy = oy + halfY
+                                if sy >= blockOutH { continue }
+                                var dst = ((gy * 2 + oy) * outWImg + gx * 2) * 4 + c
+                                var srcIdx = planeBase + sy * blockOutW + halfX
+                                for _ in 0..<cw {
+                                    let v = ptr[srcIdx] * 255
+                                    out[dst] = UInt8(max(0, min(255, v)))
+                                    srcIdx += 1
+                                    dst += 4
+                                }
                             }
                         }
                     }
@@ -130,6 +155,7 @@ final class FnWaifu2x {
             y += coreH
         }
 
+        guard blocks > 0 else { return (nil, "没有跑出任何分块") }
         guard let provider = CGDataProvider(data: Data(out) as CFData),
               let outCG = CGImage(width: outWImg, height: outHImg, bitsPerComponent: 8,
                                   bitsPerPixel: 32, bytesPerRow: outWImg * 4,
@@ -140,7 +166,7 @@ final class FnWaifu2x {
             return (nil, "输出图生成失败")
         }
         let ms = Int(Date().timeIntervalSince(t0) * 1000)
-        return (UIImage(cgImage: outCG), "模型 \(inW)×\(inH) → \(outW)×\(outH)，\(blocks) 块，\(ms)ms")
+        return (UIImage(cgImage: outCG), "输入 \(inW)×\(inH)，输出块 \(blockOutW)×\(blockOutH)，\(blocks) 块，\(ms)ms")
     }
 
     private func predict(_ model: MLModel, inputName: String, outputName: String, input: MLMultiArray) -> MLMultiArray? {
@@ -196,13 +222,11 @@ final class FnWaifu2x {
         var r = [Float](repeating: 0, count: w * h)
         var g = [Float](repeating: 0, count: w * h)
         var b = [Float](repeating: 0, count: w * h)
-        var i = 0
         for p in 0..<(w * h) {
             let o = p * 4
-            r[i] = Float(bytes[o]) / 255.0
-            g[i] = Float(bytes[o + 1]) / 255.0
-            b[i] = Float(bytes[o + 2]) / 255.0
-            i += 1
+            r[p] = Float(bytes[o]) / 255.0
+            g[p] = Float(bytes[o + 1]) / 255.0
+            b[p] = Float(bytes[o + 2]) / 255.0
         }
         return [r, g, b]
     }
