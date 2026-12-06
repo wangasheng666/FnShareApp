@@ -154,6 +154,10 @@ struct BrowseView: View {
     @State private var batchCancelBox: FnFlagBox?
     @State private var coverTick = 0
 
+    /// 漫画封面提取：内嵌网页爬封面的面板 / 爬取器
+    @State private var showComicCover = false
+    @StateObject private var comicCrawler = ComicCoverCrawler()
+
     /// 选中后长按空白区域的「复制 / 移动 / 删除」小弹窗
     @State private var showBlankActions = false
 
@@ -326,6 +330,23 @@ struct BrowseView: View {
         .sheet(isPresented: conflictBinding) { conflictSheet }
         .sheet(isPresented: $showPageSize) { pageSizeSheet }
         .sheet(isPresented: $showBatchCover) { batchCoverSheet }
+        .sheet(isPresented: $showComicCover) {
+            ComicCoverSheet(crawler: comicCrawler,
+                            folder: currentPath,
+                            archiveCount: comicArchives.count,
+                            onStart: { home, skip in
+                                guard let s = server else { return }
+                                comicCrawler.onFinish = {
+                                    ImageCache.shared.clear()
+                                    CoverStore.shared.clearLookupCaches()
+                                    coverTick += 1
+                                }
+                                comicCrawler.start(server: s, password: pwd, folder: currentPath,
+                                                   archives: comicArchives, home: home, skipDone: skip)
+                            },
+                            onClose: { showComicCover = false })
+            .presentationDetents([.large])
+        }
         .sheet(isPresented: $showAddShortcut) {
             addShortcutSheet
                 .presentationDetents([.height(360), .large])
@@ -638,6 +659,11 @@ struct BrowseView: View {
         // 批量提取封面：设一个时间点（秒），给当前页所有视频抽这一帧
         items.append(FnMenuItem(title: "批量提取封面", style: .white, disabled: false) {
             showBatchCover = true
+        })
+        // 漫画封面提取：内嵌漫画站网页，按压缩包名逐个搜封面，存到「同目录/图片/同名.jpg」
+        items.append(FnMenuItem(title: "漫画封面提取", style: .white,
+                                disabled: server == nil || currentPath.isEmpty) {
+            showComicCover = true
         })
         // 上传封面（从相册选图当封面，写给选中的文件夹 / 当前目录的 封面.jpg）
         items.append(FnMenuItem(title: "上传封面", style: .white, disabled: false) {
@@ -1237,6 +1263,12 @@ struct BrowseView: View {
 
     private var pageVideos: [FileItem] {
         pageItems.filter { $0.isVideo }
+    }
+
+    /// 当前文件夹里所有压缩包（漫画封面提取用，按名字排，和目录里看到的一致）
+    private var comicArchives: [FileItem] {
+        all.filter { !$0.isDirectory && $0.isZip }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private var batchCoverSheet: some View {
