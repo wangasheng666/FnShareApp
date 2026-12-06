@@ -10,8 +10,22 @@ struct FnComicEncoding: Identifiable, Hashable {
     let enc: String.Encoding
 
     static func cf(_ v: UInt32) -> String.Encoding {
-        String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(v)))
+        let e = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(v)))
+        return e.rawValue == 0 ? .utf8 : e
     }
+
+    // CFStringEncoding 常用值
+    static let vUTF7: UInt32 = 0x0B00
+    static let vGB2312: UInt32 = 0x0630
+    static let vGBK: UInt32 = 0x0631
+    static let vGB18030: UInt32 = 0x0632
+    static let vHZ: UInt32 = 0x0634
+    static let vISO2022CN: UInt32 = 0x0636
+    static let vBig5: UInt32 = 0x0A03
+    static let vBig5HKSCS: UInt32 = 0x0A05
+    static let vMacCN: UInt32 = 0x0A02
+    static let vMacTW: UInt32 = 0x0A01
+    static let vMacJP: UInt32 = 0x0901
 
     static let all: [FnComicEncoding] = [
         // Unicode
@@ -19,21 +33,21 @@ struct FnComicEncoding: Identifiable, Hashable {
         .init(id: "utf8", title: "utf-8", group: "Unicode", enc: .utf8),
         .init(id: "utf16", title: "utf-16", group: "Unicode", enc: .utf16),
         .init(id: "utf32", title: "utf-32", group: "Unicode", enc: .utf32),
-        .init(id: "utf7", title: "utf-7", group: "Unicode", enc: .utf7),
+        .init(id: "utf7", title: "utf-7", group: "Unicode", enc: cf(vUTF7)),
         .init(id: "utf16be", title: "utf-16be", group: "Unicode", enc: .utf16BigEndian),
         .init(id: "utf16le", title: "utf-16le", group: "Unicode", enc: .utf16LittleEndian),
         .init(id: "utf32be", title: "utf-32be", group: "Unicode", enc: .utf32BigEndian),
         .init(id: "utf32le", title: "utf-32le", group: "Unicode", enc: .utf32LittleEndian),
         // 中文
-        .init(id: "gb2312", title: "gb2312", group: "中文", enc: .gb_18030_2000),
-        .init(id: "gb18030", title: "gb18030", group: "中文", enc: .gb_18030_2000),
-        .init(id: "gbk", title: "GBK 简体中文（DOS）", group: "中文", enc: .gb_18030_2000),
-        .init(id: "big5", title: "big5 繁体中文（DOS）", group: "中文", enc: .big5),
-        .init(id: "hz", title: "hz-gb-2312", group: "中文", enc: .gb_18030_2000),
-        .init(id: "big5hkscs", title: "big5-hkscs", group: "中文", enc: .big5),
-        .init(id: "iso2022cn", title: "iso-2022-cn", group: "中文", enc: .gb_18030_2000),
-        .init(id: "maccn", title: "简体中文（Mac）", group: "中文", enc: .gb_18030_2000),
-        .init(id: "mactw", title: "繁体中文（Mac）", group: "中文", enc: .big5),
+        .init(id: "gb2312", title: "gb2312", group: "中文", enc: cf(vGB2312)),
+        .init(id: "gb18030", title: "gb18030", group: "中文", enc: cf(vGB18030)),
+        .init(id: "gbk", title: "GBK 简体中文（DOS）", group: "中文", enc: cf(vGBK)),
+        .init(id: "big5", title: "big5 繁体中文（DOS）", group: "中文", enc: cf(vBig5)),
+        .init(id: "hz", title: "hz-gb-2312", group: "中文", enc: cf(vHZ)),
+        .init(id: "big5hkscs", title: "big5-hkscs", group: "中文", enc: cf(vBig5HKSCS)),
+        .init(id: "iso2022cn", title: "iso-2022-cn", group: "中文", enc: cf(vISO2022CN)),
+        .init(id: "maccn", title: "简体中文（Mac）", group: "中文", enc: cf(vMacCN)),
+        .init(id: "mactw", title: "繁体中文（Mac）", group: "中文", enc: cf(vMacTW)),
         // 日文
         .init(id: "eucjp", title: "euc-jp", group: "日文", enc: .japaneseEUC),
         .init(id: "sjis", title: "shift_jis", group: "日文", enc: .shiftJIS),
@@ -42,7 +56,7 @@ struct FnComicEncoding: Identifiable, Hashable {
         .init(id: "iso2022jp1", title: "iso-2022-jp-1", group: "日文", enc: .iso2022JP),
         .init(id: "iso2022jp2", title: "iso-2022-jp-2", group: "日文", enc: .iso2022JP),
         .init(id: "nextstep", title: "x-nextstep", group: "日文", enc: .nextstep),
-        .init(id: "macjp", title: "日语（Mac）", group: "日文", enc: .shiftJIS),
+        .init(id: "macjp", title: "日语（Mac）", group: "日文", enc: cf(vMacJP)),
         // 韩文
         .init(id: "euckr", title: "euc-kr", group: "韩文", enc: cf(0x0940)),
         .init(id: "iso2022kr", title: "iso-2022-kr", group: "韩文", enc: cf(0x0A04)),
