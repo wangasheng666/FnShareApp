@@ -254,7 +254,7 @@ final class ComicCoverCrawler: ObservableObject {
     @MainActor
     private func dismissPopup() async {
         for _ in 0..<3 {
-            let js = """
+            let script = """
             (function(){
               var b = document.querySelector('#cancel');
               if (b) { b.click(); return 1; }
@@ -263,7 +263,7 @@ final class ComicCoverCrawler: ObservableObject {
               return 0;
             })()
             """
-            let v = (await js(js) as? NSNumber)?.intValue ?? 0
+            let v = (await js(script) as? NSNumber)?.intValue ?? 0
             if v == 1 { try? await Task.sleep(nanoseconds: 350_000_000) } else { break }
         }
     }
@@ -274,7 +274,7 @@ final class ComicCoverCrawler: ObservableObject {
         _ = await js("window.scrollTo(0,0)")
         try? await Task.sleep(nanoseconds: 200_000_000)
         for _ in 0..<14 {
-            let js = """
+            let script = """
             (function(){
               var el = document.scrollingElement || document.documentElement;
               var before = el.scrollTop;
@@ -283,7 +283,7 @@ final class ComicCoverCrawler: ObservableObject {
               return after > before ? 1 : 0;
             })()
             """
-            let moved = (await js(js) as? NSNumber)?.intValue ?? 0
+            let moved = (await js(script) as? NSNumber)?.intValue ?? 0
             try? await Task.sleep(nanoseconds: 320_000_000)
             if moved == 0 { break }
         }
@@ -363,7 +363,7 @@ final class ComicCoverCrawler: ObservableObject {
                               timeout: 20, on: offscreen)
         guard ok else { return (nil, "图片单独打开后 20 秒还没加载完") }
 
-        let js = """
+        let script = """
         (function(){
           var i = document.images[0];
           if (!i) return 'NOIMG';
@@ -381,7 +381,7 @@ final class ComicCoverCrawler: ObservableObject {
           catch (e) { return 'ERR:' + e.message; }
         })()
         """
-        guard let s = await js(js, on: offscreen) as? String else { return (nil, "网页里没取到数据") }
+        guard let s = await js(script, on: offscreen) as? String else { return (nil, "网页里没取到数据") }
         if s == "NOIMG" { return (nil, "图片页里没有 img 元素") }
         if s == "LOADING" { return (nil, "图片还没解码完") }
         if s.hasPrefix("ERR:") { return (nil, "画布被浏览器拦了（跨域）") }
