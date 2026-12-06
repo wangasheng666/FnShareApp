@@ -83,12 +83,12 @@ final class ComicModel: ObservableObject {
     @Published var needsPassword = false
     @Published var progress: Double = 0
 
-    var archive: FnZipArchive?
+    var archive: FnRemoteZip?
     private var allEntries: [FnZipArchive.Entry] = []
     private(set) var imageEntries: [FnZipArchive.Entry] = []
     var zipPassword: String?
     var cache: [Int: UIImage] = [:]
-    private var tempURL: URL?
+    private var fetching: Set<Int> = []
 
     init(server: ServerConfig, password: String, item: FileItem) {
         self.server = server
@@ -101,26 +101,17 @@ final class ComicModel: ObservableObject {
         if archive == nil {
             loading = true
             error = nil
-            status = "正在下载压缩包…"
-            let dest = FileManager.default.temporaryDirectory
-                .appendingPathComponent("fncomic_\(UUID().uuidString).zip")
-            do {
-                try await SMBStore.shared.downloadChunkedWithRetry(
-                    server: server, password: password, path: item.path, to: dest,
-                    expectedSize: item.size, attempts: 2, perAttemptSeconds: 120,
-                    chunkTimeout: 20) { [weak self] got, total in
-                        guard total > 0 else { return }
-                        let p = Double(got) / Double(total)
-                        Task { @MainActor in self?.progress = p }
-                    }
-            } catch {
-                self.error = "下载失败：\(error.localizedDescription)"
-                self.loading = false
+            status = "正在读取压缩包目录…"
+            guard item.size > 0 else {
+                error = "读不到文件大小，回上一页刷新列表再试"
+                loading = false
                 return
             }
-            tempURL = dest
-            guard let z = FnZipArchive(url: dest) else {
-                self.error = "不是有效的 ZIP：\(item.name)"
+            let z = FnRemoteZip(server: server, password: password, path: item.path, size: item.size)
+            do {
+                try await z.open()
+            } catch {
+                self.error = "打不开压缩包：\(error.localizedDescription)"
                 self.loading = false
                 return
             }
@@ -144,10 +135,10 @@ final class ComicModel: ObservableObject {
             loading = false
             return
         }
-        // 试读第一张，确认密码对不对
+        // 试读第一张，确认密码对不对（只读这一张的几个字节，不下载整包）
         if allEntries.contains(where: { $0.isEncrypted }) {
             let e = imageEntries[0]
-            if (try? z.read(e, password: zipPassword)) == nil {
+            if await fetchEntry(e) == nil {
                 needsPassword = true
                 error = nil
                 cache.removeAll()
@@ -159,6 +150,7 @@ final class ComicModel: ObservableObject {
         needsPassword = false
         error = nil
         loading = false
+        prefetch(0)
     }
 
     func refresh(encoding: FnComicEncoding) {
@@ -180,28 +172,56 @@ final class ComicModel: ObservableObject {
 
     func image(at index: Int) async -> UIImage? {
         if let hit = cache[index] { return hit }
-        guard imageEntries.indices.contains(index), let z = archive else { return nil }
-        let e = imageEntries[index]
-        let pwd = zipPassword
-        let img: UIImage? = await withCheckedContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let data = try? z.read(e, password: pwd)
-                let pic = data.flatMap { UIImage(data: $0) }
-                cont.resume(returning: pic)
-            }
-        }
-        if let img { cache[index] = img }
-        if cache.count > 14 {
-            let keep = Set([index, index - 1, index + 1, index - 2, index + 2, index - 3, index + 3])
-            cache = cache.filter { keep.contains($0.key) }
-        }
+        guard imageEntries.indices.contains(index) else { return nil }
+        let img = await fetchEntry(imageEntries[index])
+        if let img { trimCache(around: index) }
+        prefetch(index)
         return img
     }
 
+    /// 只读这一张图对应的那段压缩数据（外加本地头 30 字节）
+    private func fetchEntry(_ e: FnZipArchive.Entry) async -> UIImage? {
+        guard let z = archive else { return nil }
+        let pwd = zipPassword
+        for attempt in 0..<3 {
+            if let d = try? await z.read(e, password: pwd), let img = UIImage(data: d) {
+                return img
+            }
+            if attempt < 2 { try? await Task.sleep(nanoseconds: 250_000_000) }
+        }
+        return nil
+    }
+
+    /// 预读后面两页，滑过去就基本是现成的
+    private func prefetch(_ i: Int) {
+        for j in [i + 1, i + 2] where imageEntries.indices.contains(j) {
+            if cache[j] != nil || fetching.contains(j) { continue }
+            fetching.insert(j)
+            Task { [weak self] in
+                guard let self else { return }
+                guard let z = self.archive else {
+                    self.fetching.remove(j)
+                    return
+                }
+                let e = self.imageEntries[j]
+                let pwd = self.zipPassword
+                var pic: UIImage?
+                if let d = try? await z.read(e, password: pwd) { pic = UIImage(data: d) }
+                self.fetching.remove(j)
+                if let pic, self.cache[j] == nil { self.cache[j] = pic }
+            }
+        }
+    }
+
+    private func trimCache(around index: Int) {
+        guard cache.count > 14 else { return }
+        let keep = Set([index, index - 1, index + 1, index - 2, index + 2, index - 3, index + 3,
+                        index - 4, index + 4])
+        cache = cache.filter { keep.contains($0.key) }
+    }
+
     func cleanup() {
-        guard let u = tempURL else { return }
-        try? FileManager.default.removeItem(at: u)
-        tempURL = nil
+        cache.removeAll()
     }
 }
 

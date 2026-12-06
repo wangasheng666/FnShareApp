@@ -205,6 +205,168 @@ final class FnZipArchive {
     }
 }
 
+// MARK: - 远程 ZIP（按需从 SMB 读字节，不下载整个压缩包）
+
+/// 打开时只读压缩包末尾的目录；看第几页才去读第几页那几个字节
+final class FnRemoteZip {
+    let server: ServerConfig
+    let password: String
+    let path: String
+    let totalSize: Int64
+    private(set) var entries: [FnZipArchive.Entry] = []
+
+    init(server: ServerConfig, password: String, path: String, size: Int64) {
+        self.server = server
+        self.password = password
+        self.path = path
+        self.totalSize = size
+    }
+
+    private func read(_ offset: Int64, _ length: Int) async throws -> Data {
+        guard offset >= 0, length > 0 else { return Data() }
+        let off = UInt64(offset)
+        let len = min(length, Int(max(0, totalSize - offset)))
+        guard len > 0 else { return Data() }
+        return try await SMBStore.shared.readRange(server: server, password: password,
+                                                   path: path, offset: off, length: len)
+    }
+
+    private func u16(_ d: Data, _ i: Int) -> UInt16 {
+        guard d.count >= i + 2 else { return 0 }
+        return d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: i, as: UInt16.self) }
+    }
+
+    private func u32(_ d: Data, _ i: Int) -> UInt32 {
+        guard d.count >= i + 4 else { return 0 }
+        return d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: i, as: UInt32.self) }
+    }
+
+    private func u64(_ d: Data, _ i: Int) -> UInt64 {
+        guard d.count >= i + 8 else { return 0 }
+        return d.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: i, as: UInt64.self) }
+    }
+
+    private func lastIndex(of pattern: [UInt8], in data: Data) -> Int? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= pattern.count else { return nil }
+        var i = bytes.count - pattern.count
+        while i >= 0 {
+            var ok = true
+            for k in 0..<pattern.count where bytes[i + k] != pattern[k] { ok = false; break }
+            if ok { return i }
+            i -= 1
+        }
+        return nil
+    }
+
+    /// 只读尾巴 + 中央目录，列出压缩包里所有文件
+    func open() async throws {
+        guard totalSize > 22 else { throw FnZipArchive.ZipError.badFormat }
+        let tailLen = Int(min(totalSize, 128 * 1024))
+        let tail = try await read(totalSize - Int64(tailLen), tailLen)
+        guard let eocd = lastIndex(of: [0x50, 0x4B, 0x05, 0x06], in: tail) else {
+            throw FnZipArchive.ZipError.badFormat
+        }
+        let eocdAbs = totalSize - Int64(tailLen) + Int64(eocd)
+        let eocdData = try await read(eocdAbs, 22)
+        var count = Int(u16(eocdData, 10))
+        var cdSize = Int64(u32(eocdData, 12))
+        var cdOffset = Int64(u32(eocdData, 16))
+
+        if count == 0xFFFF || cdSize == 0xFFFFFFFF || cdOffset == 0xFFFFFFFF {
+            if let z64 = try await zip64Info(eocdAbs: eocdAbs) {
+                count = Int(z64.0); cdSize = z64.1; cdOffset = z64.2
+            } else {
+                throw FnZipArchive.ZipError.zip64
+            }
+        }
+        guard count > 0, cdSize > 0, cdOffset >= 0, cdOffset + cdSize <= totalSize else {
+            throw FnZipArchive.ZipError.badFormat
+        }
+
+        let cd = try await read(cdOffset, Int(min(cdSize, 64 * 1024 * 1024)))
+        var i = 0
+        var list: [FnZipArchive.Entry] = []
+        while i + 46 <= cd.count && u32(cd, i) == 0x02014B50 {
+            let flags = u16(cd, i + 8)
+            let method = u16(cd, i + 10)
+            let crc = u32(cd, i + 16)
+            var comp = Int64(u32(cd, i + 20))
+            var uncomp = Int64(u32(cd, i + 24))
+            let nameLen = Int(u16(cd, i + 28))
+            let extraLen = Int(u16(cd, i + 30))
+            let commentLen = Int(u16(cd, i + 32))
+            var local = Int64(u32(cd, i + 42))
+            let nameStart = i + 46
+            guard nameStart + nameLen <= cd.count else { break }
+            let name = [UInt8](cd[nameStart..<(nameStart + nameLen)])
+            let extraStart = nameStart + nameLen
+            if extraStart + extraLen <= cd.count, extraLen > 0 {
+                let extra = cd.subdata(in: extraStart..<(extraStart + extraLen))
+                var e = 0
+                while e + 4 <= extra.count {
+                    let id = u16(extra, e), size = Int(u16(extra, e + 2))
+                    if id == 0x0001 {
+                        var p = e + 4
+                        if uncomp == 0xFFFFFFFF, p + 8 <= extra.count { uncomp = Int64(bitPattern: u64(extra, p)); p += 8 }
+                        if comp == 0xFFFFFFFF, p + 8 <= extra.count { comp = Int64(bitPattern: u64(extra, p)); p += 8 }
+                        if local == 0xFFFFFFFF, p + 8 <= extra.count { local = Int64(bitPattern: u64(extra, p)); p += 8 }
+                    }
+                    e += 4 + size
+                }
+            }
+            list.append(FnZipArchive.Entry(index: list.count, rawName: name, flags: flags, method: method,
+                                           crc: crc, compSize: comp, uncompSize: uncomp, localOffset: local))
+            i = extraStart + extraLen + commentLen
+        }
+        guard !list.isEmpty else { throw FnZipArchive.ZipError.badFormat }
+        entries = list
+    }
+
+    private func zip64Info(eocdAbs: Int64) async throws -> (Int, Int64, Int64)? {
+        let searchLen = Int(min(eocdAbs, 4096))
+        guard searchLen > 0 else { return nil }
+        let d = try await read(eocdAbs - Int64(searchLen), searchLen)
+        guard let z = lastIndex(of: [0x50, 0x4B, 0x06, 0x07], in: d) else { return nil }
+        guard z + 56 <= d.count else { return nil }
+        return (Int(u64(d, z + 32)),
+                Int64(bitPattern: u64(d, z + 40)),
+                Int64(bitPattern: u64(d, z + 48)))
+    }
+
+    /// 只读这一张图需要的字节
+    func read(_ entry: FnZipArchive.Entry, password zipPwd: String?) async throws -> Data {
+        let head = try await read(entry.localOffset, 30)
+        guard u32(head, 0) == 0x04034B50 else { throw FnZipArchive.ZipError.badFormat }
+        let nameLen = Int(u16(head, 26))
+        let extraLen = Int(u16(head, 28))
+        let dataStart = entry.localOffset + 30 + Int64(nameLen + extraLen)
+        guard entry.compSize >= 0, entry.compSize < 2_000_000_000 else {
+            throw FnZipArchive.ZipError.unsupported
+        }
+        var raw = [UInt8](try await read(dataStart, Int(entry.compSize)))
+        guard !raw.isEmpty else { return Data() }
+
+        if entry.isEncrypted {
+            guard let pwd = zipPwd, !pwd.isEmpty else { throw FnZipArchive.ZipError.encrypted }
+            var cipher = FnZipCrypto(password: pwd)
+            guard let checkByte = cipher.decryptHeader(&raw) else { throw FnZipArchive.ZipError.cipher }
+            if entry.flags & 8 == 0 {
+                let expect = UInt8((entry.crc >> 24) & 0xFF)
+                if checkByte != expect { throw FnZipArchive.ZipError.wrongPassword }
+            }
+            cipher.decrypt(&raw, from: 12)
+        }
+
+        switch entry.method {
+        case 0: return Data(raw)
+        case 8: return try FnInflate.run(Data(raw), expected: Int(entry.uncompSize))
+        case 99: throw FnZipArchive.ZipError.cipher
+        default: throw FnZipArchive.ZipError.unsupported
+        }
+    }
+}
+
 // MARK: - 传统 ZipCrypto
 
 struct FnZipCrypto {
