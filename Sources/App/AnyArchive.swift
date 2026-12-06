@@ -11,6 +11,26 @@ import Foundation
 import UnrarKit
 import SWCompression
 
+enum FnArchiveError: LocalizedError {
+    case tooLarge(Int64, Int64)
+    case encryptedArchive(String)
+    case badArchive(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .tooLarge(let size, let cap):
+            let gb = Double(size) / 1_073_741_824
+            let capGB = Double(cap) / 1_048_576
+            let left = gb >= 1 ? String(format: "%.1f GB", gb) : String(format: "%.0f MB", Double(size) / 1_048_576)
+            return "这个包 \(left)，超过 \(Int(capGB)) MB 上限，暂不支持在线读"
+        case .encryptedArchive(let kind):
+            return "这个 \(kind) 包是加密的，当前版本只支持未加密的 \(kind)"
+        case .badArchive(let why):
+            return why
+        }
+    }
+}
+
 enum FnArchiveKind {
     case zip, rar, sevenZip, tar
 
@@ -72,27 +92,32 @@ final class FnAnyArchive {
         case .rar:
             let url = try await prepareLocal(server: server, password: password, path: path,
                                              size: size, kind: kind, trace: trace, progress: progress)
-            let ark: URKArchive
+            // 先按无密码开（大多数 RAR 只是文件加密，目录能读）；不行再用家里记住的密码试一次
+            var opener: URKArchive?
             do {
-                if let pwd = archivePassword, !pwd.isEmpty {
-                    ark = try URKArchive(url: url, password: pwd)
-                } else {
-                    ark = try URKArchive(url: url)
-                }
+                opener = try URKArchive(url: url)
             } catch {
-                trace.add("RAR 打不开：\(error.localizedDescription)")
-                // 头部加密的 RAR 连目录都要密码，这里向界面要密码
-                if (archivePassword ?? "").isEmpty {
-                    throw FnZipArchive.ZipError.encrypted
+                trace.add("RAR 无密码打开失败：\(error.localizedDescription)")
+                if let pwd = archivePassword, !pwd.isEmpty {
+                    opener = try? URKArchive(url: url, password: pwd)
                 }
-                throw FnZipArchive.ZipError.badFormat
             }
-            let infos: [URKFileInfo]
+            guard let ark = opener else {
+                throw FnZipArchive.ZipError.encrypted
+            }
+            var infos: [URKFileInfo] = []
             do {
                 infos = try ark.listFileInfo()
             } catch {
                 trace.add("RAR 列目录失败：\(error.localizedDescription)")
-                throw (archivePassword ?? "").isEmpty ? FnZipArchive.ZipError.encrypted : FnZipArchive.ZipError.wrongPassword
+                if let pwd = archivePassword, !pwd.isEmpty,
+                   let again = try? URKArchive(url: url, password: pwd),
+                   let list = try? again.listFileInfo() {
+                    infos = list
+                    opener = again
+                } else {
+                    throw FnZipArchive.ZipError.encrypted
+                }
             }
             var out: [FnZipArchive.Entry] = []
             for (i, info) in infos.enumerated() where !info.isDirectory {
@@ -101,7 +126,7 @@ final class FnAnyArchive {
             }
             trace.add("RAR 列出 \(out.count) 个条目（\(kind.title)）")
             let a = FnAnyArchive(kind: .rar, entries: out, trace: trace)
-            a.rar = ark
+            a.rar = opener ?? ark
             a.rarInfos = infos
             return a
 
@@ -114,7 +139,11 @@ final class FnAnyArchive {
                 list = try SevenZipContainer.open(container: data)
             } catch {
                 trace.add("7Z 解析失败：\(error.localizedDescription)")
-                throw FnZipArchive.ZipError.unsupported
+                let m = error.localizedDescription.lowercased()
+                if m.contains("encrypt") || m.contains("password") || m.contains("aes") {
+                    throw FnArchiveError.encryptedArchive("7Z")
+                }
+                throw FnArchiveError.badArchive("这个 7Z 包读不出来：\(error.localizedDescription)")
             }
             var out: [FnZipArchive.Entry] = []
             for (i, e) in list.enumerated() where e.info.type != .directory {
@@ -136,7 +165,7 @@ final class FnAnyArchive {
                 list = try TarContainer.open(container: data)
             } catch {
                 trace.add("TAR 解析失败：\(error.localizedDescription)")
-                throw FnZipArchive.ZipError.unsupported
+                throw FnArchiveError.badArchive("这个 TAR 包读不出来：\(error.localizedDescription)")
             }
             var out: [FnZipArchive.Entry] = []
             for (i, e) in list.enumerated() where e.info.type != .directory {
@@ -169,12 +198,12 @@ final class FnAnyArchive {
         let cap: Int64
         switch kind {
         case .rar: cap = 1_600 * 1024 * 1024
-        case .sevenZip: cap = 600 * 1024 * 1024
+        case .sevenZip: cap = 400 * 1024 * 1024
         default: cap = 900 * 1024 * 1024
         }
         guard size > 0 else { throw FnZipArchive.ZipError.shortData(0, 1) }
         guard size <= cap else {
-            throw FnZipArchive.ZipError.unsupported
+            throw FnArchiveError.tooLarge(size, cap)
         }
         let dir = cacheDir(share: server.share)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
