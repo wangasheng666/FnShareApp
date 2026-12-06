@@ -1770,11 +1770,11 @@ struct BrowseView: View {
         renameTarget = nil
         guard !name.isEmpty, name != item.name else { return }
         do {
-            try await SMBStore.shared.rename(server: server, password: pwd,
-                                             from: item.path, to: FnUtils.join(currentPath, name))
+            try await SMBStore.shared.renameRobust(server: server, password: pwd,
+                                                   from: item.path, to: destPath(item, name))
             model.toast("已重命名为 \(name)")
             await load()
-        } catch { model.toast("重命名失败：\(error.localizedDescription)") }
+        } catch { model.toast("重命名失败：\(SMBStore.shared.lastRenameError.isEmpty ? error.localizedDescription : SMBStore.shared.lastRenameError)") }
     }
 
     // MARK: 去除字符（粘贴字符集 + 选范围，批量剔除文件名里的字符）
@@ -1806,6 +1806,12 @@ struct BrowseView: View {
         return keys
     }
 
+    /// 目标路径一律按「这个文件自己所在的目录 + 新名字」拼，不依赖界面上记的 currentPath
+    private func destPath(_ item: FileItem, _ newName: String) -> String {
+        let parent = (item.path as NSString).deletingLastPathComponent
+        return FnUtils.join(parent.isEmpty ? currentPath : parent, newName)
+    }
+
     private func doStrip(_ raw: String, scope: FnStripScope) async {
         guard let server else { return }
         let keys = BrowseView.stripKeySet(raw)
@@ -1832,15 +1838,19 @@ struct BrowseView: View {
                 i += 1
             }
             do {
-                try await SMBStore.shared.rename(server: server, password: pwd,
-                                                 from: it.path, to: FnUtils.join(currentPath, newName))
+                try await SMBStore.shared.renameRobust(server: server, password: pwd,
+                                                       from: it.path, to: destPath(it, newName))
                 taken.insert(newName.lowercased())
                 ok += 1
             } catch { failed += 1 }
         }
         var msg = "已剔除字符 \(ok) 项"
         if skipped > 0 { msg += "，本就不含 \(skipped) 项" }
-        if failed > 0 { msg += "，失败 \(failed) 项" }
+        if failed > 0 {
+            msg += "，失败 \(failed) 项"
+            let e = SMBStore.shared.lastRenameError
+            if !e.isEmpty { msg += "（\(e)）" }
+        }
         model.toast(msg)
         selected.removeAll()
         selectMode = false
@@ -1904,8 +1914,8 @@ struct BrowseView: View {
             let newName = bracketName(it.name)
             guard newName != it.name else { continue }
             do {
-                try await SMBStore.shared.rename(server: server, password: pwd,
-                                                 from: it.path, to: FnUtils.join(currentPath, newName))
+                try await SMBStore.shared.renameRobust(server: server, password: pwd,
+                                                       from: it.path, to: destPath(it, newName))
                 ok += 1
             } catch { }
         }

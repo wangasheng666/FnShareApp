@@ -538,6 +538,42 @@ actor SMBStore {
         try await c.moveItem(atPath: from, toPath: to)
     }
 
+    /// 最近一次改名失败的具体报错（界面直接显示，不再只报「失败 N 项」）
+    private(set) var lastRenameError: String = ""
+
+    /// 改名（稳）：先走 SMB2 原生 rename；
+    /// 飞牛的 samba 会拒掉 libsmb2 发的 rename（回 0xc0000034），这时退「服务端复制 + 删源」：
+    /// 复制走 COPYCHUNK 在 NAS 自己内部拷，不下载不上传；拷完先确认新文件真的在，才删旧文件。
+    func renameRobust(server: ServerConfig, password: String, from: String, to: String) async throws {
+        let c = try await client(server, password: password)
+        do {
+            try await c.moveItem(atPath: from, toPath: to)
+            lastRenameError = ""
+            return
+        } catch {
+            lastRenameError = "原生改名: " + (error as NSError).localizedDescription
+        }
+
+        var one: SMB2Manager?
+        do {
+            let m = try await makeManager(server, password: password, timeout: 25)
+            one = m
+            try await m.copyItem(atPath: from, toPath: to, recursive: false, progress: nil)
+            guard (try? await m.attributesOfItem(atPath: to)) != nil else {
+                throw SMBError.notFound(to)
+            }
+            try await m.removeItem(atPath: from)
+            // 这条一次性连接只挪进隔离区保活，绝不析构（避免 SIGBUS）
+            quarantined.append(m)
+            quarantinedTotal += 1
+            lastRenameError = ""
+        } catch let e {
+            if let m = one { quarantined.append(m); quarantinedTotal += 1 }
+            lastRenameError += " / 复制改名: " + (e as NSError).localizedDescription
+            throw e
+        }
+    }
+
     func move(server: ServerConfig, password: String, from: String, to: String) async throws {
         let c = try await client(server, password: password)
         do {
