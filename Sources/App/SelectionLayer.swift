@@ -68,6 +68,7 @@ struct FnSelectionLayer: UIViewRepresentable {
         private var marquee = false
         private var lastPoint = CGPoint.zero
         private var lastY: CGFloat = 0
+        private var lastMoveTime = Date.distantPast
         private var scrollTimer: Timer?
         private var reapplyScheduled = false
 
@@ -99,6 +100,7 @@ struct FnSelectionLayer: UIViewRepresentable {
                 marquee = true
                 lastPoint = windowPoint(g)
                 lastY = lastPoint.y
+                lastMoveTime = Date()
                 parent.onBegin(lastPoint)
                 startEdgeTimer()
             case .changed:
@@ -107,17 +109,17 @@ struct FnSelectionLayer: UIViewRepresentable {
                 let dy = pt.y - lastY
                 lastY = pt.y
                 lastPoint = pt
-                // 先跟手滚：手指往上滑页面就往上走，往下滑就往下走（和普通浏览一样 1:1 跟手）
-                var moved = false
-                if abs(dy) > 0.5 {
-                    moved = scrollBy(-dy)
+                lastMoveTime = Date()
+                // 跟手滚：手指往上滑页面就往上走，往下滑就往下走，1:1 不多不少。
+                // 这里绝不能再叠边缘自动滚动，否则手指往上滑的同时边缘往回推，
+                // 两个方向对着顶，看着就是「卡住 + 方向反了」
+                if abs(dy) > 0.3 {
+                    _ = scrollBy(-dy)
                 }
-                // 手指停在上下边缘不动时，再慢慢继续滚
-                if autoScroll(lastPoint) { moved = true }
                 parent.onMove(lastPoint)
                 // 页面刚滚过，卡片位置要下一帧才更新：等布局落定再补一次框选，
                 // 否则滚进来的卡片要等手指再动一下才会被勾上
-                if moved { reapplySoon() }
+                if abs(dy) > 0.3 { reapplySoon() }
             case .ended, .cancelled, .failed:
                 if marquee {
                     marquee = false
@@ -145,6 +147,9 @@ struct FnSelectionLayer: UIViewRepresentable {
             guard scrollTimer == nil else { return }
             scrollTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
                 guard let self, self.marquee else { return }
+                // 手指还在动的时候，页面完全由手指带；只有手指停在边缘不动超过 0.15 秒，
+                // 才由这里慢慢继续滚，避免两边同时推页面造成卡顿和方向打架
+                guard Date().timeIntervalSince(self.lastMoveTime) > 0.15 else { return }
                 if self.autoScroll(self.lastPoint) {
                     self.parent.onMove(self.lastPoint)
                     self.reapplySoon()
