@@ -96,6 +96,8 @@ struct BrowseView: View {
     @State private var comicTarget: FileItem?
     /// 裁剪：只处理一张选中的图片
     @State private var cropTarget: FileItem?
+    /// 拉伸：只处理一张选中的图片
+    @State private var stretchTarget: FileItem?
     /// 上次用的字符集，下次打开自动带回来
     @AppStorage("fn.stripChars") private var stripChars = ""
     @State private var showBracketConfirm = false
@@ -424,6 +426,13 @@ struct BrowseView: View {
                 Task { await load() }
             }
         }
+        .sheet(item: $stretchTarget) { item in
+            StretchSheet(server: server!,
+                         password: server.map { model.password(for: $0) } ?? "",
+                         item: item) { _, _ in
+                Task { await load() }
+            }
+        }
         .fullScreenCover(item: $comicTarget) { item in
             ComicReaderView(server: server!,
                             password: server.map { model.password(for: $0) } ?? "",
@@ -637,6 +646,10 @@ struct BrowseView: View {
         // 裁剪图片：选中一张图片后点这里，进裁剪界面，保存直接覆盖服务器上那张图
         items.append(FnMenuItem(title: "裁剪图片", style: .white, disabled: cropCandidate == nil) {
             cropTarget = cropCandidate
+        })
+        // 拉伸图片：拖四条边把画面拉宽拉长，保存覆盖原图
+        items.append(FnMenuItem(title: "拉伸图片", style: .white, disabled: cropCandidate == nil) {
+            stretchTarget = cropCandidate
         })
         // 漫画模式：打开后点文件夹里的 .zip 就是看漫画
         items.append(FnMenuItem(title: comicMode ? "漫画模式 ✓" : "漫画模式",
