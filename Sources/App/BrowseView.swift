@@ -86,6 +86,10 @@ struct BrowseView: View {
     @State private var promptPlaceholder = ""
     @State private var promptSeed = ""
     @State private var removeText = ""
+    /// 去除字符面板（可粘贴字符集 + 选范围）
+    @State private var showStrip = false
+    /// 上次用的字符集，下次打开自动带回来
+    @AppStorage("fn.stripChars") private var stripChars = ""
     @State private var showBracketConfirm = false
     @State private var showDeleteAllConfirm = false
     @State private var deleteTarget: FileItem?
@@ -391,6 +395,18 @@ struct BrowseView: View {
             .presentationDetents([.height(300)])
             .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $showStrip) {
+            FnStripSheet(seed: stripChars,
+                         initialScope: selected.isEmpty ? .all : .selected,
+                         counts: stripCounts,
+                         canUseSelection: !selected.isEmpty) { text, scope in
+                stripChars = text
+                showStrip = false
+                Task { await doStrip(text, scope: scope) }
+            }
+            .presentationDetents([.height(470)])
+            .presentationDragIndicator(.visible)
+        }
         .confirmationDialog(bracketPreviewText, isPresented: $showBracketConfirm, titleVisibility: .visible) {
             Button("确认改名（\(bracketTargets.count) 项）") { Task { await doBracket() } }
             Button("取消", role: .cancel) {}
@@ -510,13 +526,10 @@ struct BrowseView: View {
         items.append(FnMenuItem(title: "全部删除", style: .white, disabled: selected.isEmpty) {
             showDeleteAllConfirm = true
         })
-        items.append(FnMenuItem(title: "去除", style: .white, disabled: selected.isEmpty) {
+        items.append(FnMenuItem(title: "去除", style: .white, disabled: all.isEmpty) {
             removeText = ""
             promptMode = .remove
-            promptTitle = "去除文字（\(selected.count) 项）"
-            promptPlaceholder = "要去掉的文字（留空＝去掉所有数字）"
-            promptSeed = ""
-            showPrompt = true
+            showStrip = true
         })
         items.append(FnMenuItem(title: "添加[]", style: .white, disabled: selected.isEmpty) {
             showBracketConfirm = true
@@ -1764,6 +1777,76 @@ struct BrowseView: View {
         } catch { model.toast("重命名失败：\(error.localizedDescription)") }
     }
 
+    // MARK: 去除字符（粘贴字符集 + 选范围，批量剔除文件名里的字符）
+
+    /// 按范围取要处理的文件（只改文件，文件夹不动）
+    private func stripTargets(_ scope: FnStripScope) -> [FileItem] {
+        let files = all.filter { !$0.isDirectory }
+        switch scope {
+        case .selected: return files.filter { selected.contains($0.path) }
+        case .video: return files.filter { $0.isVideo }
+        case .image: return files.filter { $0.isImage }
+        case .all: return files
+        }
+    }
+
+    private var stripCounts: [FnStripScope: Int] {
+        var d: [FnStripScope: Int] = [:]
+        for s in FnStripScope.allCases { d[s] = stripTargets(s).count }
+        return d
+    }
+
+    /// 把粘贴进来的一整串字符逐个剔掉（空格、换行、逗号只当分隔符，不算要删的字符）
+    static func stripKeySet(_ raw: String) -> Set<Character> {
+        var keys = Set<Character>()
+        for ch in raw {
+            if ch == " " || ch == "\n" || ch == "\r" || ch == "\t" || ch == "," || ch == "，" { continue }
+            keys.insert(ch)
+        }
+        return keys
+    }
+
+    private func doStrip(_ raw: String, scope: FnStripScope) async {
+        guard let server else { return }
+        let keys = BrowseView.stripKeySet(raw)
+        guard !keys.isEmpty else { model.toast("先粘贴要去掉的字符"); return }
+        let targets = stripTargets(scope)
+        guard !targets.isEmpty else { model.toast("这个范围里没有可改名的文件"); return }
+
+        // 目录里已有的名字（防撞名）；本次要改的这些旧名先摘出去
+        var taken = Set(all.map { $0.name.lowercased() })
+        for it in targets { taken.remove(it.name.lowercased()) }
+
+        var ok = 0, failed = 0, skipped = 0
+        for it in targets {
+            let ext = (it.name as NSString).pathExtension
+            let base0 = ext.isEmpty ? it.name : String(it.name.dropLast(ext.count + 1))
+            let stripped = String(base0.filter { !keys.contains($0) })
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if stripped.isEmpty { failed += 1; continue }
+            if stripped == base0 { skipped += 1; continue }
+            var newName = ext.isEmpty ? stripped : stripped + "." + ext
+            var i = 2
+            while taken.contains(newName.lowercased()) {
+                newName = (ext.isEmpty ? "\(stripped)(\(i))" : "\(stripped)(\(i)).\(ext)")
+                i += 1
+            }
+            do {
+                try await SMBStore.shared.rename(server: server, password: pwd,
+                                                 from: it.path, to: FnUtils.join(currentPath, newName))
+                taken.insert(newName.lowercased())
+                ok += 1
+            } catch { failed += 1 }
+        }
+        var msg = "已剔除字符 \(ok) 项"
+        if skipped > 0 { msg += "，本就不含 \(skipped) 项" }
+        if failed > 0 { msg += "，失败 \(failed) 项" }
+        model.toast(msg)
+        selected.removeAll()
+        selectMode = false
+        await load()
+    }
+
     private func doRemoveText(_ raw: String) async {
         guard let server else { return }
         let keys = raw.split(whereSeparator: { $0 == " " || $0 == "，" || $0 == "," || $0 == "\n" })
@@ -2270,6 +2353,171 @@ extension UIImage {
 // 白卡片 + 明确的深色字 + 打开就聚焦，输入过程中不会再被外层刷新打断。
 
 enum FnPromptMode { case rename, remove }
+
+/// 去除字符的作用范围
+enum FnStripScope: String, CaseIterable, Identifiable {
+    case selected, video, image, all
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .selected: return "选中项"
+        case .video: return "视频"
+        case .image: return "图片"
+        case .all: return "全部文件"
+        }
+    }
+}
+
+/// 去除字符面板：上面粘贴要去掉的字符，下面选范围（视频 / 图片 / 全部 / 选中项），点确定就改
+struct FnStripSheet: View {
+    let seed: String
+    let initialScope: FnStripScope
+    let counts: [FnStripScope: Int]
+    let canUseSelection: Bool
+    let onCommit: (String, FnStripScope) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String
+    @State private var scope: FnStripScope
+    @FocusState private var focused: Bool
+
+    init(seed: String, initialScope: FnStripScope, counts: [FnStripScope: Int],
+         canUseSelection: Bool, onCommit: @escaping (String, FnStripScope) -> Void) {
+        self.seed = seed
+        self.initialScope = initialScope
+        self.counts = counts
+        self.canUseSelection = canUseSelection
+        self.onCommit = onCommit
+        _text = State(initialValue: seed)
+        _scope = State(initialValue: initialScope)
+    }
+
+    private var keyCount: Int {
+        BrowseView.stripKeySet(text).count
+    }
+
+    private var targetCount: Int { counts[scope] ?? 0 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("去除字符")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.primary)
+
+            // 粘贴区：一整串字符直接贴进来就行，空格/换行/逗号会被忽略
+            ZStack(alignment: .topLeading) {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(UIColor.secondarySystemBackground))
+                if text.isEmpty {
+                    Text("把要去掉的字符粘贴到这里")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 16)
+                }
+                TextEditor(text: $text)
+                    .font(.system(size: 15))
+                    .foregroundStyle(Color(UIColor.label))
+                    .tint(FnColor.blue)
+                    .scrollContentBackground(.hidden)
+                    .background(Color.clear)
+                    .autocorrectionDisabled(true)
+                    .textInputAutocapitalization(.never)
+                    .focused($focused)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 8)
+            }
+            .frame(height: 116)
+
+            HStack(spacing: 10) {
+                Button {
+                    if let s = UIPasteboard.general.string, !s.isEmpty { text = s }
+                } label: {
+                    Text("粘贴")
+                        .font(.system(size: 14, weight: .medium))
+                        .padding(.horizontal, 14)
+                        .frame(height: 34)
+                        .background(FnColor.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .foregroundStyle(FnColor.blue)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    text = ""
+                } label: {
+                    Text("清空")
+                        .font(.system(size: 14))
+                        .padding(.horizontal, 14)
+                        .frame(height: 34)
+                        .background(Color(UIColor.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .foregroundStyle(Color(UIColor.label))
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 0)
+
+                Text("共 \(keyCount) 个字符")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+
+            // 范围
+            Picker("范围", selection: $scope) {
+                ForEach(FnStripScope.allCases) { s in
+                    Text("\(s.title)(\(counts[s] ?? 0))")
+                        .tag(s)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(false)
+
+            Text("只改文件名，扩展名不动；文件夹不处理。名字里没有这些字符的会自动跳过。")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("将处理 \(targetCount) 项")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(targetCount > 0 ? FnColor.blue : Color.secondary)
+
+            HStack(spacing: 10) {
+                Button {
+                    dismiss()
+                } label: {
+                    Text("取消")
+                        .font(.system(size: 16))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(Color(UIColor.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(Color(UIColor.label))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    onCommit(text, scope)
+                    dismiss()
+                } label: {
+                    Text("确定")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background((keyCount == 0 || targetCount == 0) ? FnColor.blue.opacity(0.4) : FnColor.blue,
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .disabled(keyCount == 0 || targetCount == 0)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(20)
+        .onAppear {
+            if text.isEmpty { text = seed }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { focused = true }
+        }
+    }
+}
 
 struct FnPromptSheet: View {
     let title: String
