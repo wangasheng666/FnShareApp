@@ -67,7 +67,9 @@ struct FnSelectionLayer: UIViewRepresentable {
         weak var host: HostView?
         private var marquee = false
         private var lastPoint = CGPoint.zero
+        private var lastY: CGFloat = 0
         private var scrollTimer: Timer?
+        private var reapplyScheduled = false
 
         init(_ p: FnSelectionLayer) { parent = p }
 
@@ -96,13 +98,26 @@ struct FnSelectionLayer: UIViewRepresentable {
             case .began:
                 marquee = true
                 lastPoint = windowPoint(g)
+                lastY = lastPoint.y
                 parent.onBegin(lastPoint)
                 startEdgeTimer()
             case .changed:
                 guard marquee else { return }
-                lastPoint = windowPoint(g)
+                let pt = windowPoint(g)
+                let dy = pt.y - lastY
+                lastY = pt.y
+                lastPoint = pt
+                // 先跟手滚：手指往上滑页面就往上走，往下滑就往下走（和普通浏览一样 1:1 跟手）
+                var moved = false
+                if abs(dy) > 0.5 {
+                    moved = scrollBy(-dy)
+                }
+                // 手指停在上下边缘不动时，再慢慢继续滚
+                if autoScroll(lastPoint) { moved = true }
                 parent.onMove(lastPoint)
-                _ = autoScroll(lastPoint)
+                // 页面刚滚过，卡片位置要下一帧才更新：等布局落定再补一次框选，
+                // 否则滚进来的卡片要等手指再动一下才会被勾上
+                if moved { reapplySoon() }
             case .ended, .cancelled, .failed:
                 if marquee {
                     marquee = false
@@ -114,12 +129,25 @@ struct FnSelectionLayer: UIViewRepresentable {
             }
         }
 
+        /// 合并多次滚动触发的补选，最多每 30ms 一次，避免高频重写整片状态
+        private func reapplySoon() {
+            guard !reapplyScheduled else { return }
+            reapplyScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+                guard let self else { return }
+                self.reapplyScheduled = false
+                guard self.marquee else { return }
+                self.parent.onMove(self.lastPoint)
+            }
+        }
+
         private func startEdgeTimer() {
             guard scrollTimer == nil else { return }
             scrollTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
                 guard let self, self.marquee else { return }
                 if self.autoScroll(self.lastPoint) {
                     self.parent.onMove(self.lastPoint)
+                    self.reapplySoon()
                 }
             }
         }
@@ -130,6 +158,20 @@ struct FnSelectionLayer: UIViewRepresentable {
         }
 
         @discardableResult
+        private func scrollBy(_ delta: CGFloat) -> Bool {
+            guard let sv = host?.scrollView else { return false }
+            let h = sv.bounds.height
+            let minY = -sv.adjustedContentInset.top
+            let maxY = max(sv.contentSize.height + sv.adjustedContentInset.bottom - h, minY)
+            let y = min(max(sv.contentOffset.y + delta, minY), maxY)
+            if abs(y - sv.contentOffset.y) < 0.01 { return false }
+            UIView.performWithoutAnimation {
+                sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: y), animated: false)
+            }
+            return true
+        }
+
+        @discardableResult
         private func autoScroll(_ windowPoint: CGPoint) -> Bool {
             guard let sv = host?.scrollView else { return false }
             let p = sv.convert(windowPoint, from: nil)
@@ -137,23 +179,16 @@ struct FnSelectionLayer: UIViewRepresentable {
             let edge: CGFloat = 120
             var delta: CGFloat = 0
             if p.y < edge {
-                // 往上顶：越靠近上边缘滚得越快（最快 26pt/帧）
-                let depth = (edge - p.y) / edge
-                delta = -max(6, 26 * depth)
+                // 往上顶：越靠近上边缘滚得越快（最快 8pt/帧，约 480pt/秒，不再一下甩到底）
+                let depth = min(1, max(0, (edge - p.y) / edge))
+                delta = -max(3, 8 * depth)
             } else if p.y > h - edge {
-                let depth = (p.y - (h - edge)) / edge
-                delta = max(6, 26 * depth)
+                let depth = min(1, max(0, (p.y - (h - edge)) / edge))
+                delta = max(3, 8 * depth)
             } else {
                 return false
             }
-            var offset = sv.contentOffset
-            let minY = -sv.adjustedContentInset.top
-            let maxY = max(sv.contentSize.height + sv.adjustedContentInset.bottom - h, minY)
-            let target = min(max(offset.y + delta, minY), maxY)
-            if abs(target - offset.y) < 0.5 { return false }
-            offset.y = target
-            UIView.performWithoutAnimation { sv.setContentOffset(offset, animated: false) }
-            return true
+            return scrollBy(delta)
         }
 
         func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool { true }
