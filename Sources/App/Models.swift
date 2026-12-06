@@ -35,8 +35,8 @@ struct FileItem: Identifiable, Hashable {
     var isText: Bool { MediaKind.isText(fileExtension) }
     /// 快捷方式类（url / lnk）：点卡片复制链接
     var isShortcut: Bool { MediaKind.isShortcut(fileExtension) }
-    /// 压缩包（漫画模式里点它进漫画阅读器）
-    var isZip: Bool { fileExtension == "zip" }
+    /// 压缩包（漫画模式里点它进漫画阅读器）：zip / cbz / rar / cbr / 7z / cb7 / tar / cbt 都算
+    var isZip: Bool { MediaKind.isArchive(fileExtension) }
     /// 需要像视频那样加载封面（视频 / txt / url / lnk）
     var usesVideoCover: Bool { isVideo || isText || isShortcut }
     var isFolderCover: Bool { MediaKind.isCoverName(name) }
@@ -49,7 +49,11 @@ enum MediaKind {
         "rmvb", "rm", "flv", "wmv", "mpg", "mpeg", "3gp", "ogv", "divx", "vob", "iso"
     ]
     static let imageExtensions: Set<String> = [
-        "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "avif", "tiff"
+        "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "avif", "tiff", "tif"
+    ]
+    /// 压缩包（漫画阅读器 / 封面按同名图找）
+    static let archiveExtensions: Set<String> = [
+        "zip", "cbz", "rar", "cbr", "7z", "cb7", "tar", "cbt"
     ]
     static let coverNames: Set<String> = [
         "封面.jpg", "封面.jpeg", "封面.png", "封面.webp",
@@ -63,6 +67,7 @@ enum MediaKind {
 
     static func isVideo(_ ext: String) -> Bool { videoExtensions.contains(ext.lowercased()) }
     static func isImage(_ ext: String) -> Bool { imageExtensions.contains(ext.lowercased()) }
+    static func isArchive(_ ext: String) -> Bool { archiveExtensions.contains(ext.lowercased()) }
     static func isText(_ ext: String) -> Bool { textExtensions.contains(ext.lowercased()) }
     static func isShortcut(_ ext: String) -> Bool { shortcutExtensions.contains(ext.lowercased()) }
     static func isCoverName(_ name: String) -> Bool { coverNames.contains(name.lowercased()) }

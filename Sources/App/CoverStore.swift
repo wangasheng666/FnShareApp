@@ -202,26 +202,39 @@ final class CoverStore {
         return nil
     }
 
-    /// 视频卡片：找同目录「图片」文件夹里与视频同名的图片（格式不限）
-    func videoCover(server: ServerConfig, password: String, videoPath: String, nameKey: String) async -> UIImage? {
+    /// 视频 / 压缩包共用：找同目录「图片」文件夹里与文件同名的图片（扩展名不限）
+    /// 只认名字（去扩展名、大小写/全半角不敏感），绝不解析文件内容
+    func sameNameCover(server: ServerConfig, password: String, filePath: String, nameKey: String) async -> UIImage? {
         if let hit = ImageCache.shared.image(for: nameKey) { return hit }
         if isMiss(nameKey) { return nil }
-        let dir = FnUtils.parentPath(videoPath)
-        let base = ((FnUtils.fileName(videoPath) as NSString).deletingPathExtension)
-        let framesDir = videoPath.contains("/图片/") ? dir : FnUtils.join(dir, "图片")
+        let dir = FnUtils.parentPath(filePath)
+        let base = ((FnUtils.fileName(filePath) as NSString).deletingPathExtension)
+        let framesDir = filePath.contains("/图片/") ? dir : FnUtils.join(dir, "图片")
 
-        // 先本地镜像
-        for ext in ["jpg", "jpeg", "png", "webp", "bmp", "heic"] {
-            let p = FnUtils.join(framesDir, base + "." + ext)
-            if let local = localImage(share: server.share, path: p) {
-                ImageCache.shared.store(local, for: nameKey)
-                return local
+        func norm(_ s: String) -> String {
+            (s as NSString).deletingPathExtension
+                .precomposedStringWithCanonicalMapping
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+        }
+        let target = norm(base)
+
+        // 1) 本地镜像：列一次目录按名字比，不再靠猜扩展名（大小写 / 全半角都认）
+        let localNames = (try? fm.contentsOfDirectory(atPath: localURL(share: server.share, path: framesDir).path)) ?? []
+        if let hitName = localNames.first(where: { n in
+            !n.hasPrefix(".") && MediaKind.isImage((n as NSString).pathExtension) && norm(n) == target
+        }) {
+            let p = FnUtils.join(framesDir, hitName)
+            if let img = localImage(share: server.share, path: p) {
+                ImageCache.shared.store(img, for: nameKey)
+                return img
             }
         }
-        // 再问 SMB：列一次「图片」目录，按名字匹配（不区分扩展名）
+
+        // 2) 再问 SMB：整页共用一次「图片」目录列举结果（25 秒缓存）
         if let list = await cachedList(server: server, password: password, path: framesDir) {
             let hit = list.first { it in
-                !it.isDirectory && ((it.name as NSString).deletingPathExtension).caseInsensitiveCompare(base) == .orderedSame
+                !it.isDirectory && MediaKind.isImage(it.fileExtension) && norm(it.name) == target
             }
             if let hit,
                let data = try? await SMBStore.shared.readData(server: server, password: password, path: hit.path, maxSize: 12 * 1024 * 1024),
@@ -231,55 +244,21 @@ final class CoverStore {
                 return img
             }
         }
-        // 严格只认「同目录 图片/ 里与视频同名的图」：找不到就返回 nil，
-        // 让卡片显示灰色播放框占位图（不再拿本目录 封面.jpg 或别的图顶替）
+        // 严格只认「同目录 图片/ 里与文件同名的图」：找不到就 nil，
+        // 卡片显示灰色占位（不拿本目录 封面.jpg 顶替，也不从别处借图）
         noteMiss(nameKey)
         return nil
     }
 
-    /// 压缩包卡片：拿包内第一张图当封面，走和视频封面同一套缓存与占位逻辑
+    /// 视频卡片
+    func videoCover(server: ServerConfig, password: String, videoPath: String, nameKey: String) async -> UIImage? {
+        await sameNameCover(server: server, password: password, filePath: videoPath, nameKey: nameKey)
+    }
+
+    /// 压缩包卡片（zip/cbz/rar/cbr/7z/cb7/tar/cbt）：和视频完全同一套，只按同名图找
     func zipCover(server: ServerConfig, password: String, zipPath: String, size: Int64, nameKey: String) async -> UIImage? {
-        if let hit = ImageCache.shared.image(for: nameKey) { return hit }
-        if isMiss(nameKey) { return nil }
-        // 本地镜像（保存过就直接用）
-        if let local = localImage(share: server.share, path: zipPath) {
-            ImageCache.shared.store(local, for: nameKey)
-            return local
-        }
-        guard size > 1024 else { noteMiss(nameKey); return nil }
-
-        let z = FnRemoteZip(server: server, password: password, path: zipPath, size: size)
-        do {
-            try await z.open()
-        } catch {
-            noteMiss(nameKey)
-            return nil
-        }
-        let imgs = z.entries.filter { e in
-            guard !e.isDirectory else { return false }
-            let n = String(decoding: e.rawName, as: UTF8.self).lowercased()
-            let ext = (n as NSString).pathExtension
-            return MediaKind.isImage(ext) && !n.hasPrefix("__macosx") && !n.contains("/._")
-        }.sorted { String(decoding: $0.rawName, as: UTF8.self) < String(decoding: $1.rawName, as: UTF8.self) }
-        guard let first = imgs.first else { noteMiss(nameKey); return nil }
-
-        // 加密包要看有没有存过密码；没密码就先不给封面，等用户在阅读器里解锁
-        let pwd = FnZipPassword.stored(zipPath)
-        if first.isEncrypted, (pwd ?? "").isEmpty { return nil }
-        guard let data = try? await z.read(first, password: pwd), data.count < 24 * 1024 * 1024 else {
-            noteMiss(nameKey)
-            return nil
-        }
-        guard let img = FnImageCodec.decode(data, maxPixel: 720, enhance: FnEnhance()) else {
-            noteMiss(nameKey)
-            return nil
-        }
-        // 只留小图当封面，别把整页原图塞进缓存目录
-        if let jpeg = img.jpegData(compressionQuality: 0.82) {
-            _ = save(jpeg, share: server.share, path: zipPath)
-        }
-        ImageCache.shared.store(img, for: nameKey)
-        return img
+        _ = size
+        return await sameNameCover(server: server, password: password, filePath: zipPath, nameKey: nameKey)
     }
 
     /// 普通图片：优先本地
