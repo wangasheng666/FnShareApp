@@ -181,6 +181,29 @@ final class CoverStore {
 
     // MARK: - 封面解析
 
+    /// 列出某个本地镜像目录下的所有子目录（相对共享根的路径，不含自身）
+    func listLocalDirs(share: String, subPath: String) -> [String] {
+        let base = localURL(share: share, path: subPath)
+        var out: [String] = []
+        guard let en = fm.enumerator(at: base, includingPropertiesForKeys: [.isDirectoryKey],
+                                     options: [.skipsHiddenFiles]) else { return out }
+        for case let url as URL in en {
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            if !isDir { continue }
+            out.append(relPath(share: share, url: url))
+        }
+        return out
+    }
+
+    /// 本地 URL -> 相对共享根的路径（/F/隐私2/漫画/xxx）
+    private func relPath(share: String, url: URL) -> String {
+        let rootPrefix = localURL(share: share, path: "/").path
+        let full = url.path
+        var rel = full.hasPrefix(rootPrefix) ? String(full.dropFirst(rootPrefix.count)) : full
+        if !rel.hasPrefix("/") { rel = "/" + rel }
+        return rel
+    }
+
     /// 文件夹卡片：按网页优先级找封面文件
     func folderCover(server: ServerConfig, password: String, folderPath: String, nameKey: String) async -> UIImage? {
         if let hit = ImageCache.shared.image(for: nameKey) { return hit }

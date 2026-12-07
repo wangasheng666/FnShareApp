@@ -1808,6 +1808,8 @@ struct BrowseView: View {
             do {
                 if it.isDirectory {
                     try await SMBStore.shared.removeTree(server: server, password: pwd, path: it.path)
+                    // 文件夹删掉了，手机里的备份镜像也要整棵删掉（含里面的 图片/）
+                    CoverStore.shared.remove(share: server.share, path: it.path)
                 } else {
                     try await SMBStore.shared.removeRobust(server: server, password: pwd, path: it.path)
                     CoverStore.shared.remove(share: server.share, path: it.path)
@@ -1841,6 +1843,8 @@ struct BrowseView: View {
         do {
             if item.isDirectory {
                 try await SMBStore.shared.removeTree(server: server, password: pwd, path: item.path)
+                // 文件夹删掉了，手机备份镜像整棵删掉（含 图片/ 与里面的图）
+                CoverStore.shared.remove(share: server.share, path: item.path)
             } else {
                 try await SMBStore.shared.removeRobust(server: server, password: pwd, path: item.path)
                 CoverStore.shared.remove(share: server.share, path: item.path)
