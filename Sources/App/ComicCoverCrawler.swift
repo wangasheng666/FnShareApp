@@ -33,7 +33,8 @@ private final class CoverTrustDelegate: NSObject, URLSessionDelegate {
 
 final class ComicCoverCrawler: ObservableObject {
 
-    // MARK: - 界面状态    @Published var logs: [ComicCoverLog] = []
+    // MARK: - 界面状态
+    @Published var logs: [ComicCoverLog] = []
     @Published var running = false
     @Published var current = ""
     @Published var total = 0
