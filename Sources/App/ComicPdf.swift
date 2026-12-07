@@ -2,6 +2,24 @@ import Foundation
 import UIKit
 import CoreGraphics
 
+/// 页面里「真正有画面」的那块区域（归一化到页面宽高，原点左上）
+struct FnPdfProbe {
+    var nx: CGFloat
+    var ny: CGFloat
+    var nw: CGFloat
+    var nh: CGFloat
+    var pageW: CGFloat      // 页面显示宽（pt，已按 /Rotate 换过）
+    var pageH: CGFloat
+
+    /// 画面本身的高宽比（高 / 宽）
+    var ratio: CGFloat {
+        let w = nw * pageW
+        let h = nh * pageH
+        guard w > 1, h > 1 else { return 1.42 }
+        return h / w
+    }
+}
+
 /// 有些漫画包整包不是图片，而是 PDF（一本一个 PDF，或者分卷好几个 PDF）。
 /// 这里负责：把 PDF 从压缩包里落到本地缓存、数页数、把某一页渲染成图片。
 enum FnComicPdf {
@@ -81,12 +99,124 @@ enum FnComicPdf {
         return r
     }
 
+    // MARK: - 画面边界探测（白色页边裁掉）
+
+    private static let probeLock = NSLock()
+    private static var probeCache: [String: FnPdfProbe] = [:]
+
+    private static func probeKey(_ url: URL, _ page: Int) -> String { "\(url.path)#\(page)" }
+
+    /// 已经探过的直接拿，没探过返回 nil（给布局用，不能在这里现场渲染）
+    static func probeReady(_ url: URL, page: Int) -> FnPdfProbe? {
+        probeLock.lock()
+        defer { probeLock.unlock() }
+        return probeCache[probeKey(url, page)]
+    }
+
+    /// 探这一页「画面在页面里的位置」：低分辨率画一遍 + 扫白边，几十毫秒
+    static func probe(_ url: URL, page: Int) -> FnPdfProbe? {
+        let k = probeKey(url, page)
+        probeLock.lock()
+        let hit = probeCache[k]
+        probeLock.unlock()
+        if let hit { return hit }
+        guard let made = makeProbe(url, page: page) else { return nil }
+        probeLock.lock()
+        probeCache[k] = made
+        probeLock.unlock()
+        return made
+    }
+
+    private static func makeProbe(_ url: URL, page: Int) -> FnPdfProbe? {
+        guard let doc = CGPDFDocument(url as CFURL),
+              page >= 1, page <= doc.numberOfPages,
+              let p = doc.page(at: page) else { return nil }
+        var box = p.getBoxRect(.cropBox)
+        if box.width < 2 || box.height < 2 { box = p.getBoxRect(.mediaBox) }
+        let rot = normalizedRotation(p)
+        let dispW = rot % 180 == 0 ? box.width : box.height
+        let dispH = rot % 180 == 0 ? box.height : box.width
+        guard dispW > 2, dispH > 2 else { return nil }
+
+        // 探测图跟页面保持同一比例（超高条漫就把宽一起缩小），
+        // 这样位图坐标归一化后能直接当「页面坐标」用，不会被留白影响
+        var pw = 240.0
+        var ph = 240.0 * dispH / dispW
+        let capH = 6000.0
+        if ph > capH {
+            ph = capH
+            pw = capH * dispW / dispH
+        }
+        let pwI = max(8, Int(pw.rounded()))
+        let phI = max(8, Int(ph.rounded()))
+        guard let cg = CGContext(data: nil, width: pwI, height: phI, bitsPerComponent: 8, bytesPerRow: 0,
+                                 space: CGColorSpaceCreateDeviceRGB(),
+                                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        cg.setFillColor(UIColor.white.cgColor)
+        cg.fill(CGRect(x: 0, y: 0, width: pwI, height: phI))
+        let t = p.getDrawingTransform(.cropBox, rect: CGRect(x: 0, y: 0, width: pwI, height: phI),
+                                     rotate: Int32(rot), preserveAspectRatio: true)
+        cg.concatenate(t)
+        cg.drawPDFPage(p)
+        guard let img = cg.makeImage() else {
+            return FnPdfProbe(nx: 0, ny: 0, nw: 1, nh: 1, pageW: dispW, pageH: dispH)
+        }
+        let b = contentBox(img)
+        return FnPdfProbe(nx: b.minX, ny: b.minY, nw: b.width, nh: b.height,
+                          pageW: dispW, pageH: dispH)
+    }
+
+    /// 扫出「非白」像素的包围盒（归一化，原点左上）；整页都是白的就返回整页
+    static func contentBox(_ cg: CGImage) -> CGRect {
+        let w = cg.width, h = cg.height
+        let full = CGRect(x: 0, y: 0, width: 1, height: 1)
+        guard w > 8, h > 8,
+              let dp = cg.dataProvider?.data,
+              let base = CFDataGetBytePtr(dp) else { return full }
+        let bpr = cg.bytesPerRow
+        let bpp = max(1, cg.bitsPerPixel / 8)
+        guard bpp >= 3 else { return full }
+        let thr = 246 * 3 - 24          // 比纯白稍暗一点就算有内容
+        var minX = w, maxX = -1, minY = h, maxY = -1
+        for y in 0..<h {
+            let row = base.advanced(by: y * bpr)
+            var xmin = w, xmax = -1
+            for x in 0..<w {
+                let q = row.advanced(by: x * bpp)
+                if Int(q[0]) + Int(q[1]) + Int(q[2]) < thr {
+                    if x < xmin { xmin = x }
+                    if x > xmax { xmax = x }
+                }
+            }
+            if xmax >= xmin {
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+                if xmin < minX { minX = xmin }
+                if xmax > maxX { maxX = xmax }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return full }
+        // 留一点边，别把贴边的字/对话框切掉
+        let padX = CGFloat(w) * 0.004
+        let padY = CGFloat(h) * 0.004
+        let x0 = max(0, CGFloat(minX) - padX)
+        let y0 = max(0, CGFloat(minY) - padY)
+        let x1 = min(CGFloat(w), CGFloat(maxX + 1) + padX)
+        let y1 = min(CGFloat(h), CGFloat(maxY + 1) + padY)
+        let bw = (x1 - x0) / CGFloat(w)
+        let bh = (y1 - y0) / CGFloat(h)
+        guard bw > 0.05, bh > 0.05 else { return full }
+        return CGRect(x: x0 / CGFloat(w), y: y0 / CGFloat(h), width: bw, height: bh)
+    }
+
+    // MARK: - 渲染
+
     /// 渲染第 page 页（从 1 开始）
-    /// 宽度优先：以前先按「最长边 ≤ maxPixel」再按「高 ≤ 8000」封顶，条漫这种 1:6 的页面
-    /// 宽度会被压到 1300 多像素，摊满屏就是糊的。现在先定像素宽（`minWidth`），
-    /// 只用一个像素总量预算兜底，宽度不够的问题就没了。
-    /// - `minWidth`：渲染出来的像素宽至少这么宽
-    /// - `maxPixel`：保留参数兼容旧调用，实际不再按最长边裁剪
+    /// 关键点：
+    /// 1. 只渲染「有画面」的那块（白边直接丢掉），画面宽度就按 `minWidth` 给足 ——
+    ///    以前按整页白底渲染，1:6 的窄条摊满屏只剩七百多像素宽，看着又细又糊；
+    /// 2. 用探到的画面包围盒做平移 + 位图裁剪，一张图不多占内存；
+    /// 3. 参数 `maxPixel` 只为兼容旧调用保留，实际按宽度优先。
     static func render(_ url: URL, page: Int, maxPixel: CGFloat, minWidth: CGFloat = 0) -> UIImage? {
         guard let doc = CGPDFDocument(url as CFURL),
               page >= 1, page <= doc.numberOfPages,
@@ -98,26 +228,42 @@ enum FnComicPdf {
         let rot = normalizedRotation(p)
         let dispW = rot % 180 == 0 ? box.width : box.height
         let dispH = rot % 180 == 0 ? box.height : box.width
-        let ratio = dispH / dispW
-        let needW = max(minWidth, 1200)
-        // 像素总量预算 ~1800 万（72MB 一张），再高内存撑不住
-        let byArea = sqrt(18_000_000 / max(ratio, 0.2))
-        let targetW = max(480, min(needW, byArea))
-        let scale = targetW / dispW
 
-        let w = Int((dispW * scale).rounded())
-        let h = Int((dispH * scale).rounded())
-        guard w > 0, h > 0, w <= 8192, h <= 16000 else { return nil }
+        let pr = probe(url, page: page)
+        let nx = min(max(pr?.nx ?? 0, 0), 0.96)
+        let ny = min(max(pr?.ny ?? 0, 0), 0.96)
+        let nw = min(max(pr?.nw ?? 1, 0.04), 1 - nx)
+        let nh = min(max(pr?.nh ?? 1, 0.04), 1 - ny)
+
+        let needW = max(minWidth, 1200)
+        var cw = needW
+        var ch = needW * (nh * dispH) / max(nw * dispW, 1)
+        // 像素总量封顶（长条图一张几十 MB，内存会炸）
+        let capArea: CGFloat = 11_000_000
+        if cw * ch > capArea {
+            let f = sqrt(capArea / (cw * ch))
+            cw *= f
+            ch *= f
+        }
+        cw = min(cw, 8192)
+        ch = min(ch, 20000)
+        let w = max(2, Int(cw.rounded()))
+        let h = max(2, Int(ch.rounded()))
 
         guard let cg = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                                  space: CGColorSpaceCreateDeviceRGB(),
                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         cg.setFillColor(UIColor.white.cgColor)
         cg.fill(CGRect(x: 0, y: 0, width: w, height: h))
+
+        // 先按整页画，再把画面那块平移到原点；位图范围外的部分自动被裁掉
+        let fullW = CGFloat(w) / max(nw, 0.004)
+        let fullH = CGFloat(h) / max(nh, 0.004)
         let t = p.getDrawingTransform(.cropBox,
-                                     rect: CGRect(x: 0, y: 0, width: w, height: h),
+                                     rect: CGRect(x: 0, y: 0, width: fullW, height: fullH),
                                      rotate: Int32(rot), preserveAspectRatio: true)
         cg.concatenate(t)
+        cg.translateBy(x: -nx * fullW, y: -(1 - ny - nh) * fullH)
         cg.drawPDFPage(p)
         guard let cgImage = cg.makeImage() else { return nil }
         return UIImage(cgImage: cgImage)
@@ -125,6 +271,9 @@ enum FnComicPdf {
 
     static func wipe(_ url: URL?) {
         guard let url else { return }
+        probeLock.lock()
+        probeCache = probeCache.filter { !$0.key.hasPrefix(url.path + "#") }
+        probeLock.unlock()
         try? FileManager.default.removeItem(at: url)
     }
 }

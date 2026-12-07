@@ -84,7 +84,9 @@ enum FnImageCodec {
             thumb = CGImageSourceCreateImageAtIndex(src, 0, nil)
         }
         guard var cg = thumb else { return nil }
-        if enhance.active, let up = enhanceImage(cg, scale: enhance.scale, denoise: enhance.denoise) {
+        if enhance.active,
+           let up = enhanceImage(cg, scale: enhance.scale, denoise: enhance.denoise,
+                                 minWidth: max(minWidth, 1)) {
             cg = up
         }
         return UIImage(cgImage: cg)
@@ -101,9 +103,12 @@ enum FnImageCodec {
     }
 
     /// 对已经拿到的图（PDF 渲染页等）套同一套增强，保证每一页看起来是一致的
-    static func applyEnhance(_ image: UIImage, _ e: FnEnhance) -> UIImage? {
+    /// - `minWidth`：这一页摊到屏幕上至少需要多宽的像素（小图才需要放大）
+    static func applyEnhance(_ image: UIImage, _ e: FnEnhance, minWidth: CGFloat = 0) -> UIImage? {
         guard e.active, let cg = image.cgImage else { return image }
-        guard let out = enhanceImage(cg, scale: e.scale, denoise: e.denoise) else { return image }
+        guard let out = enhanceImage(cg, scale: e.scale, denoise: e.denoise, minWidth: minWidth) else {
+            return image
+        }
         return UIImage(cgImage: out, scale: image.scale, orientation: image.imageOrientation)
     }
 
@@ -122,68 +127,90 @@ enum FnImageCodec {
         return CGImageSourceCreateImageAtIndex(src, 0, nil)
     }
 
-    /// 画质增强（重建过一遍，重点：字不能糊）
-    /// 旧版的问题：①降噪档位一开就把细笔画抹平；②先放大再连续两道锐化，
-    /// 重采样 + 过冲把文字边缘糊成一团；③个别页因尺寸上限直接没走增强，前后两张反差明显。
-    /// 现在：所有页（图片页、PDF 渲染页）都走这一条，工作分辨率固定上限，参数按档位只做小幅递增，
-    /// 锐化只用「半径小、幅度轻」的 unsharp + 轻微亮度锐化，放大放在最后一步且放大后不再锐化。
-    static func enhanceImage(_ cg: CGImage, scale: Double, denoise: Int) -> CGImage? {
+    /// 画质增强（重写：先放大、再锐化；参数克制；任何一页都走同一条链路）
+    ///
+    /// 旧版三个毛病，也是「前后两页一清一糊」的根因：
+    /// ① 先按小图锐化、最后再放大 —— 重采样把锐化出来的边缘又抹平了，字看着发虚；
+    /// ② 降噪档位一开就把细笔画抹掉（noiseLevel 偏大 + sharpness 拉到 0.9）；
+    /// ③ 超大图直接吃满内存，CIContext 出图失败就静默返回未增强的图 —— 于是有的页增强、有的页没增强。
+    ///
+    /// 现在：像素总量先封顶 → 只对「比屏幕还窄」的小图放大 → 再降噪 / 锐化（都在最终分辨率上做）
+    /// → 出图失败还有一次降级兜底，保证增强开关打开时每一页都是同一种观感。
+    /// - Parameters:
+    ///   - minWidth: 这一页摊满屏需要的像素宽，用来判断「要不要放大」
+    static func enhanceImage(_ cg: CGImage, scale: Double, denoise: Int,
+                             minWidth: CGFloat = 0) -> CGImage? {
         let level = max(0, min(3, denoise))
         var img = CIImage(cgImage: cg)
+        var w = CGFloat(cg.width)
+        var h = CGFloat(cg.height)
+        guard w > 4, h > 4 else { return cg }
 
-        // 0. 工作分辨率封顶：800 万像素，超过的相等比缩下来再算（大图增强本来也没多少意义，还会卡）
-        let px = CGFloat(cg.width) * CGFloat(cg.height)
-        let workCap: CGFloat = 8_000_000
-        if px > workCap {
-            let f = sqrt(workCap / px)
-            let dz = CIFilter.lanczosScaleTransform()
-            dz.inputImage = img
-            dz.scale = Float(f)
-            dz.aspectRatio = 1.0
-            if let out = dz.outputImage { img = out }
+        // 0) 工作分辨率封顶 1000 万像素：超了先等比缩下来，后面所有滤镜都在这上面算，内存和时间都可控
+        let capPixels: CGFloat = 10_000_000
+        if w * h > capPixels {
+            let f = sqrt(capPixels / (w * h))
+            if let out = lanczos(img, f) { img = out; w *= f; h *= f }
         }
 
-        // 1. 降噪：只在 2 档以上、很轻地用一点，sharpness 拉高保住笔画
+        // 1) 放大放在最前面：只放「比屏幕窄很多」的小图，放完再锐化，笔画才是实的
+        let want = max(minWidth, 0)
+        if scale > 1.001, want > 1, w * 1.3 < want {
+            var s = min(CGFloat(scale), want / w)
+            let cap: CGFloat = 12_000_000
+            if w * h * s * s > cap { s = sqrt(cap / (w * h)) }
+            if s > 1.02, let out = lanczos(img, s) { img = out; w *= s; h *= s }
+        }
+
+        // 2) 降噪：只在中高档位很轻地用一点；sharpness 不给满，免得把线条一起抹平
         if level >= 2 {
             let nr = CIFilter.noiseReduction()
             nr.inputImage = img
-            nr.noiseLevel = 0.004 * Float(level)       // 0.008 / 0.012
-            nr.sharpness = 0.9                          // 尽量把降噪吃掉的高频补回来
+            nr.noiseLevel = 0.0025 * Float(level)      // 0.005 / 0.0075
+            nr.sharpness = 0.4
             if let out = nr.outputImage { img = out }
         }
 
-        // 2. 细节锐化：半径 1.1，幅度小；越档位只加一点点
+        // 3) 细节锐化：半径固定 0.9px（最终分辨率下），幅度按档位小幅递增
         let us = CIFilter.unsharpMask()
         us.inputImage = img
-        us.radius = 1.1
-        us.intensity = 0.22 + 0.10 * Float(level)
+        us.radius = 0.9
+        us.intensity = 0.16 + 0.07 * Float(level)
         if let out = us.outputImage { img = out }
 
-        // 3. 亮度锐化：只给一点，避免白边/发光
+        // 4) 亮度锐化只留一丁点，给灰阶线稿提神，又不会出白边/发光
         let sl = CIFilter.sharpenLuminance()
         sl.inputImage = img
-        sl.sharpness = 0.12 + 0.05 * Float(level)
+        sl.sharpness = 0.06 + 0.03 * Float(level)
         if let out = sl.outputImage { img = out }
 
-        // 4. 放大放在最后：放大后不再锐化，重采样不会二次破坏文字
-        if scale > 1.001 {
-            let cur = img.extent.size
-            let total: CGFloat = 20_000_000
-            var s = CGFloat(min(scale, 2.0))
-            if cur.width * cur.height * s * s > total {
-                s = sqrt(total / (cur.width * cur.height))
-            }
-            if s > 1.001 {
-                let lz = CIFilter.lanczosScaleTransform()
-                lz.inputImage = img
-                lz.scale = Float(s)
-                lz.aspectRatio = 1.0
-                if let out = lz.outputImage { img = out } else { return nil }
-            }
-        }
-
         let rect = img.extent
-        guard rect.width > 1, rect.height > 1 else { return nil }
-        return ciContext.createCGImage(img, from: rect)
+        guard rect.width > 1, rect.height > 1 else { return cg }
+        if let done = ciContext.createCGImage(img, from: rect) { return done }
+
+        // 出图失败（多半是内存）：降级只做一次轻锐化，宁可轻一点，也不要一页有一页没有
+        if let fallback = fallbackSharpen(cg, level: level) { return fallback }
+        return cg
+    }
+
+    /// 轻量兜底：只做一次 unsharp，成功就返回，失败交给上层保留原图
+    private static func fallbackSharpen(_ cg: CGImage, level: Int) -> CGImage? {
+        let us = CIFilter.unsharpMask()
+        us.inputImage = CIImage(cgImage: cg)
+        us.radius = 0.9
+        us.intensity = 0.14 + 0.05 * Float(level)
+        guard let out = us.outputImage else { return nil }
+        let r = out.extent
+        guard r.width > 1, r.height > 1 else { return nil }
+        return ciContext.createCGImage(out, from: r)
+    }
+
+    private static func lanczos(_ img: CIImage, _ s: CGFloat) -> CIImage? {
+        guard s > 0.001, abs(s - 1) > 0.001 else { return img }
+        let lz = CIFilter.lanczosScaleTransform()
+        lz.inputImage = img
+        lz.scale = Float(s)
+        lz.aspectRatio = 1.0
+        return lz.outputImage
     }
 }

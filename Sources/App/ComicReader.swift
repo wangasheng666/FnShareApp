@@ -473,15 +473,22 @@ final class ComicModel: ObservableObject {
         srcBytes.removeAll()
         srcKinds.removeAll()
         lastRatio = 1.42
-        // PDF 页的比例能直接从页面框读出来，先全部填好：
-        // 每页占位高度一开始就是真值，滑动不会「一会儿大一会儿小」，也不会因为拉伸显得糊
+        // PDF 页：先探「画面真实比例」（页面白边很宽时按页面框算会显得又窄又跳），
+        // 前几页现场探（每页十几毫秒，加载页里做掉），后面的由 scanRatios 在视野外补
+        var probed = 0
         for (i, s) in out.enumerated() {
-            if case .pdf(let url, let page, _) = s, let r = FnComicPdf.pageRatio(url, page: page) {
-                ratios[i] = r
-                if let sz = FnComicPdf.pageSize(url, page: page) {
-                    srcSizes[i] = sz
-                    srcKinds[i] = "PDF"
-                }
+            guard case .pdf(let url, let page, _) = s else { continue }
+            var r: CGFloat?
+            if probed < 6 {
+                if let pr = FnComicPdf.probe(url, page: page) { r = pr.ratio; probed += 1 }
+            } else if let pr = FnComicPdf.probeReady(url, page: page) {
+                r = pr.ratio
+            }
+            if r == nil { r = FnComicPdf.pageRatio(url, page: page) }
+            if let r { ratios[i] = r }
+            if let sz = FnComicPdf.pageSize(url, page: page) {
+                srcSizes[i] = sz
+                srcKinds[i] = "PDF 页面框"
             }
         }
         var tail = "图片 \(imgCount) 张"
@@ -560,10 +567,12 @@ final class ComicModel: ObservableObject {
                 let rendered: UIImage? = await Task.detached(priority: .userInitiated) { () -> UIImage? in
                     guard let base = FnComicPdf.render(url, page: page, maxPixel: 0, minWidth: minW) else { return nil }
                     // PDF 页跟图片页用同一套增强，不然翻页时一页清一页糊
-                    return FnImageCodec.applyEnhance(base, enh)
+                    return FnImageCodec.applyEnhance(base, enh, minWidth: minW)
                 }.value
                 if let img = rendered {
                     pageErrors[index] = nil
+                    srcSizes[index] = CGSize(width: img.size.width, height: img.size.height)
+                    srcKinds[index] = "PDF"
                     remember(img, index: index)
                     if !silent {
                         note("第 \(index + 1) 页就绪（PDF「\(nm)」第 \(page) 页，\(Int(img.size.width))×\(Int(img.size.height))）")
@@ -691,20 +700,25 @@ final class ComicModel: ObservableObject {
         ratios[index] ?? lastRatio
     }
 
-    /// 控制层显示的文字：原始分辨率 + 格式 + 原始文件大小（图片页读文件头，PDF 页读页面框）
+    /// 控制层显示的文字：原始分辨率 + 格式 + 原始文件大小
+    /// - 图片页：读文件头拿真像素（1280 × 7468 · JPG · 966.1 KB）
+    /// - PDF 页：渲染前显示页面框点数，渲染后显示真正渲染出来的像素宽高
     func resolutionLabel(_ index: Int) -> String {
         var parts: [String] = []
+        let kind = srcKinds[index] ?? ""
         if let s = srcSizes[index], s.width > 1, s.height > 1 {
             parts.append("\(Int(s.width.rounded())) × \(Int(s.height.rounded()))")
+            if kind == "PDF 页面框" { parts.append("pt") }
+            else if !kind.isEmpty { parts.append(kind) }
         } else if let img = cache[index] ?? aiCache[index], img.size.width > 1 {
-            parts.append("\(Int(img.size.width)) × \(Int(img.size.height))")
+            parts.append("\(Int(img.size.width.rounded())) × \(Int(img.size.height.rounded()))")
+            if !kind.isEmpty { parts.append(kind) }
         }
-        if let k = srcKinds[index], !k.isEmpty { parts.append(k) }
-        if let b = srcBytes[index], b > 0 {
+        if let b = srcBytes[index], b > 0, kind != "PDF", kind != "PDF 页面框" {
             parts.append(b >= 1_048_576 ? String(format: "%.2f MB", Double(b) / 1_048_576)
                                         : String(format: "%.1f KB", Double(b) / 1024))
         }
-        return parts.isEmpty ? "—" : parts.joined(separator: " · ")
+        return parts.isEmpty ? "分辨率读取中…" : parts.joined(separator: " · ")
     }
 
     private var ratioQueue: [Int] = []
@@ -738,9 +752,12 @@ final class ComicModel: ObservableObject {
 
     private func scanOneRatio(_ j: Int) async {
         guard ratios[j] == nil, sources.indices.contains(j), let z = archive else { return }
-        // PDF 页的比例直接读页面框就行，不用渲染
+        // PDF 页的比例来自「画面包围盒」，要低分辨率画一遍才知道，放后台做，别卡主线程
         if case .pdf(let url, let page, _) = sources[j] {
-            if let r = FnComicPdf.pageRatio(url, page: page) { ratios[j] = r }
+            let r = await Task.detached(priority: .utility) { () -> CGFloat? in
+                FnComicPdf.probe(url, page: page)?.ratio
+            }.value
+            if let r { ratios[j] = r }
             return
         }
         guard case .image(let e) = sources[j] else { return }
@@ -785,12 +802,16 @@ final class ComicModel: ObservableObject {
                     let minW2 = self.pdfMinWidth
                     pic = await Task.detached(priority: .utility) { () -> UIImage? in
                         guard let base = FnComicPdf.render(url, page: page, maxPixel: 0, minWidth: minW2) else { return nil }
-                        return FnImageCodec.applyEnhance(base, enh)
+                        return FnImageCodec.applyEnhance(base, enh, minWidth: minW2)
                     }.value
                 }
                 self.fetching.remove(j)
                 if let pic, self.cache[j] == nil {
                     self.cache[j] = pic
+                    if case .pdf = self.sources[j] {
+                        self.srcSizes[j] = CGSize(width: pic.size.width, height: pic.size.height)
+                        self.srcKinds[j] = "PDF"
+                    }
                     self.remember(pic, index: j)
                     self.trimCache(around: i)
                 }
@@ -1026,13 +1047,16 @@ struct ComicReaderView: View {
                 // 分辨率/体积展示（控件层）
                 HStack(spacing: 6) {
                     Image(systemName: "photo.on.rectangle")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.55))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.7))
                     Text(model.resolutionLabel(index))
-                        .font(.system(size: 11).monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.85))
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.white)
                     Spacer(minLength: 0)
                 }
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(.black.opacity(0.55), in: Capsule())
 
                 HStack(spacing: 8) {
                     Text("\(Int(sliderPos) + 1)")
@@ -1329,27 +1353,33 @@ struct ComicPage: View {
     private var marginPts: CGFloat { CGFloat(margin) * 120 }
     /// 正文宽度（扣掉左右边距）
     private var contentW: CGFloat { max(40, screenW - marginPts * 2) }
-    /// 页面高度：图到了就按图本身的真实比例算（和 scaledToFit 完全对上，不留上下黑边），
-    /// 还没到就先用预扫比例占位，图到货后最多差一点也不会跳
+    /// 当前真正显示的那张（增强版/原图对比）
+    private var shownImage: UIImage? {
+        showOriginal ? (original ?? image) : (aiImage ?? image)
+    }
+    /// 页面高度：严格按「当前显示的这张图」的比例算。
+    /// 比例对上了，下面再用 scaledToFill 铺满同样比例的框，就不会出现半像素黑缝，
+    /// 也不会因为两边比例差一点被放大填满而发虚。
     private var pageH: CGFloat {
-        if let image, image.size.width > 4 {
-            return max(40, contentW * (image.size.height / image.size.width))
+        if let s = shownImage, s.size.width > 4 {
+            return max(40, contentW * (s.size.height / s.size.width))
         }
         return max(40, contentW * model.ratio(for: index))
     }
 
     var body: some View {
         Group {
-            if let image {
+            if image != nil {
                 if dir == .vertical {
-                    Image(uiImage: showOriginal ? (original ?? image) : (aiImage ?? image))
+                    Image(uiImage: shownImage ?? image!)
                         .resizable()
                         .interpolation(.high)
-                        .scaledToFit()
+                        .scaledToFill()
                         .frame(width: contentW, height: pageH)
+                        .clipped()
                         .frame(width: screenW)
                 } else {
-                    Image(uiImage: showOriginal ? (original ?? image) : (aiImage ?? image))
+                    Image(uiImage: shownImage ?? image!)
                         .resizable()
                         .interpolation(.high)
                         .scaledToFit()
