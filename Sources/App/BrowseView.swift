@@ -330,7 +330,7 @@ struct BrowseView: View {
         .sheet(isPresented: conflictBinding) { conflictSheet }
         .sheet(isPresented: $showPageSize) { pageSizeSheet }
         .sheet(isPresented: $showBatchCover) { batchCoverSheet }
-        .sheet(isPresented: $showComicCover) {
+        .fullScreenCover(isPresented: $showComicCover) {
             ComicCoverSheet(crawler: comicCrawler,
                             folder: currentPath,
                             archiveCount: comicArchives.count,
@@ -347,7 +347,6 @@ struct BrowseView: View {
                                                    pinyinFallback: py)
                             },
                             onClose: { showComicCover = false })
-            .presentationDetents([.large])
         }
         .sheet(isPresented: $showAddShortcut) {
             addShortcutSheet

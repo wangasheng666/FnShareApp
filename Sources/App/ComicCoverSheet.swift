@@ -45,9 +45,7 @@ struct ComicCoverSheet: View {
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 10)
-        .background(Color(hex: 0xF7F8FA))
-        .presentationDetents([.large])
-        .presentationDragIndicator(.hidden)
+        .background(Color(hex: 0xF7F8FA).ignoresSafeArea())
         .onAppear { reloadLocator() }
         .onChange(of: home) { _, _ in reloadLocator() }
         .onChange(of: crawler.finished) { _, isDone in
