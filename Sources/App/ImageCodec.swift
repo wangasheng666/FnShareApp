@@ -127,17 +127,15 @@ enum FnImageCodec {
         return CGImageSourceCreateImageAtIndex(src, 0, nil)
     }
 
-    /// 画质增强（重写：先放大、再锐化；参数克制；任何一页都走同一条链路）
+    /// 画质增强（v191 再调：干净 + 柔和 + 清楚）
     ///
-    /// 旧版三个毛病，也是「前后两页一清一糊」的根因：
-    /// ① 先按小图锐化、最后再放大 —— 重采样把锐化出来的边缘又抹平了，字看着发虚；
-    /// ② 降噪档位一开就把细笔画抹掉（noiseLevel 偏大 + sharpness 拉到 0.9）；
-    /// ③ 超大图直接吃满内存，CIContext 出图失败就静默返回未增强的图 —— 于是有的页增强、有的页没增强。
+    /// 上一版的问题（用户真机反馈）：字是清楚了，但画面发颗粒、线条旁边有脏东西。
+    /// 原因：小图先被 lanczos 放大，JPEG 的压缩块噪点跟着被放大；紧接着 unsharp(半径 0.9 + 幅度偏高)
+    /// 和 sharpenLuminance 又把这些噪点一起「提」了出来，于是白底上出现一圈灰脏边、色块里出现颗粒。
     ///
-    /// 现在：像素总量先封顶 → 只对「比屏幕还窄」的小图放大 → 再降噪 / 锐化（都在最终分辨率上做）
-    /// → 出图失败还有一次降级兜底，保证增强开关打开时每一页都是同一种观感。
-    /// - Parameters:
-    ///   - minWidth: 这一页摊满屏需要的像素宽，用来判断「要不要放大」
+    /// 现在这条链路：（封顶）→ 放大 → 轻度降噪（去掉 JPEG 噪点/颗粒）→ 大半径小幅度锐化（提清晰但不出白边）
+    /// 关键点：锐化半径给大（1.6–2.0），幅度给小（0.10 起），这样是「结构变实」而不是「颗粒变亮」；
+    /// 并彻底去掉 sharpenLuminance（它是颗粒感的主要来源）。
     static func enhanceImage(_ cg: CGImage, scale: Double, denoise: Int,
                              minWidth: CGFloat = 0) -> CGImage? {
         let level = max(0, min(3, denoise))
@@ -146,59 +144,56 @@ enum FnImageCodec {
         var h = CGFloat(cg.height)
         guard w > 4, h > 4 else { return cg }
 
-        // 0) 工作分辨率封顶 1000 万像素：超了先等比缩下来，后面所有滤镜都在这上面算，内存和时间都可控
+        // 0) 工作分辨率封顶 1000 万像素
         let capPixels: CGFloat = 10_000_000
         if w * h > capPixels {
             let f = sqrt(capPixels / (w * h))
             if let out = lanczos(img, f) { img = out; w *= f; h *= f }
         }
 
-        // 1) 放大放在最前面：只放「比屏幕窄很多」的小图，放完再锐化，笔画才是实的
+        // 1) 放大：只放「明显比屏幕窄」的小图（640 宽的条漫放到 2 倍，才够铺满）
         let want = max(minWidth, 0)
-        if scale > 1.001, want > 1, w * 1.3 < want {
+        var upscaled = false
+        if scale > 1.001, want > 1, w * 1.25 < want {
             var s = min(CGFloat(scale), want / w)
             let cap: CGFloat = 12_000_000
             if w * h * s * s > cap { s = sqrt(cap / (w * h)) }
-            if s > 1.02, let out = lanczos(img, s) { img = out; w *= s; h *= s }
+            if s > 1.02, let out = lanczos(img, s) { img = out; w *= s; h *= s; upscaled = true }
         }
 
-        // 2) 降噪：只在中高档位很轻地用一点；sharpness 不给满，免得把线条一起抹平
-        if level >= 2 {
+        // 2) 降噪：放大过的页一定要降一次，把被放大的 JPEG 块噪点压掉；
+        //    原尺寸的页只在 2 档以上动，干净的图不动它
+        if upscaled || level >= 2 {
             let nr = CIFilter.noiseReduction()
             nr.inputImage = img
-            nr.noiseLevel = 0.0025 * Float(level)      // 0.005 / 0.0075
-            nr.sharpness = 0.4
+            // 放大过的用低强度（只洗噪点不糊线），未放大的按档位
+            nr.noiseLevel = upscaled ? 0.012 : (0.006 * Float(level))
+            nr.sharpness = 0.0          // 不在这里补锐化，避免和下面的 unsharp 叠加出白边
             if let out = nr.outputImage { img = out }
         }
 
-        // 3) 细节锐化：半径固定 0.9px（最终分辨率下），幅度按档位小幅递增
+        // 3) 结构锐化：半径大、幅度小 —— 让线条/文字边界变实，但不会把噪点点亮
         let us = CIFilter.unsharpMask()
         us.inputImage = img
-        us.radius = 0.9
-        us.intensity = 0.16 + 0.07 * Float(level)
+        us.radius = upscaled ? 2.0 : 1.6
+        us.intensity = 0.10 + 0.045 * Float(level)      // 0.10 / 0.145 / 0.19 / 0.235
         if let out = us.outputImage { img = out }
-
-        // 4) 亮度锐化只留一丁点，给灰阶线稿提神，又不会出白边/发光
-        let sl = CIFilter.sharpenLuminance()
-        sl.inputImage = img
-        sl.sharpness = 0.06 + 0.03 * Float(level)
-        if let out = sl.outputImage { img = out }
 
         let rect = img.extent
         guard rect.width > 1, rect.height > 1 else { return cg }
         if let done = ciContext.createCGImage(img, from: rect) { return done }
 
-        // 出图失败（多半是内存）：降级只做一次轻锐化，宁可轻一点，也不要一页有一页没有
+        // 出图失败（多半是内存）：降级只做一次很轻的锐化，宁可轻一点，也不要一页有一页没有
         if let fallback = fallbackSharpen(cg, level: level) { return fallback }
         return cg
     }
 
-    /// 轻量兜底：只做一次 unsharp，成功就返回，失败交给上层保留原图
+    /// 轻量兜底：只做一次很轻的 unsharp，成功就返回，失败交给上层保留原图
     private static func fallbackSharpen(_ cg: CGImage, level: Int) -> CGImage? {
         let us = CIFilter.unsharpMask()
         us.inputImage = CIImage(cgImage: cg)
-        us.radius = 0.9
-        us.intensity = 0.14 + 0.05 * Float(level)
+        us.radius = 1.6
+        us.intensity = 0.09 + 0.03 * Float(level)
         guard let out = us.outputImage else { return nil }
         let r = out.extent
         guard r.width > 1, r.height > 1 else { return nil }

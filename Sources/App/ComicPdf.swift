@@ -167,6 +167,8 @@ enum FnComicPdf {
     }
 
     /// 扫出「非白」像素的包围盒（归一化，原点左上）；整页都是白的就返回整页
+    /// v191：改成「按行分段」再合并 —— 右上角那种小水印（宝本宝 logo）会被当成独立小段丢掉，
+    /// 不再把包围盒一路撑到页边，画面才能真正贴满屏宽。
     static func contentBox(_ cg: CGImage) -> CGRect {
         let w = cg.width, h = cg.height
         let full = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -176,8 +178,11 @@ enum FnComicPdf {
         let bpr = cg.bytesPerRow
         let bpp = max(1, cg.bitsPerPixel / 8)
         guard bpp >= 3 else { return full }
-        let thr = 246 * 3 - 24          // 比纯白稍暗一点就算有内容
-        var minX = w, maxX = -1, minY = h, maxY = -1
+        let thr = 250 * 3 - 10          // 只有「确实不是白」才算（245 以下都算白，甩掉淡灰底噪）
+
+        // 每一行的内容范围
+        var rowMinX = [Int](repeating: w, count: h)
+        var rowMaxX = [Int](repeating: -1, count: h)
         for y in 0..<h {
             let row = base.advanced(by: y * bpr)
             var xmin = w, xmax = -1
@@ -188,21 +193,55 @@ enum FnComicPdf {
                     if x > xmax { xmax = x }
                 }
             }
-            if xmax >= xmin {
-                if y < minY { minY = y }
-                if y > maxY { maxY = y }
-                if xmin < minX { minX = xmin }
-                if xmax > maxX { maxX = xmax }
+            rowMinX[y] = xmin
+            rowMaxX[y] = xmax
+        }
+
+        // 按「白行」切段：中间断开超过 1.2% 页高就算两段
+        var segs: [(y0: Int, y1: Int, x0: Int, x1: Int)] = []
+        var curY0 = -1, curY1 = -1, curX0 = w, curX1 = -1
+        let gapRows = max(1, Int(Double(h) * 0.012))
+        var blankRun = 0
+        for y in 0..<h {
+            if rowMaxX[y] >= rowMinX[y] {
+                if curY0 < 0 { curY0 = y }
+                curY1 = y
+                curX0 = min(curX0, rowMinX[y])
+                curX1 = max(curX1, rowMaxX[y])
+                blankRun = 0
+            } else if curY0 >= 0 {
+                blankRun += 1
+                if blankRun >= gapRows {
+                    segs.append((curY0, curY1, curX0, curX1))
+                    curY0 = -1; curY1 = -1; curX0 = w; curX1 = -1; blankRun = 0
+                }
             }
         }
-        guard maxX >= minX, maxY >= minY else { return full }
-        // 留一点边，别把贴边的字/对话框切掉
-        let padX = CGFloat(w) * 0.004
-        let padY = CGFloat(h) * 0.004
+        if curY0 >= 0 { segs.append((curY0, curY1, curX0, curX1)) }
+        guard !segs.isEmpty else { return full }
+
+        // 丢掉「又矮又窄」的小段（水印、页脚小字），但要保留最大的那段
+        let maxH = segs.map { $0.y1 - $0.y0 }.max() ?? 0
+        let maxW = segs.map { $0.x1 - $0.x0 }.max() ?? 0
+        let keep = segs.filter { s in
+            let sh = s.y1 - s.y0, sw = s.x1 - s.x0
+            if sh == maxH || sw == maxW { return true }
+            // 高度不足页高 10% 且宽度不足页宽 45% → 视作水印/装饰
+            return !(Double(sh) < Double(h) * 0.10 && Double(sw) < Double(w) * 0.45)
+        }
+
+        let minY = keep.map { $0.y0 }.min() ?? 0
+        let maxY2 = keep.map { $0.y1 }.max() ?? (h - 1)
+        let minX = keep.map { $0.x0 }.min() ?? 0
+        let maxX2 = keep.map { $0.x1 }.max() ?? (w - 1)
+
+        // 留一点点边，别把贴边的字/对话框切掉（比上一版更紧）
+        let padX = CGFloat(w) * 0.003
+        let padY = CGFloat(h) * 0.003
         let x0 = max(0, CGFloat(minX) - padX)
         let y0 = max(0, CGFloat(minY) - padY)
-        let x1 = min(CGFloat(w), CGFloat(maxX + 1) + padX)
-        let y1 = min(CGFloat(h), CGFloat(maxY + 1) + padY)
+        let x1 = min(CGFloat(w), CGFloat(maxX2 + 1) + padX)
+        let y1 = min(CGFloat(h), CGFloat(maxY2 + 1) + padY)
         let bw = (x1 - x0) / CGFloat(w)
         let bh = (y1 - y0) / CGFloat(h)
         guard bw > 0.05, bh > 0.05 else { return full }
