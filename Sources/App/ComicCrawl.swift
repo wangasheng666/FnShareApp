@@ -399,14 +399,22 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func navigate(_ url: URL) async throws {
         guard let web = ensureWeb() else { throw CrawlError.message("网页容器创建失败") }
-        for attempt in 1...2 {
-            try await navigateOnce(web, url: url)
-            try? await Task.sleep(nanoseconds: 800_000_000)
-            let len = (try? await runJS("(document.body&&document.body.innerText?document.body.innerText.length:0)")) as? NSNumber
-            if (len?.intValue ?? 0) > 200 { return }
-            if attempt == 2 { throw CrawlError.message("页面加载超时：\(url.host ?? "")") }
-            say("  页面像是空的，重试一次…")
+        for cand in Self.candidateURLs(url) {
+            for attempt in 1...2 {
+                do {
+                    try await navigateOnce(web, url: cand)
+                } catch {
+                    say("  \(cand.scheme ?? "") 打开失败：\(error.localizedDescription)")
+                    continue
+                }
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                let len = (try? await runJS("(document.body&&document.body.innerText?document.body.innerText.length:0)")) as? NSNumber
+                if (len?.intValue ?? 0) > 200 { return }
+                if attempt == 1 { say("  页面像是空的，重试一次…") }
+            }
+            if cand.scheme == "https" { say("  换成 http 再试一次…") }
         }
+        throw CrawlError.message("页面加载超时：\(url.host ?? "")")
     }
 
     private func navigateOnce(_ web: WKWebView, url: URL) async throws {
@@ -447,20 +455,48 @@ final class ComicPageCrawler: NSObject, ObservableObject {
     }
 
     nonisolated static func fetchHTML(_ url: URL) async throws -> String {
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 30
-        req.setValue(ua, forHTTPHeaderField: "User-Agent")
-        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                     forHTTPHeaderField: "Accept")
-        req.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard code == 200, data.count > 512 else {
-            throw CrawlError.message("抓 HTML 失败：HTTP \(code)")
+        var lastErr: Error?
+        for (cand, session) in candidateRequests(url) {
+            do {
+                var req = URLRequest(url: cand)
+                req.timeoutInterval = 30
+                req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                             forHTTPHeaderField: "Accept")
+                req.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
+                let (data, resp) = try await session.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard code == 200, data.count > 512 else {
+                    throw CrawlError.message("HTTP \(code)")
+                }
+                if let s = String(data: data, encoding: .utf8) { return s }
+                if let s = String(data: data, encoding: .isoLatin1) { return s }
+                throw CrawlError.message("HTML 解码失败")
+            } catch {
+                lastErr = error
+            }
         }
-        if let s = String(data: data, encoding: .utf8) { return s }
-        if let s = String(data: data, encoding: .isoLatin1) { return s }
-        throw CrawlError.message("HTML 解码失败")
+        throw CrawlError.message("抓 HTML 失败：\(lastErr?.localizedDescription ?? "未知")")
+    }
+
+    /// https 握手被拒（TLS 错误）时自动换 http 再试一次；反过来也一样。
+    /// 再不行就用「放行证书」的会话再试 —— 不少小站证书链不全，桌面浏览器点了继续能看，iOS 直接拒。
+    nonisolated static func candidateURLs(_ url: URL) -> [URL] {
+        var list = [url]
+        if var c = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            c.scheme = (url.scheme == "https") ? "http" : "https"
+            if let alt = c.url, alt != url { list.append(alt) }
+        }
+        return list
+    }
+
+    nonisolated static func candidateRequests(_ url: URL) -> [(URL, URLSession)] {
+        var out: [(URL, URLSession)] = []
+        for u in candidateURLs(url) {
+            out.append((u, URLSession.shared))
+            out.append((u, fnTrustSession))
+        }
+        return out
     }
 
     nonisolated static let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
@@ -479,20 +515,27 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     // MARK: 下载
 
-    /// 直连取图（不带任何 UI 状态，可以在任意线程跑）
+    /// 直连取图（不带任何 UI 状态，可以在任意线程跑）；https 握手失败会自动换 http
     nonisolated static func fetchData(_ url: URL, referer: String) async throws -> Data {
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 40
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-                     forHTTPHeaderField: "User-Agent")
-        req.setValue(referer, forHTTPHeaderField: "Referer")
-        req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard code == 200, data.count > 512, Self.looksLikeImage(data) else {
-            throw CrawlError.message("HTTP \(code)，\(data.count) B")
+        var lastErr: Error?
+        for (cand, session) in candidateRequests(url) {
+            do {
+                var req = URLRequest(url: cand)
+                req.timeoutInterval = 40
+                req.setValue(ua, forHTTPHeaderField: "User-Agent")
+                req.setValue(referer, forHTTPHeaderField: "Referer")
+                req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+                let (data, resp) = try await session.data(for: req)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard code == 200, data.count > 512, looksLikeImage(data) else {
+                    throw CrawlError.message("HTTP \(code)，\(data.count) B")
+                }
+                return data
+            } catch {
+                lastErr = error
+            }
         }
-        return data
+        throw CrawlError.message(lastErr?.localizedDescription ?? "取图失败")
     }
 
     private func fetchViaWeb(_ url: URL, web: WKWebView?) async throws -> Data {
@@ -707,6 +750,18 @@ private extension Data {
 
 // MARK: - 界面
 
+/// 一组定位代码的预设：站点名 + 五个选择器，可存多组、随时改名套用
+struct CrawlPreset: Codable, Identifiable, Hashable {
+    var id: UUID = UUID()
+    var name: String = ""
+    var page: String = ""
+    var close: String = ""
+    var cover: String = ""
+    var title: String = ""
+    var chapter: String = ""
+    var image: String = ""
+}
+
 struct ComicCrawlSheet: View {
     let server: ServerConfig?
     let password: String
@@ -720,6 +775,12 @@ struct ComicCrawlSheet: View {
     @AppStorage("fn.crawl.title") private var titleSel = ""
     @AppStorage("fn.crawl.chapter") private var chapterSel = ""
     @AppStorage("fn.crawl.image") private var imageSel = ""
+    @AppStorage("fn.crawl.presets") private var presetsData = ""
+
+    @State private var presets: [CrawlPreset] = []
+    @State private var showPresets = false
+    @State private var showNamePrompt = false
+    @State private var draftName = ""
 
     private let bg = Color(red: 0.06, green: 0.06, blue: 0.07)
 
@@ -728,6 +789,7 @@ struct ComicCrawlSheet: View {
             bg.ignoresSafeArea()
             VStack(spacing: 0) {
                 header
+                presetBar
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         field("漫画网页网址", text: $page, hint: "详情页，例如 https://xxx.com/comic/xxx.html")
@@ -766,6 +828,166 @@ struct ComicCrawlSheet: View {
                 bottomBar
             }
         }
+        .onAppear { loadPresets() }
+        .sheet(isPresented: $showPresets, onDismiss: { savePresets() }) { presetManager }
+        .alert("预设名称", isPresented: $showNamePrompt) {
+            TextField("例如：鸟鸟韩漫", text: $draftName)
+            Button("保存") { saveCurrentAsPreset() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("给这组定位代码起个名字，以后点一下就能套用。")
+        }
+    }
+
+    // MARK: 预设
+
+    private var presetBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(presets) { p in
+                    Button {
+                        apply(p)
+                    } label: {
+                        Text(p.name.isEmpty ? "未命名" : p.name)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(Color(red: 0.18, green: 0.42, blue: 0.62).opacity(0.85))
+                            .clipShape(Capsule())
+                    }
+                }
+                Button {
+                    draftName = suggestedName()
+                    showNamePrompt = true
+                } label: {
+                    Label("存为预设", systemImage: "plus")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(Color.white.opacity(0.12))
+                        .clipShape(Capsule())
+                }
+                Button {
+                    showPresets = true
+                } label: {
+                    Label("管理", systemImage: "slider.horizontal.3")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .background(Color.white.opacity(0.12))
+                        .clipShape(Capsule())
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+        .padding(.vertical, 8)
+    }
+
+    private var presetManager: some View {
+        NavigationStack {
+            List {
+                Section {
+                    if presets.isEmpty {
+                        Text("还没有预设。把下面几个输入框填好，点「存为预设」就能存下来。")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach($presets) { $p in
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextField("预设名称", text: $p.name)
+                                .font(.system(size: 15, weight: .semibold))
+                            Text(p.page)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            HStack(spacing: 10) {
+                                Text(p.cover.isEmpty ? "封面 -" : "封面 \(p.cover)")
+                                Text(p.chapter.isEmpty ? "章节 -" : "章节 \(p.chapter)")
+                                Text(p.image.isEmpty ? "图片 -" : "图片 \(p.image)")
+                            }
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        }
+                        .padding(.vertical, 4)
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) {
+                                presets.removeAll { $0.id == p.id }
+                                savePresets()
+                            } label: { Label("删除", systemImage: "trash") }
+                            Button {
+                                apply(p)
+                                savePresets()
+                                showPresets = false
+                            } label: { Label("套用", systemImage: "arrow.down.doc") }
+                            .tint(.blue)
+                        }
+                    }
+                } header: {
+                    Text("点一条右侧滑可套用/删除，名称可以直接改")
+                }
+
+                Section {
+                    Button {
+                        draftName = suggestedName()
+                        showNamePrompt = true
+                    } label: {
+                        Label("把当前输入存成新预设", systemImage: "plus.circle.fill")
+                    }
+                }
+            }
+            .navigationTitle("定位预设")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        savePresets()
+                        showPresets = false
+                    }
+                }
+            }
+        }
+    }
+
+    private func loadPresets() {
+        guard let d = presetsData.data(using: .utf8),
+              let list = try? JSONDecoder().decode([CrawlPreset].self, from: d) else { return }
+        presets = list
+    }
+
+    private func savePresets() {
+        if let d = try? JSONEncoder().encode(presets),
+           let s = String(data: d, encoding: .utf8) {
+            presetsData = s
+        }
+    }
+
+    private func apply(_ p: CrawlPreset) {
+        page = p.page
+        closeSel = p.close
+        coverSel = p.cover
+        titleSel = p.title
+        chapterSel = p.chapter
+        imageSel = p.image
+    }
+
+    private func suggestedName() -> String {
+        if let host = URL(string: page)?.host, !host.isEmpty { return host }
+        return "预设 \(presets.count + 1)"
+    }
+
+    private func saveCurrentAsPreset() {
+        let name = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        var p = CrawlPreset()
+        p.name = name.isEmpty ? suggestedName() : name
+        p.page = page
+        p.close = closeSel
+        p.cover = coverSel
+        p.title = titleSel
+        p.chapter = chapterSel
+        p.image = imageSel
+        presets.append(p)
+        savePresets()
     }
 
     private var header: some View {
@@ -849,5 +1071,27 @@ struct ComicCrawlSheet: View {
         .padding(.bottom, 24)
         .padding(.top, 10)
         .background(Color.black.opacity(0.5))
+    }
+}
+
+// MARK: - 证书放行会话
+
+/// 放行服务器证书的会话：小型漫画站经常证书链不全，桌面浏览器点了「继续」能看，iOS 的 URLSession 直接报 TLS 错误。
+let fnTrustSession: URLSession = {
+    let c = URLSessionConfiguration.default
+    c.timeoutIntervalForRequest = 30
+    c.timeoutIntervalForResource = 60
+    return URLSession(configuration: c, delegate: FnTrustDelegate(), delegateQueue: nil)
+}()
+
+final class FnTrustDelegate: NSObject, URLSessionDelegate {
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
     }
 }
