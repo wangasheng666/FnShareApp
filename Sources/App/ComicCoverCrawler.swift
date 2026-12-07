@@ -44,6 +44,8 @@ final class ComicCoverCrawler: ObservableObject {
     private var server: ServerConfig?
     private var password = ""
     private var folder = ""
+    /// 手动定位信息（有了就按用户点的元素走，没有就走自动识别）
+    private var locator: FnLocator?
 
     private let uaFallback = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
         + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
@@ -70,11 +72,12 @@ final class ComicCoverCrawler: ObservableObject {
     // MARK: - 对外
 
     func start(server: ServerConfig, password: String, folder: String,
-               archives: [FileItem], home: String, skipDone: Bool) {
+               archives: [FileItem], home: String, skipDone: Bool, locator: FnLocator?) {
         guard !running else { return }
         self.server = server
         self.password = password
         self.folder = folder
+        self.locator = locator
         cancelled = false
         finished = false
         fatal = ""
@@ -117,10 +120,12 @@ final class ComicCoverCrawler: ObservableObject {
         await loadHome(homeURL)
         ua = (await js("navigator.userAgent") as? String) ?? uaFallback
 
-        if (await js("(\(Self.inputFindJS)) !== null") as? Bool) != true {
-            let diag = await pageDiag()
-            fatal = "首页没找到搜索框。\(diag)"
-            return
+        if locator?.usable != true {
+            if (await js("(\(Self.inputFindJS)) !== null") as? Bool) != true {
+                let diag = await pageDiag()
+                fatal = "首页没找到搜索框。\(diag)\n建议点「开始定位」，手动把弹窗、放大镜、封面点一遍。"
+                return
+            }
         }
 
         for (i, item) in archives.enumerated() {
@@ -134,7 +139,12 @@ final class ComicCoverCrawler: ObservableObject {
             }
 
             let keyword = (item.name as NSString).deletingPathExtension
-            let outcome = await crawl(keyword: keyword, item: item, home: homeURL)
+            let outcome: Outcome
+            if let loc = locator, loc.usable {
+                outcome = await crawlLocated(loc, keyword: keyword, item: item, home: homeURL)
+            } else {
+                outcome = await crawl(keyword: keyword, item: item, home: homeURL)
+            }
 
             switch outcome {
             case .ok:
@@ -247,7 +257,235 @@ final class ComicCoverCrawler: ObservableObject {
             return await save(jpg, item: item)
         }
         why += "；网页取像素也失败：\(shot.1)"
+
+        if let sel = picked?["sel"] as? String,
+           let jpg = await snapshotCover(sel: sel, imgSrc: imgURL.absoluteString) {
+            return await save(jpg, item: item)
+        }
+        why += "；截取网页画面也失败"
         return .failed(why)
+    }
+
+    // MARK: - 按手动定位跑
+
+    @MainActor
+    private func crawlLocated(_ loc: FnLocator, keyword: String, item: FileItem, home: URL) async -> Outcome {
+        // 1) 不管当前在哪，先回首页，保证弹窗/放大镜都按定位时的样子出现
+        await loadHome(home)
+        try? await Task.sleep(nanoseconds: 400_000_000)
+
+        // 2) 逐个点弹窗关闭按钮（点了就没了，页面变了也没关系）
+        for sel in loc.popups {
+            if cancelled { return .failed("已取消") }
+            let code = """
+            (function(){
+              var el = document.querySelector(\(jsQuote(sel)));
+              if (!el) return 0;
+              var r = el.getBoundingClientRect();
+              if (r.width < 1 || r.height < 1) return 0;
+              el.click();
+              return 1;
+            })()
+            """
+            _ = await js(code)
+            try? await Task.sleep(nanoseconds: 450_000_000)
+        }
+
+        // 3) 点放大镜，把搜索面板叫出来
+        if !loc.toggle.isEmpty {
+            let code = """
+            (function(){
+              var el = document.querySelector(\(jsQuote(loc.toggle)));
+              if (!el) return 0;
+              el.click();
+              return 1;
+            })()
+            """
+            _ = await js(code)
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+
+        // 4) 找输入框：定位的 → 自动探测 → 通用兜底
+        var inputSel = loc.input
+        if inputSel.isEmpty {
+            inputSel = (await js(LocateHolder.probeInputJS) as? String) ?? ""
+        }
+        var hasInput = false
+        if !inputSel.isEmpty {
+            hasInput = (await js("(function(){ var e = document.querySelector(\(jsQuote(inputSel))); return e ? 1 : 0; })()") as? Bool) ?? false
+        }
+        if !hasInput {
+            hasInput = (await js("(\(Self.inputFindJS)) !== null") as? Bool) ?? false
+        }
+        guard hasInput else {
+            return .failed("输入框没出现（定位的放大镜点开后没弹搜索框）")
+        }
+
+        // 记下提交前地址
+        let beforeHref = (await js("location.href") as? String) ?? ""
+
+        // 5) 填词 + 提交
+        let fill = """
+        (function(){
+          var i = \(inputSel.isEmpty ? "(\(Self.inputFindJS))" : "document.querySelector(\(jsQuote(inputSel)) || (\(Self.inputFindJS)))");
+          if (!i) return 'noinput';
+          var proto = (i.tagName === 'TEXTAREA') ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+          var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+          if (setter && setter.set) { setter.set.call(i, \(jsQuote(keyword))); }
+          else { i.value = \(jsQuote(keyword)); }
+          i.dispatchEvent(new Event('input', {bubbles:true}));
+          i.dispatchEvent(new Event('change', {bubbles:true}));
+          i.focus();
+          var b = \(loc.submit.isEmpty ? "null" : "document.querySelector(\(jsQuote(loc.submit)))");
+          if (b) { b.click(); return 'btn'; }
+          var f = i.form || i.closest('form');
+          if (f) { try { f.submit(); return 'form'; } catch(e) {} }
+          var s = document.querySelector('a.searBtn') || document.querySelector('button[type=submit]');
+          if (s) { s.click(); return 'btn2'; }
+          return 'nobutton';
+        })()
+        """
+        let action = (await js(fill) as? String) ?? "nil"
+        if action == "noinput" { return .failed("输入框消失了") }
+        if action == "nobutton" { return .failed("输入框不在 form 里，也没找到搜索按钮") }
+
+        // 6) 等跳转：地址变了，或者封面元素出现了
+        let jumpCond = "location.href !== \(jsQuote(beforeHref))"
+        var jumped = await waitJS(jumpCond, timeout: 18)
+        if !jumped {
+            jumped = await waitJS("(function(){ var e = document.querySelector(\(jsQuote(loc.cover))); return e ? 1 : 0; })() === 1",
+                                  timeout: 6)
+        }
+        guard jumped else { return .failed("提交搜索后 18 秒页面没变化（可能被拦截或搜索没提交出去）") }
+        try? await Task.sleep(nanoseconds: 600_000_000)
+
+        // 7) 滚到底，让封面加载
+        await scrollThrough()
+        await dismissPopupFallback()
+
+        // 8) 在定位的封面位置上找图
+        let find = """
+        (function(){
+          function pickImg(root){
+            if (!root) return null;
+            if (root.tagName === 'IMG') return root;
+            var imgs = root.querySelectorAll ? root.querySelectorAll('picture img, img') : [];
+            for (var i = 0; i < imgs.length; i++) return imgs[i];
+            return null;
+          }
+          var el = document.querySelector(\(jsQuote(loc.cover)));
+          if (!el && \(jsQuote(loc.coverTag.isEmpty ? "IMG" : loc.coverTag)) === 'IMG' && \(jsQuote(loc.coverClass))) {
+            var all = document.querySelectorAll('img');
+            for (var k = 0; k < all.length; k++) {
+              var c = (typeof all[k].className === 'string') ? all[k].className : '';
+              if (c.indexOf(\(jsQuote(loc.coverClass))) >= 0 && all[k].naturalWidth > 100) { el = all[k]; break; }
+            }
+          }
+          var img = pickImg(el);
+          if (!img) return '';
+          var src = img.getAttribute('src') || img.currentSrc || '';
+          return src;
+        })()
+        """
+        let src = (await js(find) as? String) ?? ""
+        guard let imgURL = URL(string: src), imgURL.scheme?.hasPrefix("http") == true else {
+            let total = (await js("document.querySelectorAll('img').length") as? NSNumber)?.intValue ?? 0
+            return total == 0 ? .notFound("结果页没有图（可能站内没这部）") : .failed("定位的封面位置没取到图片地址")
+        }
+
+        // 9) 下载：直下 → 同源画布 → 直接截网页上那张图
+        var why = ""
+        let direct = await httpData(imgURL, referer: webView.url)
+        if let data = direct.0,
+           let img = UIImage(data: data), let jpg = img.jpegData(compressionQuality: 0.92) {
+            return await save(jpg, item: item)
+        }
+        if direct.0 == nil { why = direct.1 } else { why = "直下拿到的不是图片" }
+
+        let shot = await canvasData(imgURL)
+        if let data = shot.0,
+           let img = UIImage(data: data), let jpg = img.jpegData(compressionQuality: 0.92) {
+            return await save(jpg, item: item)
+        }
+        why += "；网页取像素失败：\(shot.1)"
+
+        if let jpg = await snapshotCover(sel: loc.cover, imgSrc: src) {
+            return await save(jpg, item: item)
+        }
+        why += "；截取网页画面也失败"
+        return .failed(why)
+    }
+
+    /// 定位没给弹窗选择器时的兜底：点几个常见关闭按钮
+    @MainActor
+    private func dismissPopupFallback() async {
+        let code = """
+        (function(){
+          var sels = ['#cancel','.dialog-footer #cancel','a.searClose','.close','.dialog-close'];
+          var n = 0;
+          for (var i = 0; i < sels.length; i++) {
+            var el = document.querySelector(sels[i]);
+            if (el) { var r = el.getBoundingClientRect(); if (r.width > 0) { el.click(); n++; } }
+          }
+          return n;
+        })()
+        """
+        _ = await js(code)
+    }
+
+    /// 最后兜底：把网页上那张封面滚到屏幕中间，截整屏再裁出封面那块
+    @MainActor
+    private func snapshotCover(sel: String, imgSrc: String) async -> Data? {
+        let pre = """
+        (function(){
+          var el = document.querySelector(\(jsQuote(sel)));
+          if (!el) {
+            var imgs = document.querySelectorAll('img');
+            for (var i = 0; i < imgs.length; i++) {
+              if (imgs[i].getAttribute('src') === \(jsQuote(imgSrc)) && imgs[i].naturalWidth > 100) { el = imgs[i]; break; }
+            }
+          }
+          if (!el) return '0';
+          el.scrollIntoView({block:'center', inline:'center'});
+          return '1';
+        })()
+        """
+        guard ((await js(pre) as? String) ?? "0") == "1" else { return nil }
+        try? await Task.sleep(nanoseconds: 600_000_000)
+
+        let box = """
+        (function(){
+          var el = document.querySelector(\(jsQuote(sel)));
+          if (!el) {
+            var imgs = document.querySelectorAll('img');
+            for (var i = 0; i < imgs.length; i++) {
+              if (imgs[i].getAttribute('src') === \(jsQuote(imgSrc)) && imgs[i].naturalWidth > 100) { el = imgs[i]; break; }
+            }
+          }
+          if (!el) return null;
+          var r = el.getBoundingClientRect();
+          var W = window.innerWidth, H = window.innerHeight;
+          return [r.left / W, r.top / H, r.width / W, r.height / H];
+        })()
+        """
+        guard let arr = await js(box) as? [NSNumber], arr.count >= 4 else { return nil }
+
+        let shot: UIImage? = await withCheckedContinuation { (cont: CheckedContinuation<UIImage?, Never>) in
+            webView.takeSnapshot(with: nil) { image, _ in
+                cont.resume(returning: image)
+            }
+        }
+        guard let full = shot, let cg = full.cgImage else { return nil }
+
+        let W = CGFloat(cg.width), H = CGFloat(cg.height)
+        let x = max(0, CGFloat(truncating: arr[0]) * W)
+        let y = max(0, CGFloat(truncating: arr[1]) * H)
+        let w = min(CGFloat(truncating: arr[2]) * W, W - x)
+        let h = min(CGFloat(truncating: arr[3]) * H, H - y)
+        guard w > 8, h > 8, W > 1, H > 1 else { return nil }
+
+        guard let cropped = cg.cropping(to: CGRect(x: x, y: y, width: w, height: h)) else { return nil }
+        return UIImage(cgImage: cropped).jpegData(compressionQuality: 0.92)
     }
 
     // MARK: - 页面操作
@@ -350,6 +588,21 @@ final class ComicCoverCrawler: ObservableObject {
 
     private static let extractJS = """
     (function(){
+      function cssPath(el){
+        if (!el || el.nodeType !== 1) return '';
+        if (el.id) { try { return '#' + CSS.escape(el.id); } catch(e) {} }
+        var parts = [], n = 0, cur = el;
+        while (cur && cur.nodeType === 1 && n < 8) {
+          var s = cur.tagName.toLowerCase();
+          if (cur.classList && cur.classList.length) { s += '.' + CSS.escape(cur.classList[0]); }
+          var p = cur.parentElement;
+          if (p) { s += ':nth-child(' + (Array.prototype.indexOf.call(p.children, cur) + 1) + ')'; }
+          parts.unshift(s);
+          if (cur.tagName === 'BODY') break;
+          cur = p; n++;
+        }
+        return parts.join(' > ');
+      }
       function pick(el) {
         var attrs = ['src','data-src','data-original','data-lazy','data-lazy-src','data-src-lazy','data-url'];
         for (var k = 0; k < attrs.length; k++) {
@@ -375,6 +628,7 @@ final class ComicCoverCrawler: ObservableObject {
             src: new URL(u, location.href).href,
             alt: el.getAttribute('alt') || '',
             title: (a && a.getAttribute('title')) || '',
+            sel: cssPath(el),
             w: el.naturalWidth || 0,
             h: el.naturalHeight || 0
           };

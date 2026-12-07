@@ -1,0 +1,427 @@
+import SwiftUI
+import UIKit
+import WebKit
+
+/// 手动定位结果：把「哪一个网页元素」用 CSS 选择器 + 兜底特征记下来
+struct FnLocator: Codable, Equatable {
+    /// 弹窗关闭按钮，按出现顺序（可能有多个弹窗）
+    var popups: [String] = []
+    /// 搜索放大镜 / 搜索面板入口（点了才出输入框）
+    var toggle: String = ""
+    /// 搜索输入框
+    var input: String = ""
+    /// 搜索提交按钮（可选，没有就靠回车 / 表单提交）
+    var submit: String = ""
+    /// 封面图元素（img 或包着 img 的容器）
+    var cover: String = ""
+    /// 封面兜底特征（选择器失效时按 tag+class+文本 再试一次）
+    var coverTag: String = ""
+    var coverClass: String = ""
+    var coverText: String = ""
+    var savedAt: Double = 0
+
+    var usable: Bool { !cover.isEmpty }
+}
+
+/// 定位信息的存取（按站点域名分开存，换站不会串）
+enum FnLocatorStore {
+    private static func key(_ host: String) -> String { "fn.comicCover.locator.\(host)" }
+
+    static func load(host: String) -> FnLocator? {
+        guard let d = UserDefaults.standard.data(forKey: key(host)),
+              let v = try? JSONDecoder().decode(FnLocator.self, from: d) else { return nil }
+        return v.usable ? v : nil
+    }
+
+    static func save(_ v: FnLocator, host: String) {
+        guard let d = try? JSONEncoder().encode(v) else { return }
+        UserDefaults.standard.set(d, forKey: key(host))
+    }
+
+    static func clear(host: String) {
+        UserDefaults.standard.removeObject(forKey: key(host))
+    }
+}
+
+// MARK: - 定位用的网页（点哪记哪）
+
+final class LocateHolder: NSObject, ObservableObject {
+    enum Step: Equatable {
+        case popup(Int, Int)   // 当前第几个 / 总共几个
+        case toggle
+        case input
+        case cover
+        case done
+    }
+
+    @Published var step: Step = .popup(1, 1)
+    @Published var hint = ""
+    @Published var lastPicked = ""
+    @Published var showBox = true
+    @Published var loading = true
+
+    var locator = FnLocator()
+    var popupTotal = 1
+    var onDone: ((FnLocator) -> Void)?
+
+    private(set) var webView: WKWebView?
+    private var started = false
+    private var history: [(Step, FnLocator)] = []
+
+    func start(url: URL, popupCount: Int) {
+        guard !started else { return }
+        started = true
+        popupTotal = max(1, popupCount)
+        step = .popup(1, popupTotal)
+
+        let cc = WKUserContentController()
+        let proxy = WeakScriptProxy(self)
+        cc.add(proxy, name: "fnPick")
+        cc.addUserScript(WKUserScript(source: Self.pickScript, injectionTime: .atDocumentEnd,
+                                      forMainFrameOnly: false))
+
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .default()
+        cfg.allowsInlineMediaPlayback = true
+        cfg.userContentController = cc
+        let w = WKWebView(frame: .zero, configuration: cfg)
+        w.backgroundColor = .white
+        w.isOpaque = true
+        w.navigationDelegate = self
+        webView = w
+        pushHint()
+        w.load(URLRequest(url: url))
+    }
+
+    // MARK: 步骤推进
+
+    func pushHint() {
+        switch step {
+        case .popup(let i, let n):
+            hint = "点一下第 \(i) 个弹窗的「关闭 / 回头再说」按钮（共 \(n) 个）"
+        case .toggle:
+            hint = "点一下网页上的搜索放大镜按钮"
+        case .input:
+            hint = "搜索框应该已经弹出来了，点一下输入框本身"
+        case .cover:
+            hint = "手动输入一个漫画名并回车，进结果页后点一下那部漫画的封面图"
+        case .done:
+            hint = "定位完成"
+        }
+    }
+
+    private func snapshot() {
+        history.append((step, locator))
+    }
+
+    func undo() {
+        guard let last = history.popLast() else { return }
+        step = last.0
+        locator = last.1
+        lastPicked = ""
+        pushHint()
+    }
+
+    func reset() {
+        history = []
+        locator = FnLocator()
+        lastPicked = ""
+        step = .popup(1, popupTotal)
+        pushHint()
+    }
+
+    // MARK: 收到点击
+
+    func handle(body: Any) {
+        guard let s = body as? String,
+              let d = s.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return }
+        let sel = (obj["sel"] as? String) ?? ""
+        guard !sel.isEmpty else { return }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.snapshot()
+            self.lastPicked = sel
+
+            switch self.step {
+            case .popup(let i, let n):
+                self.locator.popups.append(sel)
+                if i < n {
+                    self.step = .popup(i + 1, n)
+                } else {
+                    self.step = .toggle
+                }
+                self.pushHint()
+                self.probeInput()
+
+            case .toggle:
+                self.locator.toggle = sel
+                self.step = .input
+                self.pushHint()
+                self.probeInput()
+
+            case .input:
+                self.locator.input = sel
+                self.step = .cover
+                self.pushHint()
+
+            case .cover:
+                self.locator.cover = (obj["imgSel"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? sel
+                self.locator.coverTag = (obj["imgTag"] as? String) ?? (obj["tag"] as? String) ?? ""
+                self.locator.coverClass = (obj["imgCls"] as? String) ?? (obj["cls"] as? String) ?? ""
+                self.locator.coverText = (obj["alt"] as? String) ?? ""
+                self.locator.savedAt = Date().timeIntervalSince1970
+                self.step = .done
+                self.pushHint()
+
+            case .done:
+                break
+            }
+        }
+    }
+
+    /// 点完放大镜后自动找一下可见的搜索输入框，省掉一步
+    private func probeInput() {
+        guard let w = webView else { return }
+        w.evaluateJavaScript(Self.probeInputJS) { [weak self] v, _ in
+            guard let self, let s = v as? String, !s.isEmpty else { return }
+            DispatchQueue.main.async {
+                if self.locator.input.isEmpty, self.step == .input {
+                    self.locator.input = s
+                    self.lastPicked = s
+                    self.step = .cover
+                    self.pushHint()
+                }
+            }
+        }
+    }
+
+    func finish() {
+        locator.savedAt = Date().timeIntervalSince1970
+        onDone?(locator)
+    }
+
+    // MARK: 注入脚本
+
+    /// 点哪记哪：capture 阶段拿元素，生成 CSS 路径 + 兜底特征；点封面时把里面的 img 也记上
+    static let pickScript = """
+    (function(){
+      function cssPath(el){
+        if (!el || el.nodeType !== 1) return '';
+        if (el.id) { try { return '#' + CSS.escape(el.id); } catch(e) {} }
+        var parts = [], n = 0, cur = el;
+        while (cur && cur.nodeType === 1 && n < 8) {
+          var s = cur.tagName.toLowerCase();
+          if (cur.classList && cur.classList.length) {
+            var c = Array.prototype.slice.call(cur.classList, 0, 2)
+              .map(function(x){ return '.' + CSS.escape(x); }).join('');
+            s += c;
+          }
+          var p = cur.parentElement;
+          if (p) {
+            var idx = Array.prototype.indexOf.call(p.children, cur) + 1;
+            s += ':nth-child(' + idx + ')';
+          }
+          parts.unshift(s);
+          if (cur.tagName === 'BODY') break;
+          cur = p; n++;
+        }
+        return parts.join(' > ');
+      }
+      function info(el){
+        var img = (el.tagName === 'IMG') ? el : (el.querySelector ? el.querySelector('img') : null);
+        return {
+          sel: cssPath(el),
+          tag: el.tagName || '',
+          cls: (typeof el.className === 'string' ? el.className : '') || '',
+          text: (el.innerText || el.value || '').replace(/\\s+/g,' ').slice(0, 40),
+          alt: (img && img.getAttribute('alt')) || el.getAttribute && (el.getAttribute('alt') || '') || '',
+          imgSel: img ? cssPath(img) : '',
+          imgTag: img ? 'IMG' : '',
+          imgCls: (img && typeof img.className === 'string') ? img.className : '',
+          src: (img && img.getAttribute('src')) || ''
+        };
+      }
+      var last = 0;
+      function fire(el){
+        var now = Date.now();
+        if (now - last < 300) return;
+        last = now;
+        try { window.webkit.messageHandlers.fnPick.postMessage(JSON.stringify(info(el))); } catch(e) {}
+      }
+      document.addEventListener('click', function(ev){
+        if (ev.target && ev.target.nodeType === 1) fire(ev.target);
+      }, true);
+      document.addEventListener('touchend', function(ev){
+        var t = ev.target;
+        if (t && t.nodeType === 1) fire(t);
+      }, true);
+    })();
+    """
+
+    /// 找页面上可见的搜索输入框
+    static let probeInputJS = """
+    (function(){
+      function cssPath(el){
+        if (!el || el.nodeType !== 1) return '';
+        if (el.id) { try { return '#' + CSS.escape(el.id); } catch(e) {} }
+        var parts = [], n = 0, cur = el;
+        while (cur && cur.nodeType === 1 && n < 6) {
+          var s = cur.tagName.toLowerCase();
+          if (cur.classList && cur.classList.length) {
+            s += '.' + CSS.escape(cur.classList[0]);
+          }
+          var p = cur.parentElement;
+          if (p) { s += ':nth-child(' + (Array.prototype.indexOf.call(p.children, cur) + 1) + ')'; }
+          parts.unshift(s);
+          if (cur.tagName === 'BODY') break;
+          cur = p; n++;
+        }
+        return parts.join(' > ');
+      }
+      var list = document.querySelectorAll('input');
+      for (var i = 0; i < list.length; i++) {
+        var el = list[i];
+        var t = (el.getAttribute('type') || 'text').toLowerCase();
+        if (t !== 'search' && t !== 'text') continue;
+        var r = el.getBoundingClientRect();
+        if (r.width < 20 || r.height < 10) continue;
+        var st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
+        return cssPath(el);
+      }
+      return '';
+    })()
+    """
+}
+
+// MARK: - 全屏定位界面
+
+struct ComicLocateView: View {
+    let startURL: URL
+    let popupCount: Int
+    let onDone: (FnLocator) -> Void
+    let onCancel: () -> Void
+
+    @StateObject private var holder = LocateHolder()
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color(hex: 0xF3F5F9).ignoresSafeArea()
+
+            if let w = holder.webView {
+                WebBox(web: w)
+                    .ignoresSafeArea(edges: .bottom)
+            }
+
+            VStack(spacing: 0) {
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(stepTitle)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(FnColor.ink)
+                        Text(holder.hint)
+                            .font(.system(size: 12))
+                            .foregroundStyle(FnColor.meta)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !holder.lastPicked.isEmpty {
+                            Text("已记录：" + holder.lastPicked)
+                                .font(.system(size: 10))
+                                .foregroundStyle(FnColor.green)
+                                .lineLimit(2)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        holder.showBox.toggle()
+                    } label: {
+                        Image(systemName: holder.showBox ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(FnColor.meta)
+                            .frame(width: 30, height: 30)
+                            .background(Color.white.opacity(0.9), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    Button {
+                        onCancel()
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(FnColor.meta)
+                            .frame(width: 30, height: 30)
+                            .background(Color.white.opacity(0.9), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color.white.opacity(0.94))
+                .opacity(holder.showBox ? 1 : 0.001)
+
+                Spacer(minLength: 0)
+
+                if holder.showBox {
+                    HStack(spacing: 8) {
+                        FnButton(title: "撤销上一步", style: .white) { holder.undo() }
+                        FnButton(title: "重置", style: .white) { holder.reset() }
+                        FnButton(title: holder.step == .done ? "保存定位" : "跳过剩余",
+                                 style: .blue, disabled: holder.locator.cover.isEmpty) {
+                            holder.finish()
+                            dismiss()
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(Color.white.opacity(0.94))
+                }
+            }
+        }
+        .onAppear {
+            holder.onDone = onDone
+            holder.start(url: startURL, popupCount: popupCount)
+        }
+    }
+
+    private var stepTitle: String {
+        switch holder.step {
+        case .popup(let i, let n): return "第 1 步 · 定位弹窗关闭按钮（\(i)/\(n)）"
+        case .toggle: return "第 2 步 · 定位搜索放大镜"
+        case .input: return "第 3 步 · 定位搜索输入框"
+        case .cover: return "第 4 步 · 定位封面图"
+        case .done: return "定位完成"
+        }
+    }
+}
+
+/// 把 WKWebView 放进 SwiftUI（定位页和全屏旁观共用）
+struct WebBox: UIViewRepresentable {
+    let web: WKWebView
+    func makeUIView(context: Context) -> WKWebView { web }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+// MARK: - 小工具
+
+/// 弱引用代理，避免 WKUserContentController 强引用造成泄漏
+final class WeakScriptProxy: NSObject, WKScriptMessageHandler {
+    weak var target: LocateHolder?
+    init(_ t: LocateHolder) { target = t }
+    func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
+        target?.handle(body: m.body)
+    }
+}
+
+extension LocateHolder: WKNavigationDelegate {
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        loading = false
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        loading = false
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        loading = false
+    }
+}
