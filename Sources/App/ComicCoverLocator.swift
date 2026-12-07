@@ -71,8 +71,9 @@ final class LocateHolder: NSObject, ObservableObject {
     func start(url: URL, popupCount: Int) {
         guard !started else { return }
         started = true
-        popupTotal = max(1, popupCount)
-        step = .popup(1, popupTotal)
+        popupTotal = max(0, popupCount)
+        // 填 0 = 这个站没有弹窗，直接从放大镜开始
+        step = popupTotal == 0 ? .toggle : .popup(1, popupTotal)
 
         let cc = WKUserContentController()
         let proxy = WeakScriptProxy(self)
@@ -102,7 +103,7 @@ final class LocateHolder: NSObject, ObservableObject {
         case .toggle:
             hint = "点一下网页上的搜索放大镜按钮"
         case .input:
-            hint = "搜索框应该已经弹出来了，点一下输入框本身"
+            hint = "搜索框应该已经弹出来了，点一下输入框本身（没弹出来就点跳过）"
         case .cover:
             hint = "手动输入一个漫画名并回车，进结果页后点一下那部漫画的封面图"
         case .done:
@@ -126,8 +127,26 @@ final class LocateHolder: NSObject, ObservableObject {
         history = []
         locator = FnLocator()
         lastPicked = ""
-        step = .popup(1, popupTotal)
+        step = popupTotal == 0 ? .toggle : .popup(1, popupTotal)
         pushHint()
+    }
+
+    /// 这一步不需要 / 这个站没有，直接跳到下一步
+    func skipStep() {
+        snapshot()
+        lastPicked = ""
+        switch step {
+        case .popup:
+            step = .toggle
+        case .toggle:
+            step = .input
+        case .input:
+            step = .cover
+        case .cover, .done:
+            break
+        }
+        pushHint()
+        probeInput()
     }
 
     // MARK: 收到点击
@@ -308,80 +327,125 @@ struct ComicLocateView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        ZStack(alignment: .top) {
+        ZStack(alignment: .bottom) {
             Color(hex: 0xF3F5F9).ignoresSafeArea()
 
+            // 网页铺满整屏，顶部导航栏完全露出来，不会被任何浮层挡住
             if let w = holder.webView {
                 WebBox(web: w)
-                    .ignoresSafeArea(edges: .bottom)
+                    .ignoresSafeArea()
             }
 
-            VStack(spacing: 0) {
-                HStack(alignment: .top, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(stepTitle)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(FnColor.ink)
-                        Text(holder.hint)
-                            .font(.system(size: 12))
-                            .foregroundStyle(FnColor.meta)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if !holder.lastPicked.isEmpty {
-                            Text("已记录：" + holder.lastPicked)
-                                .font(.system(size: 10))
-                                .foregroundStyle(FnColor.green)
-                                .lineLimit(2)
-                        }
-                    }
-                    Spacer(minLength: 4)
-                    Button {
-                        holder.showBox.toggle()
-                    } label: {
-                        Image(systemName: holder.showBox ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(FnColor.meta)
-                            .frame(width: 30, height: 30)
-                            .background(Color.white.opacity(0.9), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    Button {
-                        onCancel()
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(FnColor.meta)
-                            .frame(width: 30, height: 30)
-                            .background(Color.white.opacity(0.9), in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(Color.white.opacity(0.94))
-                .opacity(holder.showBox ? 1 : 0.001)
-
-                Spacer(minLength: 0)
-
-                if holder.showBox {
-                    HStack(spacing: 8) {
-                        FnButton(title: "撤销上一步", style: .white) { holder.undo() }
-                        FnButton(title: "重置", style: .white) { holder.reset() }
-                        FnButton(title: holder.step == .done ? "保存定位" : "跳过剩余",
-                                 style: .blue, disabled: holder.locator.cover.isEmpty) {
-                            holder.finish()
+            // 关闭按钮单独浮在右下角（不压网页顶部导航）
+            if holder.showBox {
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    HStack {
+                        Spacer()
+                        Button {
+                            onCancel()
                             dismiss()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 32)
+                                .background(Color.black.opacity(0.5), in: Circle())
                         }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 10)
+                        .padding(.bottom, 6)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .background(Color.white.opacity(0.94))
                 }
+                .allowsHitTesting(true)
+            }
+
+            // 提示与按钮全部放到底部，只挡网页最下面一点点，上面导航可以正常点
+            if holder.showBox {
+                bottomPanel
+            } else {
+                Button {
+                    holder.showBox = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.up")
+                        Text(stepTitle)
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(FnColor.ink)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(.white.opacity(0.95), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 14)
             }
         }
         .onAppear {
             holder.onDone = onDone
             holder.start(url: startURL, popupCount: popupCount)
+        }
+    }
+
+    private var bottomPanel: some View {
+        VStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(stepTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(FnColor.ink)
+                    Text(holder.hint)
+                        .font(.system(size: 11))
+                        .foregroundStyle(FnColor.meta)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !holder.lastPicked.isEmpty {
+                        Text("已记录：" + holder.lastPicked)
+                            .font(.system(size: 9))
+                            .foregroundStyle(FnColor.green)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+                Button {
+                    holder.showBox = false
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(FnColor.meta)
+                        .frame(width: 28, height: 28)
+                        .background(Color(hex: 0xF2F4F7), in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 8) {
+                FnButton(title: skipTitle, style: .white) { holder.skipStep() }
+                    .frame(width: 96)
+                FnButton(title: "撤销", style: .white) { holder.undo() }
+                    .frame(width: 64)
+                FnButton(title: "保存定位", style: .blue,
+                         disabled: holder.locator.cover.isEmpty) {
+                    holder.finish()
+                    dismiss()
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 14)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) {
+            Divider()
+        }
+    }
+
+    private var skipTitle: String {
+        switch holder.step {
+        case .popup: return "没弹窗，跳过"
+        case .toggle: return "跳过放大镜"
+        case .input: return "跳过输入框"
+        case .cover: return "跳过"
+        case .done: return "跳过"
         }
     }
 

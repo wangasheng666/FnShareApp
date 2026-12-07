@@ -48,7 +48,7 @@ struct ComicCoverSheet: View {
         .onChange(of: home) { _, _ in reloadLocator() }
         .fullScreenCover(isPresented: $showLocate) {
             ComicLocateView(startURL: locateURL ?? URL(string: "https://nnhm6.com/")!,
-                            popupCount: max(1, popupCount),
+                            popupCount: max(0, popupCount),
                             onDone: { got in
                                 locator = got
                                 FnLocatorStore.save(got, host: currentHost)
