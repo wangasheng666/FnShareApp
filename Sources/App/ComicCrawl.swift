@@ -273,7 +273,8 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         let zipSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
         say("ZIP：\(rawTitle).zip（\(byteText(zipSize))）")
 
-        // 7. 回传到 NAS 当前文件夹
+        // 7. 回传到 NAS 当前文件夹（手机本地不留备份）
+        var uploaded = false
         if let server = server, !folder.isEmpty {
             do {
                 say("上传 ZIP 到 \(folder)…")
@@ -290,12 +291,27 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                                                             to: imgFolder + "/\(rawTitle).JPEG")
                     say("封面已上传到 图片/")
                 }
+                uploaded = true
             } catch {
                 say("上传失败：\(error.localizedDescription)")
             }
         }
 
-        finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章，ZIP \(byteText(zipSize))\n本地：文件App/飞牛共享/漫画爬取/\(rawTitle).zip"
+        if uploaded {
+            // 上传成功就把临时文件全清掉，不占手机空间
+            try? FileManager.default.removeItem(at: base)
+            finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章\n已保存：\(folder)/\(rawTitle).zip"
+        } else {
+            // 没连 NAS 或上传失败，才落地一份，避免白干
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("漫画爬取", isDirectory: true)
+            try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+            let fallback = docs.appendingPathComponent("\(rawTitle).zip")
+            try? FileManager.default.removeItem(at: fallback)
+            try? FileManager.default.copyItem(at: zipURL, to: fallback)
+            try? FileManager.default.removeItem(at: base)
+            finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章\n没传上 NAS，暂存到 App 文档/漫画爬取/\(rawTitle).zip"
+        }
         progress = 1
         say(finishedNote)
         onFinish()
@@ -322,28 +338,90 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         return w
     }
 
+    /// 打开网页：先正常导航（脚本型站点最完整）；导航失败/超时就退回「直接抓 HTML 再灌进网页容器」。
+    /// 很多韩漫站对 App 内的 WKWebView 导航会卡在挑战页或重定向，但它的正文 HTML 是服务端直出的，
+    /// 用 URLSession 抓一份、loadHTMLString 灌进去，querySelector 一样能用。
     private func loadPage(_ url: URL) async throws {
+        do {
+            try await navigate(url)
+            // 页面确实有内容才继续
+            let len = (try? await runJS("(document.body&&document.body.innerText?document.body.innerText.length:0)")) as? NSNumber
+            if (len?.intValue ?? 0) > 200 { return }
+        } catch {
+            say("  正常加载没成功（\(error.localizedDescription)），改抓 HTML")
+        }
+        let html = try await Self.fetchHTML(url)
+        try await loadHTML(html, base: url)
+        say("  已用 HTML 直读方式打开")
+    }
+
+    private func navigate(_ url: URL) async throws {
         guard let web = ensureWeb() else { throw CrawlError.message("网页容器创建失败") }
+        for attempt in 1...2 {
+            try await navigateOnce(web, url: url)
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            let len = (try? await runJS("(document.body&&document.body.innerText?document.body.innerText.length:0)")) as? NSNumber
+            if (len?.intValue ?? 0) > 200 { return }
+            if attempt == 2 { throw CrawlError.message("页面加载超时：\(url.host ?? "")") }
+            say("  页面像是空的，重试一次…")
+        }
+    }
+
+    private func navigateOnce(_ web: WKWebView, url: URL) async throws {
         var req = URLRequest(url: url)
-        req.timeoutInterval = 30
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-                     forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 25
+        req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("https://\(url.host ?? "")/", forHTTPHeaderField: "Referer")
         let token = UUID()
         timeoutToken = token
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             waiter = c
             web.load(req)
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 45_000_000_000)
+                try? await Task.sleep(nanoseconds: 40_000_000_000)
                 guard self.timeoutToken == token, let w = self.waiter else { return }
                 self.waiter = nil
                 w.resume(throwing: CrawlError.message("页面加载超时：\(url.host ?? "")"))
                 self.web?.stopLoading()
             }
         }
-        // 等页面把懒加载/脚本跑一会儿
-        try? await Task.sleep(nanoseconds: 900_000_000)
     }
+
+    private func loadHTML(_ html: String, base: URL) async throws {
+        guard let web = ensureWeb() else { throw CrawlError.message("网页容器创建失败") }
+        let token = UUID()
+        timeoutToken = token
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            waiter = c
+            web.loadHTMLString(html, baseURL: base)
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                guard self.timeoutToken == token, let w = self.waiter else { return }
+                self.waiter = nil
+                w.resume()
+            }
+        }
+        try? await Task.sleep(nanoseconds: 500_000_000)
+    }
+
+    nonisolated static func fetchHTML(_ url: URL) async throws -> String {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 30
+        req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                     forHTTPHeaderField: "Accept")
+        req.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200, data.count > 512 else {
+            throw CrawlError.message("抓 HTML 失败：HTTP \(code)")
+        }
+        if let s = String(data: data, encoding: .utf8) { return s }
+        if let s = String(data: data, encoding: .isoLatin1) { return s }
+        throw CrawlError.message("HTML 解码失败")
+    }
+
+    nonisolated static let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
     private func runJS(_ script: String) async throws -> Any? {
         guard let web = ensureWeb() else { throw CrawlError.message("网页容器创建失败") }
@@ -423,9 +501,10 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         return Int(digits)
     }
 
+    /// 抓取过程的中间文件放系统临时目录，上传完就删，不占手机可用容量
     private func localBase(title: String) -> URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let base = docs.appendingPathComponent("漫画爬取", isDirectory: true)
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ComicCrawl", isDirectory: true)
             .appendingPathComponent(sanitize(title), isDirectory: true)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         return base
@@ -649,7 +728,7 @@ struct ComicCrawlSheet: View {
                 Text("漫画爬取")
                     .font(.system(size: 19, weight: .bold))
                     .foregroundStyle(.white)
-                Text(folder.isEmpty ? "保存到 App 文档/漫画爬取" : "保存到 当前目录 + App 文档")
+                Text(folder.isEmpty ? "会暂存到 App 文档" : "打包 ZIP 直接存到 当前目录")
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.45))
             }
