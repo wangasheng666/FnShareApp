@@ -46,6 +46,8 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         status = s
         logText += (logText.isEmpty ? "" : "\n") + s
         if logText.count > 6000 { logText = String(logText.suffix(4000)) }
+        // 同时写一份到 App 文档/漫画爬取/运行日志.txt：万一闪退，日志还在，能看出卡在哪一步
+        Self.appendLogFile(s)
     }
 
     func cancel() {
@@ -54,6 +56,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         web?.stopLoading()
         waiter = nil
         running = false
+        UIApplication.shared.isIdleTimerDisabled = false
         say("已停止")
     }
 
@@ -71,6 +74,8 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         okCount = 0
         badCount = 0
         finishedNote = ""
+        // 爬取期间别锁屏：一锁屏系统会把后台的下载/上传掐掉，看起来就像「闪退，什么都没存」
+        UIApplication.shared.isIdleTimerDisabled = true
         task = Task { [weak self] in
             guard let self else { return }
             do {
@@ -79,6 +84,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             } catch {
                 self.say("失败：\(error.localizedDescription)")
             }
+            UIApplication.shared.isIdleTimerDisabled = false
             self.running = false
             self.task = nil
         }
@@ -129,6 +135,8 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             .replacingOccurrences(of: "》", with: "")
             .replacingOccurrences(of: " - 鸟鸟韩漫", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        // 标题进文件名前先洗一遍：\ / : * ? " < > | 这些会让 SMB 存盘直接失败
+        rawTitle = cleanName(rawTitle)
         if rawTitle.isEmpty { rawTitle = "未命名漫画" }
         title = rawTitle
         say("标题：\(rawTitle)")
@@ -153,26 +161,45 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         try? FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
         var onDisk: [(name: String, url: URL)] = []
 
-        // 4. 封面
+        // 4. 封面：先下载，名字用（清洗过的）标题，然后立刻传到 NAS 当前目录/图片/ 并马上提示成功
         if let cs = meta["cover"] as? String, !cs.isEmpty, let cu = URL(string: cs) {
             let coverName = "\(rawTitle).JPEG"
             let dest = imgDir.appendingPathComponent(coverName)
+            var coverData: Data?
             do {
                 let d = try await Self.fetchData(cu, referer: url.absoluteString)
-                guard isImageData(d) else { throw CrawlError.message("封面不是图片") }
-                try d.write(to: dest, options: .atomic)
+                if isImageData(d) { coverData = d }
+            } catch {
+                if let d = try? await fetchViaWeb(cu, web: web), isImageData(d) { coverData = d }
+            }
+            if let d = coverData {
+                try? d.write(to: dest, options: .atomic)
                 onDisk.append((coverName, dest))
                 say("封面已下载：\(coverName)")
-            } catch {
-                // 直连失败，退回网页里取
-                if let d = try? await fetchViaWeb(cu, web: web), isImageData(d) {
-                    try? d.write(to: dest, options: .atomic)
-                    onDisk.append((coverName, dest))
-                    say("封面已下载（网页取图）：\(coverName)")
+                if let server, !folder.isEmpty {
+                    let picFolder = folder + "/图片"
+                    if await SMBStore.shared.ensureFolder(server: server, password: password, path: picFolder) {
+                        do {
+                            try await SMBStore.shared.uploadChunked(server: server, password: password,
+                                                                    from: dest,
+                                                                    to: picFolder + "/" + coverName,
+                                                                    chunk: 512 * 1024)
+                            say("✅ 封面已保存：图片/\(coverName)")
+                            finishedNote = "封面已保存：当前目录/图片/\(coverName)"
+                        } catch {
+                            say("封面存到 图片/ 失败：\(error.localizedDescription)")
+                        }
+                    } else {
+                        say("图片目录建不出来：\(picFolder)")
+                    }
                 } else {
-                    say("封面下载失败：\(error.localizedDescription)")
+                    say("封面已在本地：\(coverName)（本次没连 NAS，收尾再一起处理）")
                 }
+            } else {
+                say("封面下载失败，继续抓正文")
             }
+        } else {
+            say("没有解析到封面地址，跳过封面")
         }
 
         // 5. 逐章抓图
@@ -211,7 +238,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             let jobs: [(URL, String)] = imgs.compactMap { it in
                 guard let s = it["s"] as? String, let u = URL(string: s) else { return nil }
                 let idx = it["i"] as? String ?? "0"
-                let name = "\(rawTitle)_\(sanitize(chapterName))_\(idx).JPEG"
+                let name = "\(rawTitle)_\(cleanName(chapterName, limit: 40))_\(idx).JPEG"
                 return (u, name)
             }
 
@@ -257,7 +284,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                     }
                 }
                 let done = min(chunk + 6, jobs.count)
-                progress = (Double(ci) + Double(done) / Double(max(1, jobs.count))) / Double(sorted.count)
+                progress = ((Double(ci) + Double(done) / Double(max(1, jobs.count))) / Double(sorted.count)) * 0.5
                 status = "[\(ci + 1)/\(sorted.count)] \(chapterName) · \(done)/\(jobs.count)"
             }
             // 这一章的图下完，把网页容器清空：不清的话 29 章下来的图片会被 WebKit 一路缓存，
@@ -269,19 +296,26 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
         // 6. 打包（先把网页容器整个拆掉，把几百 MB 还回系统再动 ZIP）
         teardownWeb()
-        say("正在打包 ZIP…")
+        URLCache.shared.removeAllCachedResponses()
+        say("正在打包 ZIP…（共 \(onDisk.count) 个文件）")
+        progress = 0.5
         let zipURL = base.appendingPathComponent("\(rawTitle).zip")
         try? FileManager.default.removeItem(at: zipURL)
-        try FnZipStore.write(folder: imgDir, files: onDisk.map { $0.name }, to: zipURL)
+        let zipFiles = onDisk.map { $0.name }
+        let srcDir = imgDir
+        // 打包放到后台线程，别把主线程堵死（主线程长时间卡住会被系统看门狗干掉）
+        try await Task.detached(priority: .utility) {
+            try FnZipStore.write(folder: srcDir, files: zipFiles, to: zipURL)
+        }.value
         let attrs = try? FileManager.default.attributesOfItem(atPath: zipURL.path)
         let zipSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-        say("ZIP：\(rawTitle).zip（\(byteText(zipSize))）")
+        say("ZIP 已生成：\(rawTitle).zip（\(byteText(zipSize))）")
 
         // 7. 回传到 NAS 当前文件夹（手机本地不留备份）
         var uploaded = false
         if let server = server, !folder.isEmpty {
             do {
-                say("上传 ZIP 到 \(folder)…")
+                say("上传 ZIP 到 \(folder)…（\(byteText(zipSize))）")
                 _ = await SMBStore.shared.ensureFolder(server: server, password: password, path: folder)
                 var upErr: Error?
                 for round in 1...2 {
@@ -290,7 +324,15 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                         try await SMBStore.shared.uploadChunked(server: server, password: password,
                                                                 from: zipURL,
                                                                 to: folder + "/" + rawTitle + ".zip",
-                                                                chunk: 1024 * 1024)
+                                                                chunk: 512 * 1024,
+                                                                progress: { done, total in
+                                                                    Task { @MainActor in
+                                                                        guard total > 0 else { return }
+                                                                        let p = Double(done) / Double(total)
+                                                                        self.status = "上传 ZIP \(Int(p * 100))%（\(self.byteText(Int(done)))/\(self.byteText(Int(total)))）"
+                                                                        self.progress = 0.5 + p * 0.48
+                                                                    }
+                                                                })
                         upErr = nil
                         break
                     } catch {
@@ -300,15 +342,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                     }
                 }
                 if let upErr { throw upErr }
-                say("ZIP 已上传")
-                let imgFolder = folder + "/图片"
-                if await SMBStore.shared.ensureFolder(server: server, password: password, path: imgFolder),
-                   let cover = onDisk.first(where: { $0.name == "\(rawTitle).JPEG" }) {
-                    try await SMBStore.shared.uploadChunked(server: server, password: password,
-                                                            from: cover.url,
-                                                            to: imgFolder + "/\(rawTitle).JPEG")
-                    say("封面已上传到 图片/")
-                }
+                say("✅ ZIP 已保存：\(folder)/\(rawTitle).zip")
                 uploaded = true
             } catch {
                 say("上传失败：\(error.localizedDescription)")
@@ -318,7 +352,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         if uploaded {
             // 上传成功就把临时文件全清掉，不占手机空间
             try? FileManager.default.removeItem(at: base)
-            finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章\n已保存：\(folder)/\(rawTitle).zip"
+            finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章\nZIP：\(folder)/\(rawTitle).zip\n封面：\(folder)/图片/\(rawTitle).JPEG"
         } else {
             // 没连 NAS 或上传失败，才落地一份，避免白干
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -576,9 +610,49 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         return String(arr.dropFirst().dropLast())
     }
 
+    /// 每一步都往 App 文档/漫画爬取/运行日志.txt 追一行：万一中途闪退，日志还在，能看出停在哪一步
+    nonisolated static func appendLogFile(_ line: String) {
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let dir = docs.appendingPathComponent("漫画爬取", isDirectory: true)
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let f = dir.appendingPathComponent("运行日志.txt")
+        let df = DateFormatter()
+        df.dateFormat = "MM-dd HH:mm:ss"
+        let text = "[\(df.string(from: Date()))] \(line)\n"
+        let d = Data(text.utf8)
+        if let h = try? FileHandle(forWritingTo: f) {
+            h.seekToEndOfFile()
+            h.write(d)
+            try? h.close()
+        } else {
+            try? d.write(to: f)
+        }
+        if let attrs = try? fm.attributesOfItem(atPath: f.path),
+           let sz = attrs[.size] as? NSNumber, sz.intValue > 262144,
+           let t = try? String(contentsOf: f, encoding: .utf8) {
+            try? String(t.suffix(130000)).write(to: f, atomically: true, encoding: .utf8)
+        }
+    }
+
     private func sanitize(_ s: String) -> String {
-        let bad = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t")
-        return s.components(separatedBy: bad).joined()
+        cleanName(s, limit: 200)
+    }
+
+    /// 文件名清洗：\ / : * ? " < > | 以及各种全角写法、控制字符全部剔掉，
+    /// 结尾的点和空格也去掉（SMB/iOS 存盘都会因为这些符号失败）
+    private func cleanName(_ s: String, limit: Int = 80) -> String {
+        let forbidden = Set<Character>("/\\:*?\"<>|／＼：＊？“”‘’＜＞｜\n\r\t\u{0000}\u{0001}\u{0002}")
+        var out = String(s.filter { !forbidden.contains($0) })
+        out = out.replacingOccurrences(of: "  ", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while out.hasSuffix(".") || out.hasSuffix(" ") {
+            out.removeLast()
+        }
+        if out.count > limit { out = String(out.prefix(limit)) }
+        return out
     }
 
     private func chapterNumber(_ s: String) -> Int? {
