@@ -1,0 +1,58 @@
+name: Build IPA 14
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - name: 取代码
+        uses: actions/checkout@v4
+      - name: 安装 XcodeGen 与 CocoaPods
+        run: |
+          brew install xcodegen
+          gem install cocoapods --no-document
+          xcodebuild -version
+          xcodegen --version
+          pod --version
+      - name: 生成工程
+        run: |
+          xcodegen generate
+          pod install --repo-update
+          ls -la
+      - name: 解析 Swift Package 依赖
+        run: |
+          xcodebuild -resolvePackageDependencies -workspace FnShare.xcworkspace -scheme FnShare -clonedSourcePackagesDirPath SPM
+      - name: 编译（不签名）
+        run: |
+          set -o pipefail
+          xcodebuild -workspace FnShare.xcworkspace -scheme FnShare -configuration Release -sdk iphoneos -derivedDataPath build -clonedSourcePackagesDirPath SPM -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CODE_SIGN_ENTITLEMENTS="" build 2>&1 | tee build.log
+      - name: 显示日志尾部
+        if: always()
+        run: tail -160 build.log || true
+      - name: 打包 ipa
+        run: |
+          APP_PATH=$(find build/Build/Products -name "FnShare.app" -type d | head -1)
+          echo "APP: $APP_PATH"
+          if [ -z "$APP_PATH" ]; then echo "没有找到 FnShare.app"; exit 1; fi
+          rm -rf Payload; mkdir -p Payload; cp -R "$APP_PATH" Payload/
+          APP_NAME=$(basename "$APP_PATH")
+          mkdir -p "Payload/$APP_NAME/Frameworks"
+          for d in build/Build/Products/Release-iphoneos/PackageFrameworks; do
+            if [ -d "$d" ]; then
+              for fw in "$d"/*.framework; do
+                [ -d "$fw" ] || continue
+                b=$(basename "$fw")
+                if [ ! -e "Payload/$APP_NAME/Frameworks/$b" ]; then cp -R "$fw" "Payload/$APP_NAME/Frameworks/"; fi
+              done
+            fi
+          done
+          zip -qr FnShare-unsigned.ipa Payload
+          ls -lh FnShare-unsigned.ipa
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: FnShare-ipa
+          path: FnShare-unsigned.ipa
+          if-no-files-found: error
