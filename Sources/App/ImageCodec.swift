@@ -158,7 +158,10 @@ enum FnImageCodec {
             var s = min(CGFloat(scale), want / w)
             let cap: CGFloat = 12_000_000
             if w * h * s * s > cap { s = sqrt(cap / (w * h)) }
-            if s > 1.02, let out = lanczos(img, s) { img = out; w *= s; h *= s; upscaled = true }
+            if s > 1.02 {
+                // 普通 lanczos 会把 JPEG 的块噪点一起放大成颗粒；后面紧跟一步降噪把它洗掉
+                if let out = lanczos(img, s) { img = out; w *= s; h *= s; upscaled = true }
+            }
         }
 
         // 2) 降噪：放大过的页一定要降一次，把被放大的 JPEG 块噪点压掉；
@@ -167,16 +170,17 @@ enum FnImageCodec {
             let nr = CIFilter.noiseReduction()
             nr.inputImage = img
             // 放大过的用低强度（只洗噪点不糊线），未放大的按档位
-            nr.noiseLevel = upscaled ? 0.012 : (0.006 * Float(level))
-            nr.sharpness = 0.0          // 不在这里补锐化，避免和下面的 unsharp 叠加出白边
+            nr.noiseLevel = upscaled ? 0.010 : (0.005 * Float(level))
+            nr.sharpness = 0.0          // 不在这里补锐化
             if let out = nr.outputImage { img = out }
         }
 
-        // 3) 结构锐化：半径大、幅度小 —— 让线条/文字边界变实，但不会把噪点点亮
+        // 3) 只留一点点结构锐化（幅度压到很低）——真正的清晰度交给后面的 AI 超分；
+        //    这里给多了就是上一版那种「白底一圈灰脏边」
         let us = CIFilter.unsharpMask()
         us.inputImage = img
-        us.radius = upscaled ? 2.0 : 1.6
-        us.intensity = 0.10 + 0.045 * Float(level)      // 0.10 / 0.145 / 0.19 / 0.235
+        us.radius = upscaled ? 2.2 : 1.8
+        us.intensity = 0.06 + 0.025 * Float(level)      // 0.06 / 0.085 / 0.11 / 0.135
         if let out = us.outputImage { img = out }
 
         let rect = img.extent

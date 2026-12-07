@@ -62,8 +62,18 @@ final class FnWaifu2x {
         return e ?? "就绪（2 倍 anime，降噪 0–3）"
     }
 
+    private let runLock = NSLock()
+
     /// 2 倍放大，失败返回 nil 并给出原因。务必在后台线程调用
+    /// 内部串行（同一时刻只跑一个推理）：预读会同时排进来好几页，
+    /// 并发跑 ANE 反而互相抢资源、发热、变慢，还容易内存峰值炸掉
     func upscale(_ cg: CGImage, denoise: Int) -> (UIImage?, String) {
+        runLock.lock()
+        defer { runLock.unlock() }
+        return upscaleLocked(cg, denoise: denoise)
+    }
+
+    private func upscaleLocked(_ cg: CGImage, denoise: Int) -> (UIImage?, String) {
         guard let (model, inputName, outputName) = load(denoise: denoise) else {
             return (nil, lastError ?? "模型不可用")
         }
@@ -78,9 +88,14 @@ final class FnWaifu2x {
         let coreW = max(16, inW - 2 * shrink)
         let coreH = max(16, inH - 2 * shrink)
 
-        // 控制耗时/内存：源图最长边超过 1500 先缩一下，输出最大 3000
+        // 控制耗时/内存：改按「像素总量」限制（原来是按最长边 1500）
+        // 条漫是 640×3733 这种 1:6 的长条，按最长边缩会把宽度压到 257，2 倍后也才 514，
+        // 摊满 1179 宽的屏就糊了。按像素总量限制能保住原始宽度，AI 超分才有效果。
         var src = cg
-        if max(cg.width, cg.height) > 1500, let small = resize(cg, maxSide: 1500) { src = small }
+        let budget = 5_000_000.0
+        if Double(cg.width) * Double(cg.height) > budget, let small = resize(cg, maxPixels: budget) {
+            src = small
+        }
         let w = src.width, h = src.height
         guard w > 1, h > 1, let planes = rgbPlanes(src) else { return (nil, "取像素失败") }
 
@@ -234,6 +249,21 @@ final class FnWaifu2x {
     private func resize(_ cg: CGImage, maxSide: CGFloat) -> CGImage? {
         let w = CGFloat(cg.width), h = CGFloat(cg.height)
         let scale = maxSide / max(w, h)
+        guard scale < 1 else { return cg }
+        let img = CIImage(cgImage: cg)
+        let f = CIFilter.lanczosScaleTransform()
+        f.inputImage = img
+        f.scale = Float(scale)
+        f.aspectRatio = 1
+        guard let out = f.outputImage else { return nil }
+        return CIContext().createCGImage(out, from: out.extent)
+    }
+
+    /// 按像素总量缩（保住长宽比，不按最长边一刀切）
+    private func resize(_ cg: CGImage, maxPixels: Double) -> CGImage? {
+        let w = CGFloat(cg.width), h = CGFloat(cg.height)
+        guard w > 1, h > 1 else { return cg }
+        let scale = sqrt(maxPixels / (Double(w) * Double(h)))
         guard scale < 1 else { return cg }
         let img = CIImage(cgImage: cg)
         let f = CIFilter.lanczosScaleTransform()

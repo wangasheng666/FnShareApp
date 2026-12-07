@@ -117,6 +117,7 @@ final class ComicModel: ObservableObject {
     @Published var srcKinds: [Int: String] = [:]
     private(set) var lastRatio: CGFloat = 1.42
     private var aiRunning: Set<Int> = []
+    private var aiQueued: Set<Int> = []
     private var origCache: [Int: UIImage] = [:]
     private var fetching: Set<Int> = []
     private let trace = FnZipTrace()
@@ -508,6 +509,7 @@ final class ComicModel: ObservableObject {
         cache.removeAll()
         aiCache.removeAll()
         aiRunning.removeAll()
+        aiQueued.removeAll()
         origCache.removeAll()
         pageErrors.removeAll()
         reloadToken += 1
@@ -574,6 +576,7 @@ final class ComicModel: ObservableObject {
                     srcSizes[index] = CGSize(width: img.size.width, height: img.size.height)
                     srcKinds[index] = "PDF"
                     remember(img, index: index)
+                    if enh.active { startAI(index: index, image: img) }
                     if !silent {
                         note("第 \(index + 1) 页就绪（PDF「\(nm)」第 \(page) 页，\(Int(img.size.width))×\(Int(img.size.height))）")
                     }
@@ -627,6 +630,8 @@ final class ComicModel: ObservableObject {
                 if let img {
                     pageErrors[index] = nil
                     remember(img, index: index)
+                    // 增强开着就顺手起一次 AI 超分：先上预览，算完自己换成干净的那张
+                    if mode.active { startAI(index: index, data: data) }
                     if !silent {
                         note("第 \(index + 1) 页就绪（\(data.count) 字节，\(FnImageCodec.kind(data))，\(Int(img.size.width))×\(Int(img.size.height))）")
                     }
@@ -646,40 +651,77 @@ final class ComicModel: ObservableObject {
         return nil
     }
 
-    /// 后台跑 Waifu2x：完成一页就发一次通知，界面自己换图
+    /// 后台跑 Waifu2x（anime 2 倍模型，降噪档位直接选模型）：完成一页就发一次通知，界面自己换图
+    /// 这个是「画质增强」的真正主体 —— GPU 那条链路只做即时预览，干净柔和的线条靠它
     private func startAI(index: Int, data: Data) {
-        guard aiCache[index] == nil, !aiRunning.contains(index) else { return }
+        guard enhance.active, aiCache[index] == nil, !aiRunning.contains(index) else { return }
+        // 全图解码，但要够宽：这一页摊满屏至少要 targetPixel 宽，否则放大也没用
+        let need = max(targetPixel, 1200)
+        guard let cg = FnImageCodec.decodeFull(data, maxSide: max(need * 1.2, 2000)) else {
+            note("第 \(index + 1) 页 AI 跳过：读不出像素")
+            return
+        }
+        runAI(index: index, cg: cg)
+    }
+
+    /// PDF 页也走同一个 AI：拿刚渲染出来的画面直接放大
+    private func startAI(index: Int, image: UIImage) {
+        guard enhance.active, aiCache[index] == nil, !aiRunning.contains(index) else { return }
+        guard let cg = image.cgImage else { return }
+        runAI(index: index, cg: cg)
+    }
+
+    private func runAI(index: Int, cg: CGImage) {
         aiRunning.insert(index)
         let level = enhance.denoise
-        let side = max(targetPixel * 1.6, 1600)
-        note("第 \(index + 1) 页开始 AI 放大（降噪 \(level)，源图上限 \(Int(side))px）")
+        aiQueued.insert(index)
+        note("第 \(index + 1) 页开始 AI 超分（降噪 \(level)，源 \(cg.width)×\(cg.height)）")
         Task { [weak self] in
             guard let self else { return }
-            guard let cg = FnImageCodec.decodeFull(data, maxSide: side) else {
-                self.aiRunning.remove(index)
-                self.note("第 \(index + 1) 页 AI 失败：读不出像素")
-                return
-            }
             // 模型推理很重，绝不能放主线程
             let pair = await Task.detached(priority: .userInitiated) {
                 FnWaifu2x.shared.upscale(cg, denoise: level)
             }.value
-            let (img, why) = pair
             self.aiRunning.remove(index)
+            self.aiQueued.remove(index)
+            let (img, why) = pair
             if let img {
-                self.aiCache[index] = img
+                // 2 倍之后如果还是比屏幕窄（超长条漫被像素上限压了一点），再补一次放大铺满
+                var final = img
+                let need = max(self.targetPixel, 1200)
+                if img.size.width < need * 1.02,
+                   let cgImg = img.cgImage,
+                   let wider = self.lanczosToWidth(cgImg, width: need) {
+                    final = UIImage(cgImage: wider)
+                }
+                self.aiCache[index] = final
                 self.enhancedTick += 1
-                self.note("第 \(index + 1) 页 AI 完成（\(why)）→ \(Int(img.size.width))×\(Int(img.size.height))")
+                self.note("第 \(index + 1) 页 AI 完成（\(why)）→ \(Int(final.size.width))×\(Int(final.size.height))")
                 self.trimAI(around: index)
             } else {
-                self.note("第 \(index + 1) 页 AI 失败：\(why)（保留 GPU 增强版）")
+                self.note("第 \(index + 1) 页 AI 失败：\(why)（保留预览版）")
             }
             self.syncDiag()
         }
     }
 
-    private func trimAI(around index: Int) {
-        guard aiCache.count > 6 else { return }
+    /// 把一张图等比拉到指定像素宽（AI 输出还不够宽时补一次）
+    private func lanczosToWidth(_ cg: CGImage, width: CGFloat) -> CGImage? {
+        let w = CGFloat(cg.width)
+        guard w > 1, width > w + 1 else { return cg }
+        let s = width / w
+        var img = CIImage(cgImage: cg)
+        let lz = CIFilter.lanczosScaleTransform()
+        lz.inputImage = img
+        lz.scale = Float(s)
+        lz.aspectRatio = 1.0
+        guard let out = lz.outputImage else { return nil }
+        img = out
+        let ctx = CIContext(options: [.useSoftwareRenderer: false])
+        return ctx.createCGImage(img, from: img.extent)
+    }
+
+    private func trimAI(around index: Int) {        guard aiCache.count > 6 else { return }
         let keep = Set([index, index - 1, index + 1, index + 2])
         aiCache = aiCache.filter { keep.contains($0.key) }
     }
@@ -813,6 +855,18 @@ final class ComicModel: ObservableObject {
                         self.srcKinds[j] = "PDF"
                     }
                     self.remember(pic, index: j)
+                    // 预读页也提前把 AI 算好：滑过去时前后几页都是同一种观感，
+                    // 不会出现「上一页超分、下一页还是预览」
+                    if enh.active {
+                        switch self.sources[j] {
+                        case .image(let e):
+                            if let z = self.archive, let d = try? await z.read(e, password: self.zipPassword) {
+                                self.startAI(index: j, data: d)
+                            }
+                        case .pdf:
+                            self.startAI(index: j, image: pic)
+                        }
+                    }
                     self.trimCache(around: i)
                 }
             }
@@ -1287,7 +1341,7 @@ struct ComicReaderView: View {
                 Section {
                     Toggle("启用画质增强（会有额外功耗）", isOn: $enhanceOn)
                 } footer: {
-                    Text("开启后按倍数重新解码并锐化，翻页首次会比平时略慢；阅读时长按画面可看原图对比。")
+                    Text("开启后先用 GPU 做一版即时预览，随后在后台跑 anime 2 倍 AI 超分（线条干净、底色平滑，接近可达那套观感）。首张约 1–3 秒，会自动预读后两页；阅读时长按画面可看原图对比。降噪档位决定用哪个模型：0 不降噪、2–3 适合压缩过的小图（颗粒多）。")
                 }
                 Section("放大") {
                     Picker("放大倍数", selection: $enhanceScale) {
