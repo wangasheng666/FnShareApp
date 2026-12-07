@@ -92,7 +92,15 @@ final class ComicModel: ObservableObject {
 
     var archive: FnAnyArchive?
     private var allEntries: [FnZipArchive.Entry] = []
-    private(set) var imageEntries: [FnZipArchive.Entry] = []
+    /// 每一页的来源：压缩包里的图片，或者某个 PDF 的某一页（PDF 页按 PDF 名顺序展开）
+    enum PageSource {
+        case image(FnZipArchive.Entry)
+        case pdf(url: URL, page: Int, name: String)
+    }
+    private(set) var sources: [PageSource] = []
+    /// PDF 从压缩包里落到本地后的地址 / 页数（按条目序号索引）
+    private var pdfFiles: [Int: URL] = [:]
+    private var pdfPages: [Int: Int] = [:]
     var zipPassword: String?
     var enhance = FnEnhance()
     var targetPixel: CGFloat = 2400
@@ -166,7 +174,7 @@ final class ComicModel: ObservableObject {
         }
         guard let z = archive else { return }
         // 先把图片条目挑出来，验证时用真正的一张图，别拿 index.html 去验
-        if imageEntries.isEmpty { refresh(encoding: encoding) }
+        if sources.isEmpty { refresh(encoding: encoding) }
         note("开始验证密码（长度 \(p.count)）")
 
         let result = await verify(password: p, in: z)
@@ -205,15 +213,29 @@ final class ComicModel: ObservableObject {
         case failed(String)
     }
 
+    /// 验证密码用的条目：优先图片，其次 PDF（整包都是 PDF 的包），最后随便一个
+    private func firstVerifiableEntry() -> FnZipArchive.Entry? {
+        func ext(_ e: FnZipArchive.Entry) -> String {
+            (String(decoding: e.rawName, as: UTF8.self) as NSString).pathExtension.lowercased()
+        }
+        if let e = allEntries.first(where: { MediaKind.isImage(ext($0)) }) { return e }
+        if let e = allEntries.first(where: { ext($0) == "pdf" }) { return e }
+        return allEntries.first
+    }
+
     /// 只读第一张图来验证密码，不用等整包
     private func verify(password pwd: String, in z: FnAnyArchive) async -> VerifyResult {
-        let e = imageEntries.first ?? allEntries.first
-        guard let e else { return .ok }
+        let e = firstVerifiableEntry()        guard let e else { return .ok }
         note("验证用条目：\(String(decoding: e.rawName, as: UTF8.self))（\(e.cryptoName)）")
         do {
             let data = try await z.read(e, password: pwd)
             note("验证读取出 \(data.count) 字节，图片格式 \(FnImageCodec.kind(data))")
             if data.isEmpty { return .failed("读出来是 0 字节") }
+            // 整包都是 PDF 时，拿 PDF 验密码：能解密 + 文件头是 %PDF 就算对
+            if data.prefix(4) == Data([0x25, 0x50, 0x44, 0x46]) {
+                note("验证条目是 PDF，文件头正常（\(data.count) 字节）")
+                return .ok
+            }
             let img = await FnImageCodec.decodeAsync(data, maxPixel: 900, enhance: FnEnhance())
             if img == nil {
                 return .failed("解密解压都成功，但图片解不开（\(FnImageCodec.kind(data))）")
@@ -302,17 +324,17 @@ final class ComicModel: ObservableObject {
             syncDiag()
             return
         }
+        await preparePDFs(encoding: encoding)
         refresh(encoding: encoding)
-        guard !imageEntries.isEmpty else {
-            error = "压缩包里没有图片"
-            errorDetail = "识别到 \(allEntries.count) 个条目，但按当前编码没有一条是图片（可以换编码试试）"
+        guard !sources.isEmpty else {
+            error = "压缩包里没有图片，也没有 PDF"
+            errorDetail = "识别到 \(allEntries.count) 个条目，但按当前编码没有一条是图片或 PDF（可以换编码试试）"
             loading = false
             return
         }
         // 试读第一张，确认密码对不对
         if !encs.isEmpty {
-            let e = imageEntries[0]
-            let first = await fetchEntry(e, index: 0, silent: true)
+            let first = await fetchPage(index: 0, silent: true)
             syncDiag()
             if first == nil {
                 needsPassword = true
@@ -332,17 +354,79 @@ final class ComicModel: ObservableObject {
         prefetch(0)
     }
 
-    func refresh(encoding: FnComicEncoding) {
-        imageEntries = allEntries.filter { e in
-            let n = name(of: e, encoding: encoding).lowercased()
-            let ext = (n as NSString).pathExtension
-            return MediaKind.isImage(ext) && !n.hasPrefix("__macosx") && !n.contains("/.")
+    /// 把压缩包里的 PDF 落到本地缓存并数页数（只在第一次读这个包时做一遍）
+    private func preparePDFs(encoding: FnComicEncoding) async {
+        guard let z = archive else { return }
+        let pdfs = allEntries.filter {
+            let n = name(of: $0, encoding: encoding).lowercased()
+            return (n as NSString).pathExtension == "pdf" && !n.hasPrefix("__macosx") && !n.contains("/.")
         }
-        imageEntries.sort { FnUtils.naturalCompare(name(of: $0, encoding: encoding), name(of: $1, encoding: encoding)) }
-        pages = imageEntries.map { name(of: $0, encoding: encoding) }
+        guard !pdfs.isEmpty else { return }
+        status = "压缩包里是 PDF，正在准备（共 \(pdfs.count) 个）…"
+        note("发现 \(pdfs.count) 个 PDF 条目，准备落盘")
+        for (i, e) in pdfs.enumerated() {
+            if pdfFiles[e.index] != nil { continue }
+            let nm = name(of: e, encoding: encoding)
+            status = "正在准备 PDF \(i + 1)/\(pdfs.count)：\(nm)"
+            do {
+                let data = try await z.read(e, password: zipPassword)
+                let key = FnComicPdf.key(item.path + "#" + nm + "#\(e.uncompSize)")
+                if let url = FnComicPdf.store(data: data, key: key) {
+                    let n = FnComicPdf.pageCount(url)
+                    pdfFiles[e.index] = url
+                    pdfPages[e.index] = n
+                    note("PDF「\(nm)」\(data.count) 字节，\(n) 页")
+                    if n == 0 {
+                        note("PDF「\(nm)」读不出页数（可能损坏或加密）")
+                    }
+                } else {
+                    note("PDF「\(nm)」落盘失败")
+                }
+            } catch {
+                note("PDF「\(nm)」读取失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func refresh(encoding: FnComicEncoding) {
+        // 图片和 PDF 一起按名字自然排序（1、2、10 这种按数字比，PDF 一本接一本）
+        var items: [FnZipArchive.Entry] = []
+        for e in allEntries {
+            let n = name(of: e, encoding: encoding).lowercased()
+            if n.hasPrefix("__macosx") || n.contains("/.") { continue }
+            let ext = (n as NSString).pathExtension
+            if MediaKind.isImage(ext) || (ext == "pdf" && pdfFiles[e.index] != nil) {
+                items.append(e)
+            }
+        }
+        items.sort { FnUtils.naturalCompare(name(of: $0, encoding: encoding), name(of: $1, encoding: encoding)) }
+
+        var out: [PageSource] = []
+        var names: [String] = []
+        var pdfCount = 0
+        var imgCount = 0
+        for e in items {
+            let n = name(of: e, encoding: encoding)
+            let ext = (n as NSString).pathExtension.lowercased()
+            if ext == "pdf", let url = pdfFiles[e.index] {
+                let count = max(0, pdfPages[e.index] ?? 0)
+                guard count > 0 else { continue }
+                pdfCount += 1
+                for p in 1...count {
+                    out.append(.pdf(url: url, page: p, name: n))
+                    names.append(count > 1 ? "\(n) · \(p)/\(count)" : n)
+                }
+            } else {
+                imgCount += 1
+                out.append(.image(e))
+                names.append(n)
+            }
+        }
+        sources = out
+        pages = names
         cache.removeAll()
         pageErrors.removeAll()
-        note("按 \(encoding.title) 识别出 \(imageEntries.count) 张图")
+        note("按 \(encoding.title) 识别出 \(sources.count) 页（图片 \(imgCount) 张，PDF \(pdfCount) 个）")
     }
 
     func name(of e: FnZipArchive.Entry, encoding: FnComicEncoding) -> String {
@@ -366,8 +450,8 @@ final class ComicModel: ObservableObject {
 
     func image(at index: Int) async -> UIImage? {
         if let hit = cache[index] { return hit }
-        guard imageEntries.indices.contains(index) else { return nil }
-        let img = await fetchEntry(imageEntries[index], index: index)
+        guard sources.indices.contains(index) else { return nil }
+        let img = await fetchPage(index: index)
         if let img { trimCache(around: index) }
         prefetch(index)
         return img
@@ -376,18 +460,58 @@ final class ComicModel: ObservableObject {
     /// 长按对比用的原图（不增强，按屏幕尺寸解码，速度很快）
     func original(at index: Int) async -> UIImage? {
         if let hit = origCache[index] { return hit }
-        guard imageEntries.indices.contains(index), let z = archive else { return nil }
-        guard let d = try? await z.read(imageEntries[index], password: zipPassword) else { return nil }
-        let img = await FnImageCodec.decodeAsync(d, maxPixel: targetPixel, enhance: FnEnhance())
-        if let img { origCache[index] = img }
-        return img
+        guard sources.indices.contains(index) else { return nil }
+        switch sources[index] {
+        case .pdf(let url, let page, _):
+            let img = await Task.detached(priority: .userInitiated) {
+                FnComicPdf.render(url, page: page, maxPixel: targetPixel)
+            }.value
+            if let img { origCache[index] = img }
+            return img
+        case .image(let e):
+            guard let z = archive,
+                  let d = try? await z.read(e, password: zipPassword) else { return nil }
+            let img = await FnImageCodec.decodeAsync(d, maxPixel: targetPixel, enhance: FnEnhance())
+            if let img { origCache[index] = img }
+            return img
+        }
     }
 
     func retry(index: Int) async -> UIImage? {
         pageErrors[index] = nil
         cache[index] = nil
-        guard imageEntries.indices.contains(index) else { return nil }
-        return await fetchEntry(imageEntries[index], index: index)
+        guard sources.indices.contains(index) else { return nil }
+        return await fetchPage(index: index)
+    }
+
+    /// 按页取图：图片条目走原来的解码，PDF 页当场渲染
+    private func fetchPage(index: Int, silent: Bool = false) async -> UIImage? {
+        guard sources.indices.contains(index) else { return nil }
+        switch sources[index] {
+        case .image(let e):
+            return await fetchEntry(e, index: index, silent: silent)
+        case .pdf(let url, let page, let nm):
+            let pixel = aiPath ? targetPixel : decodePixel
+            var lastReason = ""
+            for attempt in 0..<2 {
+                if let img = await Task.detached(priority: .userInitiated, operation: {
+                    FnComicPdf.render(url, page: page, maxPixel: pixel)
+                }).value {
+                    pageErrors[index] = nil
+                    remember(img, index: index)
+                    if !silent {
+                        note("第 \(index + 1) 页就绪（PDF「\(nm)」第 \(page) 页，\(Int(img.size.width))×\(Int(img.size.height))）")
+                    }
+                    return img
+                }
+                lastReason = "PDF 渲染不出来（第 \(page) 页）"
+                note("第 \(index + 1) 页失败（第 \(attempt + 1) 次）：\(lastReason)")
+                if attempt == 0 { try? await Task.sleep(nanoseconds: 300_000_000) }
+            }
+            pageErrors[index] = lastReason
+            syncDiag()
+            return nil
+        }
     }
 
     /// 2 倍 + 开着增强 = 走 Waifu2x 模型；模型缺失时退回 GPU 滤镜
@@ -496,7 +620,7 @@ final class ComicModel: ObservableObject {
     func scanRatios(around index: Int) {
         guard archive != nil else { return }
         let lo = max(0, index + 3)
-        let hi = min(imageEntries.count - 1, index + 25)
+        let hi = min(sources.count - 1, index + 25)
         guard lo <= hi else { return }
         for j in lo...hi where ratios[j] == nil && !ratioAsked.contains(j) {
             ratioAsked.insert(j)
@@ -517,9 +641,11 @@ final class ComicModel: ObservableObject {
     }
 
     private func scanOneRatio(_ j: Int) async {
-        guard ratios[j] == nil, imageEntries.indices.contains(j), let z = archive else { return }
+        guard ratios[j] == nil, sources.indices.contains(j), let z = archive else { return }
+        // PDF 页没法读图片头，等它真渲染出来再记比例
+        guard case .image(let e) = sources[j] else { return }
         do {
-            let d = try await z.readPrefix(imageEntries[j], password: zipPassword, maxBytes: 65536)
+            let d = try await z.readPrefix(e, password: zipPassword, maxBytes: 65536)
             guard let sz = FnImageCodec.size(of: d) else { return }
             let r = sz.height / sz.width
             if r > 0.2, r < 8 { ratios[j] = r }
@@ -529,7 +655,7 @@ final class ComicModel: ObservableObject {
     }
 
     private func prefetch(_ i: Int) {
-        for j in [i + 1, i + 2, i + 3, i - 1, i - 2] where imageEntries.indices.contains(j) {
+        for j in [i + 1, i + 2, i + 3, i - 1, i - 2] where sources.indices.contains(j) {
             if cache[j] != nil || fetching.contains(j) { continue }
             fetching.insert(j)
             Task { [weak self] in
@@ -538,13 +664,19 @@ final class ComicModel: ObservableObject {
                     self.fetching.remove(j)
                     return
                 }
-                let e = self.imageEntries[j]
-                let pwd = self.zipPassword
                 let pixel = min(4096, self.targetPixel * CGFloat(max(1, self.enhance.scale)))
-                let enh = self.enhance
                 var pic: UIImage?
-                if let z = self.archive, let d = try? await z.read(e, password: pwd) {
-                    pic = await FnImageCodec.decodeAsync(d, maxPixel: pixel, enhance: enh)
+                switch self.sources[j] {
+                case .image(let e):
+                    let pwd = self.zipPassword
+                    let enh = self.enhance
+                    if let z = self.archive, let d = try? await z.read(e, password: pwd) {
+                        pic = await FnImageCodec.decodeAsync(d, maxPixel: pixel, enhance: enh)
+                    }
+                case .pdf(let url, let page, _):
+                    pic = await Task.detached(priority: .utility) {
+                        FnComicPdf.render(url, page: page, maxPixel: pixel)
+                    }.value
                 }
                 self.fetching.remove(j)
                 if let pic, self.cache[j] == nil {
