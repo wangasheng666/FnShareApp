@@ -188,7 +188,7 @@ struct ComicCoverSheet: View {
                 }
             }
             Toggle(isOn: $skipDone) {
-                Text("跳过已成功")
+                Text("跳过已有封面的包")
                     .font(.system(size: 11))
                     .foregroundStyle(FnColor.meta)
             }

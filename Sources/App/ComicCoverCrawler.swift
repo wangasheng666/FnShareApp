@@ -46,6 +46,8 @@ final class ComicCoverCrawler: ObservableObject {
     private var server: ServerConfig?
     private var password = ""
     private var folder = ""
+    /// 「图片」文件夹内容缓存：目录路径 → 已有文件名（小写），避免每部都去列一遍 NAS
+    private var coverDirCache: [String: Set<String>] = [:]
     /// 手动定位信息（有了就按用户点的元素走，没有就走自动识别）
     private var locator: FnLocator?
 
@@ -91,6 +93,7 @@ final class ComicCoverCrawler: ObservableObject {
         failCount = 0
         skipCount = 0
         notFoundNames = []
+        coverDirCache = [:]
         running = true
 
         let doneSet = skipDone ? loadDone(server: server, folder: folder) : []
@@ -138,6 +141,15 @@ final class ComicCoverCrawler: ObservableObject {
 
             if doneSet.contains(item.name) {
                 skipCount += 1
+                continue
+            }
+
+            // 已经有封面（同目录/图片/同名.jpg 已在 NAS 上）→ 直接跳过，不再搜索
+            if skipDone && await coverExists(item: item, server: srv) {
+                skipCount += 1
+                markDone(item.name, server: srv, folder: folder)
+                append(name: item.name, ok: true, msg: "已有封面，跳过")
+                doneCount = i + 1
                 continue
             }
 
@@ -750,10 +762,31 @@ final class ComicCoverCrawler: ObservableObject {
             return .failed("写 NAS 失败：\(error.localizedDescription)")
         }
         _ = CoverStore.shared.save(jpg, share: srv.share, path: target)
+        coverDirCache[imgDir, default: []].insert((base + ".jpg").lowercased())
         return .ok
     }
 
     // MARK: - 断点续跑
+
+    /// NAS 上「同目录/图片/<包名>.jpg」是不是已经存在
+    private func coverExists(item: FileItem, server srv: ServerConfig) async -> Bool {
+        let dir = FnUtils.join(FnUtils.parentPath(item.path), "图片")
+        let names: Set<String>
+        if let c = coverDirCache[dir] {
+            names = c
+        } else {
+            let list = (try? await SMBStore.shared.list(server: srv, password: password, path: dir)) ?? []
+            names = Set(list.filter { !$0.isDirectory }.map { $0.name.lowercased() })
+            coverDirCache[dir] = names
+        }
+        let base = (item.name as NSString).deletingPathExtension
+        let jpg = (base + ".jpg").lowercased()
+        if names.contains(jpg) { return true }
+        // 个别包存成了 png/webp 也认
+        return names.contains((base + ".png").lowercased())
+            || names.contains((base + ".webp").lowercased())
+            || names.contains((base + ".jpeg").lowercased())
+    }
 
     private func doneKey(_ server: ServerConfig, _ folder: String) -> String {
         "fn.comicCover.done.\(server.id).\(folder)"
