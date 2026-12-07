@@ -976,10 +976,10 @@ struct ComicReaderView: View {
 
     // MARK: 阅读区
 
-    /// 页与页之间不留缝：2pt 以内直接当 0 处理，并且重叠 1pt 把抗锯齿白线盖掉
-    /// （要留白时滑到 3 以上才是真正的间距，避免手一抖留下一条看得见的黑缝）
+    /// 页与页之间要真无缝：2pt 以内一律当 0，不再用「负间距」硬叠 ——
+    /// 负间距会让上下两页互相压住，白页之间反而挤出一条灰线。
     private var pageGap: CGFloat {
-        spacing <= 2.01 ? -1 : CGFloat(spacing)
+        spacing <= 2.01 ? 0 : CGFloat(spacing)
     }
 
     private var reader: some View {
@@ -1405,8 +1405,17 @@ struct ComicPage: View {
     @State private var loadError: String?
 
     private var marginPts: CGFloat { CGFloat(margin) * 120 }
-    /// 正文宽度（扣掉左右边距）
-    private var contentW: CGFloat { max(40, screenW - marginPts * 2) }
+    /// 正文宽度（扣掉左右边距），对齐到物理像素，避免半像素边
+    private var contentW: CGFloat {
+        let raw = max(40, screenW - marginPts * 2)
+        return pixelAligned(raw)
+    }
+    /// 把点值对齐到屏幕物理像素：SwiftUI 画整块图时高度不是整数像素，
+    /// 页与页交界就会漏出一条背景色的细线（就是「页缝」）
+    private func pixelAligned(_ v: CGFloat) -> CGFloat {
+        let s = UIScreen.main.scale
+        return (v * s).rounded() / s
+    }
     /// 当前真正显示的那张（增强版/原图对比）
     private var shownImage: UIImage? {
         showOriginal ? (original ?? image) : (aiImage ?? image)
@@ -1416,9 +1425,9 @@ struct ComicPage: View {
     /// 也不会因为两边比例差一点被放大填满而发虚。
     private var pageH: CGFloat {
         if let s = shownImage, s.size.width > 4 {
-            return max(40, contentW * (s.size.height / s.size.width))
+            return max(40, pixelAligned(contentW * (s.size.height / s.size.width)))
         }
-        return max(40, contentW * model.ratio(for: index))
+        return max(40, pixelAligned(contentW * model.ratio(for: index)))
     }
 
     var body: some View {
@@ -1431,7 +1440,9 @@ struct ComicPage: View {
                         .scaledToFill()
                         .frame(width: contentW, height: pageH)
                         .clipped()
-                        .frame(width: screenW)
+                        .frame(width: pixelAligned(screenW))
+                        // 用白底兜住：万一还有 0.5 像素的缝，露出来的是白，看起来还是连着的
+                        .background(Color.white)
                 } else {
                     Image(uiImage: shownImage ?? image!)
                         .resizable()

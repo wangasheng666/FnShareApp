@@ -167,8 +167,9 @@ enum FnComicPdf {
     }
 
     /// 扫出「非白」像素的包围盒（归一化，原点左上）；整页都是白的就返回整页
-    /// v191：改成「按行分段」再合并 —— 右上角那种小水印（宝本宝 logo）会被当成独立小段丢掉，
-    /// 不再把包围盒一路撑到页边，画面才能真正贴满屏宽。
+    /// v193：改成按「亮度 + 彩度」判断，不再用 RGB 直接加和。
+    /// 上一版阈值是 RGB 之和 < 740，结果页面上的淡黄色水印（aPP 这种）也被算成内容，
+    /// 包围盒被一路撑到页宽 —— 摊到屏幕上就变成「白纸中间一小块图」。现在淡彩/浅黄一律当白。
     static func contentBox(_ cg: CGImage) -> CGRect {
         let w = cg.width, h = cg.height
         let full = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -178,24 +179,38 @@ enum FnComicPdf {
         let bpr = cg.bytesPerRow
         let bpp = max(1, cg.bitsPerPixel / 8)
         guard bpp >= 3 else { return full }
-        let thr = 250 * 3 - 10          // 只有「确实不是白」才算（245 以下都算白，甩掉淡灰底噪）
 
-        // 每一行的内容范围
-        var rowMinX = [Int](repeating: w, count: h)
-        var rowMaxX = [Int](repeating: -1, count: h)
-        for y in 0..<h {
-            let row = base.advanced(by: y * bpr)
-            var xmin = w, xmax = -1
-            for x in 0..<w {
-                let q = row.advanced(by: x * bpp)
-                if Int(q[0]) + Int(q[1]) + Int(q[2]) < thr {
-                    if x < xmin { xmin = x }
-                    if x > xmax { xmax = x }
+        // 两档阈值：强墨（真线条/文字/深色画面）和弱墨（浅灰底纹）。
+        // 先用强墨找包围盒，强墨太少（整页都是淡彩）再退回弱墨。
+        func inkRows(_ limit: Int) -> ([Int], [Int]) {
+            var rowMinX = [Int](repeating: w, count: h)
+            var rowMaxX = [Int](repeating: -1, count: h)
+            for y in 0..<h {
+                let row = base.advanced(by: y * bpr)
+                var xmin = w, xmax = -1
+                for x in 0..<w {
+                    let q = row.advanced(by: x * bpp)
+                    let luma = (Int(q[0]) * 77 + Int(q[1]) * 150 + Int(q[2]) * 29) >> 8
+                    if luma < limit {
+                        if x < xmin { xmin = x }
+                        if x > xmax { xmax = x }
+                    }
                 }
+                rowMinX[y] = xmin
+                rowMaxX[y] = xmax
             }
-            rowMinX[y] = xmin
-            rowMaxX[y] = xmax
+            return (rowMinX, rowMaxX)
         }
+
+        let strong = inkRows(200)       // 淡黄/浅彩（亮度 230 上下）直接被排除
+        var rows = strong
+        // 强墨太稀（这页整体很淡）→ 退回弱墨再扫一遍
+        let strongInk = strong.1.filter { $0 >= 0 }.count
+        if Double(strongInk) < Double(h) * 0.06 {
+            rows = inkRows(236)
+        }
+        let rowMinX = rows.0
+        let rowMaxX = rows.1
 
         // 按「白行」切段：中间断开超过 1.2% 页高就算两段
         var segs: [(y0: Int, y1: Int, x0: Int, x1: Int)] = []
