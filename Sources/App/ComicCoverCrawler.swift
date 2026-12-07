@@ -13,14 +13,27 @@ struct ComicCoverLog: Identifiable {
 /// 漫画封面提取：App 内嵌网页 → 逐个用压缩包名搜索 → 取结果页封面图 →
 /// 存到「压缩包所在目录/图片/<包名去扩展名>.jpg」（NAS 与本地备份镜像各写一份）
 ///
-/// 下载走两条通道：
-///   ① 直下：URLSession 带网页 UA + Referer + 网页 Cookie；
-///   ② 兜底：把封面地址单独当网页打开（同源），用 canvas 取原始像素再转 base64。
-/// 图床反爬掐连接时，第 ② 条靠 WebKit 自己的网络栈，成功率明显高于直下。
+/// 下载走三条通道：
+///   ① 直下：URLSession 带网页 UA + Referer + 网页 Cookie（信任站点证书，避免证书不受信时白等）；
+///   ② 兜底：直接把网页上那张封面截下来（本机渲染，不依赖网络）；
+///   ③ 最后：把封面地址单独当网页打开（同源），用 canvas 取原始像素。
+/// 有些图床的证书不受系统信任，用共享 URLSession 会直接失败、白等几秒；
+/// 这里只给「下载封面」这一条专用会话放开证书校验（不影响网页浏览）
+private final class CoverTrustDelegate: NSObject, URLSessionDelegate {
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+}
+
 final class ComicCoverCrawler: ObservableObject {
 
-    // MARK: - 界面状态
-    @Published var logs: [ComicCoverLog] = []
+    // MARK: - 界面状态    @Published var logs: [ComicCoverLog] = []
     @Published var running = false
     @Published var current = ""
     @Published var total = 0
@@ -36,6 +49,15 @@ final class ComicCoverCrawler: ObservableObject {
 
     /// 完成一轮后回调（BrowseView 用它刷新卡片）
     var onFinish: (() -> Void)?
+
+    /// 专供下载封面：信任站点证书 + 8 秒超时（不通就赶紧换截屏通道，别干等）
+    private static let imageSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 8
+        cfg.timeoutIntervalForResource = 12
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg, delegate: CoverTrustDelegate(), delegateQueue: nil)
+    }()
 
     let webView: WKWebView
     private let offscreen: WKWebView
@@ -196,7 +218,7 @@ final class ComicCoverCrawler: ObservableObject {
             doneCount = i + 1
 
             if cancelled { break }
-            try? await Task.sleep(nanoseconds: 900_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
 
@@ -305,39 +327,59 @@ final class ComicCoverCrawler: ObservableObject {
 
     @MainActor
     private func crawlLocated(_ loc: FnLocator, keyword: String, item: FileItem, home: URL) async -> Outcome {
-        // 1) 不管当前在哪，先回首页，保证弹窗/放大镜都按定位时的样子出现
-        await loadHome(home)
-        try? await Task.sleep(nanoseconds: 400_000_000)
+        // 先试「接着上一个结果页搜」，失败（输入框/按钮不对）再老老实实回首页走一遍
+        let first = await crawlLocatedPage(loc, keyword: keyword, item: item, home: home, allowReuse: true)
+        if case .failed(let why) = first, why.contains("输入框") || why.contains("搜索按钮") {
+            return await crawlLocatedPage(loc, keyword: keyword, item: item, home: home, allowReuse: false)
+        }
+        return first
+    }
 
-        // 2) 逐个点弹窗关闭按钮（点了就没了，页面变了也没关系）
-        for sel in loc.popups {
-            if cancelled { return .failed("已取消") }
-            let code = """
-            (function(){
-              var el = document.querySelector(\(jsQuote(sel)));
-              if (!el) return 0;
-              var r = el.getBoundingClientRect();
-              if (r.width < 1 || r.height < 1) return 0;
-              el.click();
-              return 1;
-            })()
-            """
-            _ = await js(code)
-            try? await Task.sleep(nanoseconds: 450_000_000)
+    @MainActor
+    private func crawlLocatedPage(_ loc: FnLocator, keyword: String, item: FileItem,
+                                  home: URL, allowReuse: Bool) async -> Outcome {
+        // 1) 快路径：上一个搜索留下的结果页一般也带着搜索框，直接在上面再搜一次，
+        //    省掉「回首页 → 关弹窗 → 点放大镜」这一整轮（这一步原来是每部漫画最耗时的部分）
+        var reuse = false
+        if allowReuse, !loc.input.isEmpty, webView.url?.absoluteString != home.absoluteString {
+            reuse = ((await js("(function(){ var e = document.querySelector(\(jsQuote(loc.input))); return e ? 1 : 0; })()") as? Bool) ?? false)
         }
 
-        // 3) 点放大镜，把搜索面板叫出来
-        if !loc.toggle.isEmpty {
-            let code = """
-            (function(){
-              var el = document.querySelector(\(jsQuote(loc.toggle)));
-              if (!el) return 0;
-              el.click();
-              return 1;
-            })()
-            """
-            _ = await js(code)
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        if !reuse {
+            await loadHome(home)
+            try? await Task.sleep(nanoseconds: 100_000_000)
+
+            // 2) 逐个点弹窗关闭按钮（点了就没了，页面变了也没关系）
+            for sel in loc.popups {
+                if cancelled { return .failed("已取消") }
+                let code = """
+                (function(){
+                  var el = document.querySelector(\(jsQuote(sel)));
+                  if (!el) return 0;
+                  var r = el.getBoundingClientRect();
+                  if (r.width < 1 || r.height < 1) return 0;
+                  el.click();
+                  return 1;
+                })()
+                """
+                _ = await js(code)
+                try? await Task.sleep(nanoseconds: 180_000_000)
+            }
+
+            // 3) 点放大镜，把搜索面板叫出来（点完只等输入框真的出现，不再固定等 1 秒）
+            if !loc.toggle.isEmpty {
+                let code = """
+                (function(){
+                  var el = document.querySelector(\(jsQuote(loc.toggle)));
+                  if (!el) return 0;
+                  el.click();
+                  return 1;
+                })()
+                """
+                _ = await js(code)
+                let inputCond = "document.querySelector(\(jsQuote(loc.input.isEmpty ? "#searInput" : loc.input))) !== null"
+                _ = await waitJS(inputCond, timeout: 2.5)
+            }
         }
 
         // 4) 找输入框：定位的 → 自动探测 → 通用兜底
@@ -386,16 +428,16 @@ final class ComicCoverCrawler: ObservableObject {
 
         // 6) 等跳转：地址变了，或者封面元素出现了
         let jumpCond = "location.href !== \(jsQuote(beforeHref))"
-        var jumped = await waitJS(jumpCond, timeout: 18)
+        var jumped = await waitJS(jumpCond, timeout: 12)
         if !jumped {
             jumped = await waitJS("(function(){ var e = document.querySelector(\(jsQuote(loc.cover))); return e ? 1 : 0; })() === 1",
-                                  timeout: 6)
+                                  timeout: 5)
         }
-        guard jumped else { return .failed("提交搜索后 18 秒页面没变化（可能被拦截或搜索没提交出去）") }
-        try? await Task.sleep(nanoseconds: 600_000_000)
+        guard jumped else { return .failed("提交搜索后 12 秒页面没变化（可能被拦截或搜索没提交出去）") }
+        try? await Task.sleep(nanoseconds: 250_000_000)
 
-        // 7) 滚到底，让封面加载
-        await scrollThrough()
+        // 7) 只滚到「封面图真的解码出来」为止，不再固定滚 14 屏
+        await waitCoverReady(loc.cover)
         await dismissPopupFallback()
 
         // 8) 在定位的封面位置上找图
@@ -450,7 +492,7 @@ final class ComicCoverCrawler: ObservableObject {
             return .failed("定位的封面位置没取到图片地址（封面元素\(hasCoverEl ? "在" : "不在")，大图 \(bigCount) 张）")
         }
 
-        // 9) 下载：直下 → 同源画布 → 直接截网页上那张图
+        // 9) 下载：直下 → 直接截网页上那张图（秒级，不依赖网络）→ 同源画布
         var why = ""
         let direct = await httpData(imgURL, referer: webView.url)
         if let data = direct.0,
@@ -459,17 +501,17 @@ final class ComicCoverCrawler: ObservableObject {
         }
         if direct.0 == nil { why = direct.1 } else { why = "直下拿到的不是图片" }
 
+        if let jpg = await snapshotCover(sel: loc.cover, imgSrc: src) {
+            return await save(jpg, item: item)
+        }
+        why += "；截取网页画面失败"
+
         let shot = await canvasData(imgURL)
         if let data = shot.0,
            let img = UIImage(data: data), let jpg = img.jpegData(compressionQuality: 0.92) {
             return await save(jpg, item: item)
         }
         why += "；网页取像素失败：\(shot.1)"
-
-        if let jpg = await snapshotCover(sel: loc.cover, imgSrc: src) {
-            return await save(jpg, item: item)
-        }
-        why += "；截取网页画面也失败"
         return .failed(why)
     }
 
@@ -509,8 +551,8 @@ final class ComicCoverCrawler: ObservableObject {
 
         // 打开详情页（不等搜索框，这页没有）
         webView.load(URLRequest(url: pageURL))
-        _ = await waitJS("document.readyState === 'complete'", timeout: 25)
-        try? await Task.sleep(nanoseconds: 500_000_000)
+        _ = await waitJS("document.readyState === 'complete'", timeout: 10)
+        try? await Task.sleep(nanoseconds: 200_000_000)
         await dismissPopupFallback()
 
         // 详情页 404 会被站里重定向走，这里看地址和标题
@@ -554,16 +596,17 @@ final class ComicCoverCrawler: ObservableObject {
         }
         if direct.0 == nil { why = direct.1 } else { why = "直下拿到的不是图片" }
 
+        if let jpg = await snapshotCover(sel: loc.cover, imgSrc: src) {
+            return await save(jpg, item: item)
+        }
+        why += "；截取网页画面失败"
+
         let shot = await canvasData(imgURL)
         if let data = shot.0,
            let img = UIImage(data: data), let jpg = img.jpegData(compressionQuality: 0.92) {
             return await save(jpg, item: item)
         }
         why += "；网页取像素失败：\(shot.1)"
-
-        if let jpg = await snapshotCover(sel: loc.cover, imgSrc: src) {
-            return await save(jpg, item: item)
-        }
         return .failed("拼音页找到封面但没下下来：\(why)")
     }
 
@@ -602,7 +645,7 @@ final class ComicCoverCrawler: ObservableObject {
         })()
         """
         guard ((await js(pre) as? String) ?? "0") == "1" else { return nil }
-        try? await Task.sleep(nanoseconds: 600_000_000)
+        try? await Task.sleep(nanoseconds: 150_000_000)
 
         let box = """
         (function(){
@@ -644,8 +687,8 @@ final class ComicCoverCrawler: ObservableObject {
     @MainActor
     private func loadHome(_ url: URL) async {
         webView.load(URLRequest(url: url))
-        _ = await waitJS("document.readyState === 'complete'", timeout: 30)
-        _ = await waitJS("(\(Self.inputFindJS)) !== null", timeout: 12)
+        _ = await waitJS("document.readyState === 'complete'", timeout: 12)
+        _ = await waitJS("(\(Self.inputFindJS)) !== null", timeout: 6)
 
         // 有的模板是点顶部放大镜之后才把搜索框塞进 DOM
         if (await js("(\(Self.inputFindJS)) !== null") as? Bool) != true {
@@ -660,8 +703,7 @@ final class ComicCoverCrawler: ObservableObject {
             })()
             """
             _ = await js(toggle)
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            _ = await waitJS("(\(Self.inputFindJS)) !== null", timeout: 6)
+            _ = await waitJS("(\(Self.inputFindJS)) !== null", timeout: 3)
         }
         await dismissPopup()
     }
@@ -698,7 +740,29 @@ final class ComicCoverCrawler: ObservableObject {
             })()
             """
             let v = (await js(script) as? NSNumber)?.intValue ?? 0
-            if v == 1 { try? await Task.sleep(nanoseconds: 350_000_000) } else { break }
+            if v == 1 { try? await Task.sleep(nanoseconds: 150_000_000) } else { break }
+        }
+    }
+
+    /// 让封面图真的加载出来：已经解码就直接返回；没解码就滚到它那儿继续等，最多 5 轮
+    @MainActor
+    private func waitCoverReady(_ sel: String) async {
+        guard !sel.isEmpty else { return }
+        let probe = """
+        (function(){
+          var el = document.querySelector(\(jsQuote(sel)));
+          if (!el) return 1;
+          var imgs = (el.tagName === 'IMG') ? [el] : el.querySelectorAll('picture img, img');
+          for (var i = 0; i < imgs.length; i++) {
+            if (imgs[i].complete && imgs[i].naturalWidth > 100) return 1;
+          }
+          el.scrollIntoView({block:'center'});
+          return 0;
+        })()
+        """
+        for _ in 0..<5 {
+            if ((await js(probe) as? NSNumber)?.intValue ?? 0) == 1 { return }
+            try? await Task.sleep(nanoseconds: 150_000_000)
         }
     }
 
@@ -706,8 +770,8 @@ final class ComicCoverCrawler: ObservableObject {
     @MainActor
     private func scrollThrough() async {
         _ = await js("window.scrollTo(0,0)")
-        try? await Task.sleep(nanoseconds: 200_000_000)
-        for _ in 0..<14 {
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        for _ in 0..<8 {
             let script = """
             (function(){
               var el = document.scrollingElement || document.documentElement;
@@ -718,11 +782,11 @@ final class ComicCoverCrawler: ObservableObject {
             })()
             """
             let moved = (await js(script) as? NSNumber)?.intValue ?? 0
-            try? await Task.sleep(nanoseconds: 320_000_000)
+            try? await Task.sleep(nanoseconds: 150_000_000)
             if moved == 0 { break }
         }
         _ = await js("window.scrollTo(0,0)")
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        try? await Task.sleep(nanoseconds: 150_000_000)
     }
 
     // MARK: - 取封面 JS
@@ -794,7 +858,7 @@ final class ComicCoverCrawler: ObservableObject {
     @MainActor
     private func httpData(_ url: URL, referer: URL?) async -> (Data?, String) {
         var req = URLRequest(url: url)
-        req.timeoutInterval = 20
+        req.timeoutInterval = 8
         req.setValue(ua.isEmpty ? uaFallback : ua, forHTTPHeaderField: "User-Agent")
         if let referer { req.setValue(referer.absoluteString, forHTTPHeaderField: "Referer") }
         req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
@@ -805,7 +869,7 @@ final class ComicCoverCrawler: ObservableObject {
         }
 
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await Self.imageSession.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code == 200 && data.count > 4096 { return (data, "HTTP 200") }
             if data.count <= 4096 { return (nil, "HTTP \(code)，只回来 \(data.count) 字节（多半是占位图）") }
@@ -825,8 +889,8 @@ final class ComicCoverCrawler: ObservableObject {
         }
         offscreen.load(URLRequest(url: url))
         let ok = await waitJS("document.images.length > 0 && document.images[0].complete && document.images[0].naturalWidth > 0",
-                              timeout: 20, on: offscreen)
-        guard ok else { return (nil, "图片单独打开后 20 秒还没加载完") }
+                              timeout: 7, on: offscreen)
+        guard ok else { return (nil, "图片单独打开后 7 秒还没加载完") }
 
         let script = """
         (function(){
@@ -937,7 +1001,8 @@ final class ComicCoverCrawler: ObservableObject {
         while Date() < deadline {
             if cancelled { return false }
             if let n = await js(wrapped, on: target) as? NSNumber, n.intValue == 1 { return true }
-            try? await Task.sleep(nanoseconds: 280_000_000)
+            // 轮询间隔缩短：条件一成立就立刻往下走，不再固定等
+            try? await Task.sleep(nanoseconds: 110_000_000)
         }
         return false
     }
