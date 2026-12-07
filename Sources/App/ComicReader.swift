@@ -225,7 +225,8 @@ final class ComicModel: ObservableObject {
 
     /// 只读第一张图来验证密码，不用等整包
     private func verify(password pwd: String, in z: FnAnyArchive) async -> VerifyResult {
-        let e = firstVerifiableEntry()        guard let e else { return .ok }
+        let e = firstVerifiableEntry()
+        guard let e else { return .ok }
         note("验证用条目：\(String(decoding: e.rawName, as: UTF8.self))（\(e.cryptoName)）")
         do {
             let data = try await z.read(e, password: pwd)
@@ -463,8 +464,9 @@ final class ComicModel: ObservableObject {
         guard sources.indices.contains(index) else { return nil }
         switch sources[index] {
         case .pdf(let url, let page, _):
-            let img = await Task.detached(priority: .userInitiated) {
-                FnComicPdf.render(url, page: page, maxPixel: targetPixel)
+            let px = targetPixel
+            let img: UIImage? = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                FnComicPdf.render(url, page: page, maxPixel: px)
             }.value
             if let img { origCache[index] = img }
             return img
@@ -491,12 +493,13 @@ final class ComicModel: ObservableObject {
         case .image(let e):
             return await fetchEntry(e, index: index, silent: silent)
         case .pdf(let url, let page, let nm):
-            let pixel = aiPath ? targetPixel : decodePixel
+            let px = aiPath ? targetPixel : decodePixel
             var lastReason = ""
             for attempt in 0..<2 {
-                if let img = await Task.detached(priority: .userInitiated, operation: {
-                    FnComicPdf.render(url, page: page, maxPixel: pixel)
-                }).value {
+                let rendered: UIImage? = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                    FnComicPdf.render(url, page: page, maxPixel: px)
+                }.value
+                if let img = rendered {
                     pageErrors[index] = nil
                     remember(img, index: index)
                     if !silent {
@@ -674,8 +677,9 @@ final class ComicModel: ObservableObject {
                         pic = await FnImageCodec.decodeAsync(d, maxPixel: pixel, enhance: enh)
                     }
                 case .pdf(let url, let page, _):
-                    pic = await Task.detached(priority: .utility) {
-                        FnComicPdf.render(url, page: page, maxPixel: pixel)
+                    let px = pixel
+                    pic = await Task.detached(priority: .utility) { () -> UIImage? in
+                        FnComicPdf.render(url, page: page, maxPixel: px)
                     }.value
                 }
                 self.fetching.remove(j)
