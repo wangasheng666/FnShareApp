@@ -128,21 +128,21 @@ final class FnZipArchive {
     deinit { try? fh.close() }
 
     private func read(_ offset: Int64, _ length: Int) throws -> Data {
-        guard offset >= 0, length >= 0 else { throw ZipError.badFormat }
+        guard offset >= 0, length >= 0 else { throw FnZipArchive.ZipError.badFormat }
         try fh.seek(toOffset: UInt64(offset))
         return try fh.read(upToCount: length) ?? Data()
     }
 
     private func parse() throws {
         let total = totalSize
-        guard total > 22 else { throw ZipError.badFormat }
+        guard total > 22 else { throw FnZipArchive.ZipError.badFormat }
         let head = (try? read(0, 8)) ?? Data()
-        if let t = FnZipParser.detectForeign(head) { throw ZipError.wrongFileType(t) }
+        if let t = FnZipParser.detectForeign(head) { throw FnZipArchive.ZipError.wrongFileType(t) }
 
         let tailLen = Int(min(total, 128 * 1024))
         let tail = try read(total - Int64(tailLen), tailLen)
         guard let eocd = FnZipParser.lastIndex(of: [0x50, 0x4B, 0x05, 0x06], in: tail) else {
-            throw ZipError.badFormat
+            throw FnZipArchive.ZipError.badFormat
         }
         let eocdAbs = total - Int64(tailLen) + Int64(eocd)
         let eocdData = try read(eocdAbs, 22)
@@ -154,15 +154,15 @@ final class FnZipArchive {
             if let z64 = try? zip64Info(eocdAbs: eocdAbs) {
                 count = Int(z64.0); cdSize = z64.1; cdOffset = z64.2
             } else {
-                throw ZipError.zip64
+                throw FnZipArchive.ZipError.zip64
             }
         }
         guard count > 0, cdSize > 0, cdOffset >= 0, cdOffset + cdSize <= total else {
-            throw ZipError.badFormat
+            throw FnZipArchive.ZipError.badFormat
         }
         let cd = try read(cdOffset, Int(min(cdSize, 64 * 1024 * 1024)))
         entries = FnZipParser.entries(fromCentralDirectory: cd)
-        guard !entries.isEmpty else { throw ZipError.badFormat }
+        guard !entries.isEmpty else { throw FnZipArchive.ZipError.badFormat }
         trace.add("本地 ZIP：\(entries.count) 个条目，加密 \(entries.filter { $0.isEncrypted }.count) 个")
     }
 
@@ -178,14 +178,14 @@ final class FnZipArchive {
 
     func read(_ entry: Entry, password: String?) throws -> Data {
         let head = try read(entry.localOffset, 30)
-        guard FnZipParser.u32(head, 0) == 0x04034B50 else { throw ZipError.badFormat }
+        guard FnZipParser.u32(head, 0) == 0x04034B50 else { throw FnZipArchive.ZipError.badFormat }
         let nameLen = Int(FnZipParser.u16(head, 26))
         let extraLen = Int(FnZipParser.u16(head, 28))
         let dataStart = entry.localOffset + 30 + Int64(nameLen + extraLen)
-        guard entry.compSize >= 0, entry.compSize < 2_000_000_000 else { throw ZipError.unsupported }
+        guard entry.compSize >= 0, entry.compSize < 2_000_000_000 else { throw FnZipArchive.ZipError.unsupported }
         var raw = [UInt8](try read(dataStart, Int(entry.compSize)))
         guard raw.count == Int(entry.compSize) else {
-            throw ZipError.shortData(raw.count, Int(entry.compSize))
+            throw FnZipArchive.ZipError.shortData(raw.count, Int(entry.compSize))
         }
         return try FnZipDecoder.decode(entry: entry, payload: raw, password: password, trace: trace)
     }
@@ -336,7 +336,7 @@ final class FnRemoteZip {
     /// - 未压缩（store）条目：分块原样拷
     /// - deflate 条目：分块读入 → 流式 inflate → 边解边写
     /// - 加密条目：解不了流，退回整块读取（少见）
-    func export(_ entry: Entry, to url: URL, password zipPwd: String?,
+    func export(_ entry: FnZipArchive.Entry, to url: URL, password zipPwd: String?,
                 progress: ((Double) -> Void)? = nil) async throws {
         let head = try await read(entry.localOffset, 30, what: "本地头")
         guard FnZipParser.u32(head, 0) == 0x04034B50 else {
