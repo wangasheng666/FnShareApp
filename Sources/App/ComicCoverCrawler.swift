@@ -183,7 +183,8 @@ final class ComicCoverCrawler: ObservableObject {
             let keyword = (item.name as NSString).deletingPathExtension
             // 站点搜索前先把包名洗干净（去掉 [韩漫]、059-、1-32话、-PDF、[242M] 这类前后缀），
             // 一次不中也按「去副标题 / 繁转简」换词再搜，最多 3 个候选
-            let candidates = Self.keywordCandidates(keyword)
+            let parentName = (FnUtils.parentPath(item.path) as NSString).lastPathComponent
+            let candidates = Self.keywordCandidates(keyword, parent: parentName)
             var outcome: Outcome = .notFound("没有可用的搜索词")
             for (ci, cand) in candidates.enumerated() {
                 if cancelled { break }
@@ -601,43 +602,74 @@ final class ComicCoverCrawler: ObservableObject {
     // MARK: - 包名清洗（网上下载的包名前后缀太多，直接拿去搜基本搜不到）
 
     /// 去掉站点标签、论坛楼层号、卷话区间、格式/体积尾巴等，还原成漫画原名
-    /// `[韩漫]解禁01-55` → `解禁`；`代理孕母 1-54话 完 下载[242M]` → `代理孕母`；`合理怀疑-PDF` → `合理怀疑`
+    /// `[韩漫]解禁01-55` → `解禁`；`代理孕母 1-54话 完 下载[242M]` → `代理孕母`
+    /// `[韩漫]坏老师 01-54 END` → `坏老师`；`报告夫人 43` → `报告夫人`
+    /// `[华フック] 全员失格…漫画 - 第1话在线阅读 _ 摸摸漫画.pdf` → `全员失格…`
     static func cleanedKeyword(_ raw: String) -> String {
         var s = raw
-        for _ in 0..<8 {
+
+        // 0) 网页标题式尾巴：xxx漫画 - 第1话在线阅读 _ 摸摸漫画
+        if let r = s.range(of: #"(漫画|漫畫)\s*[-－—–]\s*第\s*[0-9]+\s*[话話]在线阅读"#,
+                           options: .regularExpression) {
+            s = String(s[s.startIndex..<r.lowerBound])
+        }
+
+        for _ in 0..<10 {
             let before = s
-            // 开头的 [韩漫] 【全彩】 (完结) 这类标签
-            s = s.replacingOccurrences(of: #"^[\s]*[\[【(（][^\]】)）]*[\]】)）][\s]*"#,
+            // 1) 开头的 [韩漫] 【完】 [AI Generated] [中文] 这类标签（可以连着好几个）
+            s = s.replacingOccurrences(of: #"^[\s]*[\[【(（][^\]】)）]{0,20}[\]】)）][\s]*"#,
                                        with: "", options: .regularExpression)
-            // 论坛楼层号：059- 或 174_ 
-            s = s.replacingOccurrences(of: #"^[\s]*[0-9]{2,4}[\s]*[-_.、][\s]*"#,
+            // 2) 开头的 AI Generated 636 / AI Generated
+            s = s.replacingOccurrences(of: #"^[\s]*AI\s*Generated[\s]*[0-9]{0,6}[\s]*"#,
+                                       with: "", options: [.regularExpression, .caseInsensitive])
+            // 3) 开头的编号：059- / 174_ / X.082-
+            s = s.replacingOccurrences(of: #"^[\s]*[A-Za-z]{0,2}[\.\s]?[\s]*[0-9]{2,4}[\s]*[-_.、:：][\s]*"#,
                                        with: "", options: .regularExpression)
-            // 尾巴上的 PDF / JPG / 下载 / 完结 / 全集
-            s = s.replacingOccurrences(of: #"[\s]*(\(?[\s]*[Pp][Dd][Ff][\s]*\)?|\(?[\s]*[Jj][Pp][Gg][\s]*\)?|下载|未完结|已完结|完结|全集|连载)[\s]*$"#,
+            // 4) 尾巴上的 PDF / JPG / 下载 / 完结 / 全集 / END / 全87话 / 缺8 / 附33 文 / 英文
+            s = s.replacingOccurrences(of: #"[\s]*(\(?[\s]*[Pp][Dd][Ff][\s]*\)?|\(?[\s]*[Jj][Pp][Gg][\s]*\)?|[Ee][Nn][Dd]|下载|未完结|已完结|完结|全集|连载|全[0-9]{1,3}[话話]|第?[0-9]{1,3}[话話]|缺[0-9]{1,3}([\s]*[0-9]{1,3})*|附[0-9]{1,3}[\s]*文?|英文|日文)[\s]*$"#,
                                        with: "", options: .regularExpression)
-            // 尾巴上的 [242M] 【571MB】 [1-3季]
-            s = s.replacingOccurrences(of: #"[\s]*[\[【][^\]】]*[\]】][\s]*$"#,
+            // 5) 尾巴上的 [242M] 【571MB】 [1-3季] [中国翻訳]
+            s = s.replacingOccurrences(of: #"[\s]*[\[【][^\]】]{0,20}[\]】][\s]*$"#,
                                        with: "", options: .regularExpression)
-            // 尾巴上的 01-17 / 1-54话 / 001-127
-            s = s.replacingOccurrences(of: #"[\s]*第?[\s]*[0-9]{1,4}[\s]*[-~至][\s]*[0-9]{1,4}[\s]*(话|話|集|季)?[\s]*$"#,
+            // 6) 尾巴上的 01-17 / 1-54话 / 001-127 / 卷01-卷13 / 話076-090 / 1~48話
+            s = s.replacingOccurrences(of: #"[\s]*第?[\s]*卷?[\s]*[0-9]{1,4}[\s]*[-~至][\s]*第?[\s]*卷?[\s]*[0-9]{1,4}[\s]*(话|話|集|季|卷)?[\s]*$"#,
                                        with: "", options: .regularExpression)
-            // 尾巴上的 第二季 / 第3季
-            s = s.replacingOccurrences(of: #"[\s]*第[一二三四五六七八九十0-9]+季[\s]*$"#,
+            // 6b) 66+677 这种连号
+            s = s.replacingOccurrences(of: #"[\s]*[0-9]{1,3}[+＋][0-9]{1,3}[\s]*$"#,
                                        with: "", options: .regularExpression)
-            // 尾巴上的 完 / 完结
-            s = s.replacingOccurrences(of: #"[\s]*(完|完结)[\s]*$"#,
+            // 6c) 脏季标：第+季 / 第季
+            s = s.replacingOccurrences(of: #"[\s]*第[+＋]?季[\s]*$"#,
                                        with: "", options: .regularExpression)
-            // 尾巴上的分隔符和括号
-            s = s.replacingOccurrences(of: #"[\s\-—_·:：,，]+$"#,
+            // 7) 尾巴上的 第二季 / 第3季 / 第二部（只在后面还有别的字时才去，纯「第二部」保留）
+            s = s.replacingOccurrences(of: #"(.+)[\s]*第[一二三四五六七八九十0-9]+(季|部|篇)[\s]*$"#,
+                                       with: "$1", options: .regularExpression)
+            // 8) 尾巴上的 完 / 完结
+            s = s.replaceOccurrencesSafe(pattern: #"[\s]*(完|完结)[\s]*$"#, in: &s)
+            // 9) 尾巴上的孤立集号：报告夫人 43 / 赤红之堂 7
+            s = s.replacingOccurrences(of: #"[\s]+[0-9]{1,3}[\s]*$"#,
+                                       with: "", options: .regularExpression)
+            // 10) 尾巴上的长数字串（图集编号）：…3291821
+            s = s.replacingOccurrences(of: #"[\s]*[0-9]{4,}[\s]*$"#,
+                                       with: "", options: .regularExpression)
+            // 11) 尾巴上的分隔符和括号
+            s = s.replacingOccurrences(of: #"[\s\-—_·:：,，、！!?？]+$"#,
                                        with: "", options: .regularExpression)
             s = s.trimmingCharacters(in: .whitespacesAndNewlines)
             if s == before { break }
         }
+
+        // 12) 首尾装饰符号（㊣↖↘ღ♥※ 这类），中间的不动
+        let decorations = CharacterSet(charactersIn: "㊣↖↗↘↙♥♡ღ☆★♪♬✿❀※●○◆◇■□◎◇☆★")
+            .union(.punctuationCharacters).union(.symbols).union(.whitespacesAndNewlines)
+        s = s.trimmingCharacters(in: decorations)
+
+        // 洗得太狠（只剩一两个字，或干脆空了）就不用它，退回原名
+        if s.count < 2 { return raw.trimmingCharacters(in: .whitespacesAndNewlines) }
         return s
     }
 
-    /// 搜索候选词：洗干净的名字 → 去掉中段卷话区间 → 只要第一个分隔符之前那一段 → 繁转简
-    static func keywordCandidates(_ raw: String) -> [String] {
+    /// 搜索候选词：洗干净的名字 → 去中段卷话区间 → 去尾部集号/括号 → 只取第一个分隔符之前 → 繁转简
+    static func keywordCandidates(_ raw: String, parent: String? = nil) -> [String] {
         let base = cleanedKeyword(raw)
         var out: [String] = []
 
@@ -646,14 +678,35 @@ final class ComicCoverCrawler: ObservableObject {
             if t.count >= 2, !out.contains(t) { out.append(t) }
         }
 
-        add(base.isEmpty ? raw : base)
+        add(base)
 
+        // 名字本身只是「第二部 / 番外 / 第一季」这种卷标时，用上层文件夹名去搜
+        if let parent = parent {
+            let pClean = cleanedKeyword(parent)
+            if pClean.count >= 2, !pClean.contains(base), !base.contains(pClean) {
+                add(pClean)
+                add(pClean + " " + base)
+            }
+        }
         // 去掉夹在中间或尾巴上的卷话区间：狂徒法则1-10 悲伤的拳头 → 狂徒法则 悲伤的拳头
-        var noRange = base.replacingOccurrences(of: #"[0-9]{1,4}[\s]*[-~至][\s]*[0-9]{1,4}[\s]*(话|話|集|季)?"#,
+        var noRange = base.replacingOccurrences(of: #"[0-9]{1,4}[\s]*[-~至][\s]*[0-9]{1,4}[\s]*(话|話|集|季|卷)?"#,
                                                with: "", options: .regularExpression)
         noRange = noRange.replacingOccurrences(of: #"[\s]{2,}"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         add(noRange)
+
+        // 去尾部一个孤立的数字（暴君会长的娇媳们2、该死的家伙8、【未】…36392）
+        let noTailNum = noRange.replacingOccurrences(of: #"[0-9]{1,5}[\s]*$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        add(noTailNum)
+
+        // 去尾部括号水印（(墨迹)、(美眸)、(不良房东)）——括号里带「季/部/篇/话」的跳过
+        if let r = noTailNum.range(of: #"[\(（][^\)）]{1,12}[\)）][\s]*$"#, options: .regularExpression) {
+            let inside = noTailNum[r]
+            if !inside.contains("季") && !inside.contains("部") && !inside.contains("篇") && !inside.contains("话") {
+                add(String(noTailNum[noTailNum.startIndex..<r.lowerBound]))
+            }
+        }
 
         // 副标题：取第一个分隔符之前那一段（傀儡-房东俏女儿：1-69话… → 傀儡）
         var head = base
@@ -665,7 +718,7 @@ final class ComicCoverCrawler: ObservableObject {
             }
         }
 
-        // 繁体转简体再试一次（販賣機 / 結婚 这类站点多是简体）
+        // 繁体转简体再试一次（販賣機 / 結婚 / 海灘 这类站点多是简体）
         if !base.isEmpty {
             let m = NSMutableString(string: base) as CFMutableString
             if CFStringTransform(m, nil, "Hant-Hans" as CFString, false) {
@@ -674,7 +727,13 @@ final class ComicCoverCrawler: ObservableObject {
             }
         }
 
-        return Array(out.prefix(4))
+        return Array(out.prefix(5))
+    }
+
+    /// 小工具：有些规则要连写几遍才干净，单独拆出来方便读
+    private static func replaceOccurrencesSafe(pattern: String, in s: inout String) {
+        s = s.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+    }
     }
 
     /// 两个名字有多像：去掉标点空格后按字符重叠算覆盖率（0~1）
@@ -1104,24 +1163,49 @@ final class ComicCoverCrawler: ObservableObject {
 
     // MARK: - 断点续跑
 
-    /// NAS 上「同目录/图片/<包名>.jpg」是不是已经存在
+    /// NAS 上「同目录/图片/<包名>.jpg」是不是已经有【能用的】封面。
+    /// 不看目录清单就下结论——清单可能是旧的、文件可能是 0 字节或坏图，
+    /// 所以真去读文件头：只有确是 JPG/PNG/WEBP 且大于 500 字节才算「有封面」
     private func coverExists(item: FileItem, server srv: ServerConfig) async -> Bool {
         let dir = FnUtils.join(FnUtils.parentPath(item.path), "图片")
-        let names: Set<String>
+        let base = (item.name as NSString).deletingPathExtension
+        let stem = base.lowercased()
+
+        // 清单只用来挑候选，不当结论
+        let listing: [String]
         if let c = coverDirCache[dir] {
-            names = c
+            listing = Array(c)
         } else {
             let list = (try? await SMBStore.shared.list(server: srv, password: password, path: dir)) ?? []
-            names = Set(list.filter { !$0.isDirectory }.map { $0.name.lowercased() })
+            let names = Set(list.filter { !$0.isDirectory }.map { $0.name.lowercased() })
             coverDirCache[dir] = names
+            listing = Array(names)
         }
-        let base = (item.name as NSString).deletingPathExtension
-        let jpg = (base + ".jpg").lowercased()
-        if names.contains(jpg) { return true }
-        // 个别包存成了 png/webp 也认
-        return names.contains((base + ".png").lowercased())
-            || names.contains((base + ".webp").lowercased())
-            || names.contains((base + ".jpeg").lowercased())
+
+        var cands = listing.filter { n in
+            guard ["jpg", "jpeg", "png", "webp"].contains((n as NSString).pathExtension) else { return false }
+            return (n as NSString).deletingPathExtension == stem
+        }
+        // 清单里没有（或本来就没有这个目录）也要硬探一次 .jpg，防止清单过期
+        if cands.isEmpty { cands = [(base + ".jpg").lowercased()] }
+
+        for name in cands {
+            let path = FnUtils.join(dir, name)
+            if await coverFileIsImage(path: path, server: srv) { return true }
+        }
+        return false
+    }
+
+    /// 真读前 64KB：存在、不是 0 字节、文件头确是图片才算数
+    private func coverFileIsImage(path: String, server srv: ServerConfig) async -> Bool {
+        guard let data = try? await SMBStore.shared.readData(server: srv, password: password,
+                                                             path: path, maxSize: 64 * 1024),
+              data.count > 500 else { return false }
+        if data.starts(with: [0xFF, 0xD8]) { return true }                  // jpg
+        if data.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return true }      // png
+        if data.count > 12, data.starts(with: [0x52, 0x49, 0x46, 0x46]),
+           Array(data[8..<12]) == [0x57, 0x45, 0x42, 0x50] { return true }  // webp(RIFF....WEBP)
+        return false
     }
 
     private func doneKey(_ server: ServerConfig, _ folder: String) -> String {
