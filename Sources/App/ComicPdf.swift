@@ -54,7 +54,7 @@ enum FnComicPdf {
         return doc.numberOfPages
     }
 
-    /// 这一页的原始尺寸（pt）——只读页面框，不渲染，几十页也是毫秒级
+    /// 这一页真正的显示尺寸（pt）——考虑 /Rotate 旋转，只读页面框不渲染，几十页也是毫秒级
     static func pageSize(_ url: URL, page: Int) -> CGSize? {
         guard let doc = CGPDFDocument(url as CFURL),
               page >= 1, page <= doc.numberOfPages,
@@ -62,7 +62,15 @@ enum FnComicPdf {
         var box = p.getBoxRect(.cropBox)
         if box.width < 2 || box.height < 2 { box = p.getBoxRect(.mediaBox) }
         guard box.width >= 2, box.height >= 2 else { return nil }
-        return box.size
+        // 有些 PDF 是横向排版靠 /Rotate 90 立起来的，这里必须把宽高换过来，
+        // 否则占位比例和渲染出来的图对不上 → 页面两侧留大黑边、看起来「图变窄了」
+        let rot = normalizedRotation(p)
+        return rot % 180 == 0 ? box.size : CGSize(width: box.height, height: box.width)
+    }
+
+    private static func normalizedRotation(_ p: CGPDFPage) -> Int {
+        let r = p.rotationAngle % 360
+        return r < 0 ? r + 360 : r
     }
 
     /// 高宽比：竖屏阅读按它算占位高度，比例一致就不会「一会儿大一会儿小」
@@ -74,8 +82,11 @@ enum FnComicPdf {
     }
 
     /// 渲染第 page 页（从 1 开始）
-    /// - `minWidth`：保证渲染出来的像素宽至少这么宽（阅读时按屏幕宽度铺满，模糊就是因为宽度不够被拉伸）
-    /// - `maxPixel`：长边上限，防止超大页把内存吃满
+    /// 宽度优先：以前先按「最长边 ≤ maxPixel」再按「高 ≤ 8000」封顶，条漫这种 1:6 的页面
+    /// 宽度会被压到 1300 多像素，摊满屏就是糊的。现在先定像素宽（`minWidth`），
+    /// 只用一个像素总量预算兜底，宽度不够的问题就没了。
+    /// - `minWidth`：渲染出来的像素宽至少这么宽
+    /// - `maxPixel`：保留参数兼容旧调用，实际不再按最长边裁剪
     static func render(_ url: URL, page: Int, maxPixel: CGFloat, minWidth: CGFloat = 0) -> UIImage? {
         guard let doc = CGPDFDocument(url as CFURL),
               page >= 1, page <= doc.numberOfPages,
@@ -84,24 +95,19 @@ enum FnComicPdf {
         if box.width < 2 || box.height < 2 { box = p.getBoxRect(.mediaBox) }
         guard box.width >= 2, box.height >= 2 else { return nil }
 
-        // 1) 按长边限制算一个比例；2) 按「页面宽度要够」再抬一次；3) 上限 4 倍，别无限放大
-        let byLong: CGFloat = maxPixel / max(box.width, box.height)
-        let byWidth: CGFloat = minWidth > 0 ? minWidth / box.width : 0
-        let wanted = max(byLong, byWidth, 1.0)
-        let floorScale: CGFloat = 3.0            // PDF 默认 72dpi，至少 ×3 才不发虚
-        var scale = min(4.5, max(wanted, floorScale))
+        let rot = normalizedRotation(p)
+        let dispW = rot % 180 == 0 ? box.width : box.height
+        let dispH = rot % 180 == 0 ? box.height : box.width
+        let ratio = dispH / dispW
+        let needW = max(minWidth, 1200)
+        // 像素总量预算 ~1800 万（72MB 一张），再高内存撑不住
+        let byArea = sqrt(18_000_000 / max(ratio, 0.2))
+        let targetW = max(480, min(needW, byArea))
+        let scale = targetW / dispW
 
-        var w = Int(box.width * scale)
-        var h = Int(box.height * scale)
-        // 兜底：像素总量别超过 ~4000 万
-        let cap = 4096
-        if w > cap || h > 8000 {
-            let fit = min(CGFloat(cap) / CGFloat(w), CGFloat(8000) / CGFloat(h))
-            scale *= fit
-            w = Int(box.width * scale)
-            h = Int(box.height * scale)
-        }
-        guard w > 0, h > 0, w <= 16000, h <= 16000 else { return nil }
+        let w = Int((dispW * scale).rounded())
+        let h = Int((dispH * scale).rounded())
+        guard w > 0, h > 0, w <= 8192, h <= 16000 else { return nil }
 
         guard let cg = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                                  space: CGColorSpaceCreateDeviceRGB(),
@@ -110,7 +116,7 @@ enum FnComicPdf {
         cg.fill(CGRect(x: 0, y: 0, width: w, height: h))
         let t = p.getDrawingTransform(.cropBox,
                                      rect: CGRect(x: 0, y: 0, width: w, height: h),
-                                     rotate: 0, preserveAspectRatio: true)
+                                     rotate: Int32(rot), preserveAspectRatio: true)
         cg.concatenate(t)
         cg.drawPDFPage(p)
         guard let cgImage = cg.makeImage() else { return nil }

@@ -109,6 +109,12 @@ final class ComicModel: ObservableObject {
     var aiCache: [Int: UIImage] = [:]
     /// 每页高宽比：占位高度用它，图片到货后高度不变 → 上下滑动不跳画
     var ratios: [Int: CGFloat] = [:]
+    /// 每页「原始文件」的像素尺寸（图片读文件头、PDF 读页面框），给控制层显示分辨率用
+    @Published var srcSizes: [Int: CGSize] = [:]
+    /// 每页原始字节数（只对压缩包里的图片有意义）
+    @Published var srcBytes: [Int: Int] = [:]
+    /// 每页原始格式（JPEG / PNG / PDF …）
+    @Published var srcKinds: [Int: String] = [:]
     private(set) var lastRatio: CGFloat = 1.42
     private var aiRunning: Set<Int> = []
     private var origCache: [Int: UIImage] = [:]
@@ -463,12 +469,19 @@ final class ComicModel: ObservableObject {
         cache.removeAll()
         pageErrors.removeAll()
         ratios.removeAll()
+        srcSizes.removeAll()
+        srcBytes.removeAll()
+        srcKinds.removeAll()
         lastRatio = 1.42
         // PDF 页的比例能直接从页面框读出来，先全部填好：
         // 每页占位高度一开始就是真值，滑动不会「一会儿大一会儿小」，也不会因为拉伸显得糊
         for (i, s) in out.enumerated() {
             if case .pdf(let url, let page, _) = s, let r = FnComicPdf.pageRatio(url, page: page) {
                 ratios[i] = r
+                if let sz = FnComicPdf.pageSize(url, page: page) {
+                    srcSizes[i] = sz
+                    srcKinds[i] = "PDF"
+                }
             }
         }
         var tail = "图片 \(imgCount) 张"
@@ -520,7 +533,7 @@ final class ComicModel: ObservableObject {
         case .image(let e):
             guard let z = archive,
                   let d = try? await z.read(e, password: zipPassword) else { return nil }
-            let img = await FnImageCodec.decodeAsync(d, maxPixel: targetPixel, enhance: FnEnhance())
+            let img = await FnImageCodec.decodeAsync(d, maxPixel: targetPixel, minWidth: decodeMinWidth, enhance: FnEnhance())
             if let img { origCache[index] = img }
             return img
         }
@@ -540,12 +553,14 @@ final class ComicModel: ObservableObject {
         case .image(let e):
             return await fetchEntry(e, index: index, silent: silent)
         case .pdf(let url, let page, let nm):
-            let px = aiPath ? targetPixel : decodePixel
             let minW = pdfMinWidth
+            let enh = enhance
             var lastReason = ""
             for attempt in 0..<2 {
                 let rendered: UIImage? = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                    FnComicPdf.render(url, page: page, maxPixel: px, minWidth: minW)
+                    guard let base = FnComicPdf.render(url, page: page, maxPixel: 0, minWidth: minW) else { return nil }
+                    // PDF 页跟图片页用同一套增强，不然翻页时一页清一页糊
+                    return FnImageCodec.applyEnhance(base, enh)
                 }.value
                 if let img = rendered {
                     pageErrors[index] = nil
@@ -565,14 +580,15 @@ final class ComicModel: ObservableObject {
         }
     }
 
-    /// 2 倍 + 开着增强 = 走 Waifu2x 模型；模型缺失时退回 GPU 滤镜
-    private var aiPath: Bool {
-        enhance.enabled && enhance.scale > 1.9
-    }
-
     /// 增强 2 倍时按 2 倍像素解码，否则放大没意义
     private var decodePixel: CGFloat {
         min(4096, targetPixel * CGFloat(max(1, enhance.scale)))
+    }
+
+    /// 解码要求的「最小像素宽」：按物理屏宽的 1.2 倍（再兜底 1200）
+    /// 条漫是超长图，只按最长边限尺寸会把它压成几百像素宽，铺满屏就糊了
+    private var decodeMinWidth: CGFloat {
+        max(1200, UIScreen.main.bounds.width * UIScreen.main.scale * 1.2)
     }
 
     /// PDF 页渲染的最小像素宽：按屏幕宽度 3 倍取，再兜底 1700
@@ -585,21 +601,26 @@ final class ComicModel: ObservableObject {
     private func fetchEntry(_ e: FnZipArchive.Entry, index: Int, silent: Bool = false) async -> UIImage? {
         guard let z = archive else { return nil }
         let pwd = zipPassword
-        // AI 路径下先出屏幕尺寸的原图（快），模型跑完再替换
-        let mode = aiPath ? FnEnhance() : enhance
-        let pixel = aiPath ? targetPixel : decodePixel
+        // 每页都走同一条增强链路（不再让个别页跳过，否则前后两张一真一假很跳）
+        let mode = enhance
+        let pixel = decodePixel
+        let minW = decodeMinWidth
         var lastReason = ""
         for attempt in 0..<2 {
             do {
                 let data = try await z.read(e, password: pwd)
-                let img = await FnImageCodec.decodeAsync(data, maxPixel: pixel, enhance: mode)
+                if let sz = FnImageCodec.size(of: data) {
+                    srcSizes[index] = sz
+                    srcKinds[index] = FnImageCodec.kind(data)
+                }
+                srcBytes[index] = data.count
+                let img = await FnImageCodec.decodeAsync(data, maxPixel: pixel, minWidth: minW, enhance: mode)
                 if let img {
                     pageErrors[index] = nil
                     remember(img, index: index)
                     if !silent {
                         note("第 \(index + 1) 页就绪（\(data.count) 字节，\(FnImageCodec.kind(data))，\(Int(img.size.width))×\(Int(img.size.height))）")
                     }
-                    if aiPath { startAI(index: index, data: data) }
                     return img
                 }
                 lastReason = "解出来 \(data.count) 字节，格式 \(FnImageCodec.kind(data))，但解码失败"
@@ -670,6 +691,22 @@ final class ComicModel: ObservableObject {
         ratios[index] ?? lastRatio
     }
 
+    /// 控制层显示的文字：原始分辨率 + 格式 + 原始文件大小（图片页读文件头，PDF 页读页面框）
+    func resolutionLabel(_ index: Int) -> String {
+        var parts: [String] = []
+        if let s = srcSizes[index], s.width > 1, s.height > 1 {
+            parts.append("\(Int(s.width.rounded())) × \(Int(s.height.rounded()))")
+        } else if let img = cache[index] ?? aiCache[index], img.size.width > 1 {
+            parts.append("\(Int(img.size.width)) × \(Int(img.size.height))")
+        }
+        if let k = srcKinds[index], !k.isEmpty { parts.append(k) }
+        if let b = srcBytes[index], b > 0 {
+            parts.append(b >= 1_048_576 ? String(format: "%.2f MB", Double(b) / 1_048_576)
+                                        : String(format: "%.1f KB", Double(b) / 1024))
+        }
+        return parts.isEmpty ? "—" : parts.joined(separator: " · ")
+    }
+
     private var ratioQueue: [Int] = []
     private var ratioScanning = false
     private var ratioAsked: Set<Int> = []
@@ -712,13 +749,15 @@ final class ComicModel: ObservableObject {
             guard let sz = FnImageCodec.size(of: d) else { return }
             let r = sz.height / sz.width
             if r > 0.2, r < 8 { ratios[j] = r }
+            if srcSizes[j] == nil { srcSizes[j] = sz; srcKinds[j] = FnImageCodec.kind(d) }
         } catch {
             // 存储方式不支持前缀解（deflate/AES）就放弃，退回按上一页比例预测
         }
     }
 
     private func prefetch(_ i: Int) {
-        for j in [i + 1, i + 2, i + 3, i - 1, i - 2] where sources.indices.contains(j) {
+        // 只预读后两页 + 前一页：超长条漫一张几十 MB，读太多内存会炸
+        for j in [i + 1, i + 2, i - 1] where sources.indices.contains(j) {
             if cache[j] != nil || fetching.contains(j) { continue }
             fetching.insert(j)
             Task { [weak self] in
@@ -727,36 +766,58 @@ final class ComicModel: ObservableObject {
                     self.fetching.remove(j)
                     return
                 }
-                let pixel = min(4096, self.targetPixel * CGFloat(max(1, self.enhance.scale)))
+                let pixel = self.decodePixel
+                let minW = self.decodeMinWidth
+                let enh = self.enhance
                 var pic: UIImage?
                 switch self.sources[j] {
                 case .image(let e):
                     let pwd = self.zipPassword
-                    let enh = self.enhance
                     if let z = self.archive, let d = try? await z.read(e, password: pwd) {
-                        pic = await FnImageCodec.decodeAsync(d, maxPixel: pixel, enhance: enh)
+                        if let sz = FnImageCodec.size(of: d) {
+                            self.srcSizes[j] = sz
+                            self.srcKinds[j] = FnImageCodec.kind(d)
+                        }
+                        self.srcBytes[j] = d.count
+                        pic = await FnImageCodec.decodeAsync(d, maxPixel: pixel, minWidth: minW, enhance: enh)
                     }
                 case .pdf(let url, let page, _):
-                    let px = pixel
-                    let minW = self.pdfMinWidth
+                    let minW2 = self.pdfMinWidth
                     pic = await Task.detached(priority: .utility) { () -> UIImage? in
-                        FnComicPdf.render(url, page: page, maxPixel: px, minWidth: minW)
+                        guard let base = FnComicPdf.render(url, page: page, maxPixel: 0, minWidth: minW2) else { return nil }
+                        return FnImageCodec.applyEnhance(base, enh)
                     }.value
                 }
                 self.fetching.remove(j)
                 if let pic, self.cache[j] == nil {
                     self.cache[j] = pic
                     self.remember(pic, index: j)
+                    self.trimCache(around: i)
                 }
             }
         }
     }
 
     private func trimCache(around index: Int) {
-        guard cache.count > 18 else { return }
-        let keep = Set([index, index - 1, index + 1, index - 2, index + 2, index - 3, index + 3,
-                        index - 4, index + 4, index - 5, index + 5, index - 6, index + 6])
-        cache = cache.filter { keep.contains($0.key) }
+        // 页数 + 像素总量双重预算：超长条漫一张就几十 MB，只按页数留会很快被系统杀掉
+        let keep = Set([index, index - 1, index + 1, index - 2, index + 2, index - 3, index + 3])
+        var pixels: CGFloat = 0
+        var order: [Int] = []
+        for (k, img) in cache {
+            let p = CGFloat(img.cgImage?.width ?? 1) * CGFloat(img.cgImage?.height ?? 1)
+            pixels += p
+            if !keep.contains(k) { order.append(k) }
+        }
+        let budget: CGFloat = 60_000_000   // ~240MB 上限
+        var idx = 0
+        while (cache.count > 18 || pixels > budget), idx < order.count {
+            let k = order[idx]
+            if let img = cache[k] {
+                pixels -= CGFloat(img.cgImage?.width ?? 1) * CGFloat(img.cgImage?.height ?? 1)
+            }
+            cache[k] = nil
+            idx += 1
+        }
     }
 
     func cleanup() {
@@ -775,7 +836,7 @@ struct ComicReaderView: View {
 
     @AppStorage("fn.comic.dir") private var dirRaw = "horizontal"
     @AppStorage("fn.comic.fit") private var fitRaw = "height"
-    @AppStorage("fn.comic.spacing") private var spacing: Double = 6
+    @AppStorage("fn.comic.spacing") private var spacing: Double = 0
     @AppStorage("fn.comic.margin") private var margin: Double = 0
     @AppStorage("fn.comic.enc") private var encID = "gb18030"
     @AppStorage("fn.comic.enhance") private var enhanceOn = false
@@ -840,9 +901,10 @@ struct ComicReaderView: View {
 
     // MARK: 阅读区
 
-    /// 间隙填 0 时改用 -1：让上下两页重叠 1pt，把半像素抗锯齿露出的那条细线盖掉
+    /// 页与页之间不留缝：2pt 以内直接当 0 处理，并且重叠 1pt 把抗锯齿白线盖掉
+    /// （要留白时滑到 3 以上才是真正的间距，避免手一抖留下一条看得见的黑缝）
     private var pageGap: CGFloat {
-        spacing <= 0.01 ? -1 : CGFloat(spacing)
+        spacing <= 2.01 ? -1 : CGFloat(spacing)
     }
 
     private var reader: some View {
@@ -961,6 +1023,17 @@ struct ComicReaderView: View {
             Spacer()
 
             VStack(spacing: 10) {
+                // 分辨率/体积展示（控件层）
+                HStack(spacing: 6) {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.55))
+                    Text(model.resolutionLabel(index))
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.85))
+                    Spacer(minLength: 0)
+                }
+
                 HStack(spacing: 8) {
                     Text("\(Int(sliderPos) + 1)")
                         .font(.system(size: 11).monospacedDigit())
@@ -1256,8 +1329,14 @@ struct ComicPage: View {
     private var marginPts: CGFloat { CGFloat(margin) * 120 }
     /// 正文宽度（扣掉左右边距）
     private var contentW: CGFloat { max(40, screenW - marginPts * 2) }
-    /// 页面高度按高宽比算成定值：占位和真图共用，图片到货不会改高度，滚动不跳
-    private var pageH: CGFloat { max(40, contentW * model.ratio(for: index)) }
+    /// 页面高度：图到了就按图本身的真实比例算（和 scaledToFit 完全对上，不留上下黑边），
+    /// 还没到就先用预扫比例占位，图到货后最多差一点也不会跳
+    private var pageH: CGFloat {
+        if let image, image.size.width > 4 {
+            return max(40, contentW * (image.size.height / image.size.width))
+        }
+        return max(40, contentW * model.ratio(for: index))
+    }
 
     var body: some View {
         Group {
