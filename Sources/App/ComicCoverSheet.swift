@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WebKit
 
 /// 把爬取器的 WKWebView 嵌进面板，让用户能看着网页在翻
@@ -24,6 +25,8 @@ struct ComicCoverSheet: View {
     @State private var showLog = false
     @State private var showLocate = false
     @State private var showFull = false
+    @State private var showNotFound = false
+    @State private var copied = false
     @State private var locator: FnLocator?
 
     var body: some View {
@@ -46,6 +49,14 @@ struct ComicCoverSheet: View {
         .presentationDragIndicator(.hidden)
         .onAppear { reloadLocator() }
         .onChange(of: home) { _, _ in reloadLocator() }
+        .onChange(of: crawler.finished) { _, isDone in
+            // 跑完停下时，如果有点没搜到的漫画，直接把名字弹出来给你抄
+            if isDone && !crawler.running && !crawler.notFoundNames.isEmpty {
+                copied = false
+                showNotFound = true
+            }
+        }
+        .sheet(isPresented: $showNotFound) { notFoundSheet }
         .fullScreenCover(isPresented: $showLocate) {
             ComicLocateView(startURL: locateURL ?? URL(string: "https://nnhm6.com/")!,
                             popupCount: max(0, popupCount),
@@ -200,6 +211,18 @@ struct ComicCoverSheet: View {
                     .font(.system(size: 10))
                     .foregroundStyle(FnColor.meta)
             }
+            if !crawler.notFoundNames.isEmpty {
+                Button {
+                    copied = false
+                    showNotFound = true
+                } label: {
+                    Text("查看没搜到的 \(crawler.notFoundNames.count) 部名称")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(FnColor.blue)
+                }
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
         }
     }
 
@@ -301,5 +324,73 @@ struct ComicCoverSheet: View {
             return "已完成：共 \(crawler.total)，成功 \(crawler.okCount)，没有 \(crawler.notFoundCount)，失败 \(crawler.failCount)"
         }
         return locator == nil ? "先点「开始定位」把页面点一遍，再开始提取" : "点开始后逐个搜索，存到「同目录/图片/同名.jpg」"
+    }
+
+    // MARK: - 没搜到的漫画名（可复制）
+
+    private var notFoundText: String {
+        crawler.notFoundNames.joined(separator: "\n")
+    }
+
+    private var notFoundSheet: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("有 \(crawler.notFoundNames.count) 部站内搜不到")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(FnColor.ink)
+                    Text("已自动跳过，下面是这些漫画名（已去掉 .zip 等扩展名）")
+                        .font(.system(size: 11))
+                        .foregroundStyle(FnColor.meta)
+                }
+                Spacer()
+                Button {
+                    showNotFound = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(FnColor.meta)
+                        .frame(width: 28, height: 28)
+                        .background(Color(hex: 0xF2F4F7), in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 10)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(crawler.notFoundNames.enumerated()), id: \.offset) { i, name in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text("\(i + 1).")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(FnColor.meta)
+                                .frame(width: 26, alignment: .trailing)
+                            Text(name)
+                                .font(.system(size: 12))
+                                .foregroundStyle(FnColor.ink)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 4)
+            }
+
+            HStack(spacing: 8) {
+                FnButton(title: copied ? "已复制" : "复制全部名称", style: copied ? .white : .blue) {
+                    UIPasteboard.general.string = notFoundText
+                    copied = true
+                }
+                FnButton(title: "关闭", style: .white) { showNotFound = false }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 16)
+        }
+        .background(Color(hex: 0xF7F8FA))
+        .presentationDetents([.medium, .large])
     }
 }

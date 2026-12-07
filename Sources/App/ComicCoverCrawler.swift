@@ -30,6 +30,8 @@ final class ComicCoverCrawler: ObservableObject {
     @Published var failCount = 0
     @Published var skipCount = 0
     @Published var finished = false
+    /// 站内搜不到的漫画名（去掉扩展名），结束后弹框展示、可复制
+    @Published var notFoundNames: [String] = []
     @Published var fatal = ""
 
     /// 完成一轮后回调（BrowseView 用它刷新卡片）
@@ -88,6 +90,7 @@ final class ComicCoverCrawler: ObservableObject {
         notFoundCount = 0
         failCount = 0
         skipCount = 0
+        notFoundNames = []
         running = true
 
         let doneSet = skipDone ? loadDone(server: server, folder: folder) : []
@@ -153,7 +156,8 @@ final class ComicCoverCrawler: ObservableObject {
                 append(name: item.name, ok: true, msg: "已保存")
             case .notFound(let why):
                 notFoundCount += 1
-                append(name: item.name, ok: false, msg: why)
+                if !notFoundNames.contains(keyword) { notFoundNames.append(keyword) }
+                append(name: item.name, ok: false, msg: "跳过（站内搜不到）：" + why)
             case .failed(let why):
                 failCount += 1
                 append(name: item.name, ok: false, msg: why)
@@ -389,8 +393,30 @@ final class ComicCoverCrawler: ObservableObject {
         """
         let src = (await js(find) as? String) ?? ""
         guard let imgURL = URL(string: src), imgURL.scheme?.hasPrefix("http") == true else {
-            let total = (await js("document.querySelectorAll('img').length") as? NSNumber)?.intValue ?? 0
-            return total == 0 ? .notFound("结果页没有图（可能站内没这部）") : .failed("定位的封面位置没取到图片地址")
+            // 分不清「站内没这部」和「取不到地址」时，看页面上有没有像封面的图
+            let probe = """
+            (function(){
+              var el = document.querySelector(\(jsQuote(loc.cover)));
+              var big = 0, all = document.querySelectorAll('img');
+              for (var i = 0; i < all.length; i++) {
+                var r = all[i].getBoundingClientRect();
+                if (all[i].naturalWidth > 120 && r.width > 80 && r.height > 100) big++;
+              }
+              return [el ? 1 : 0, big, all.length];
+            })()
+            """
+            var hasCoverEl = false
+            var bigCount = 0
+            var allCount = 0
+            if let arr = await js(probe) as? [Any], arr.count >= 3 {
+                hasCoverEl = ((arr[0] as? NSNumber)?.intValue ?? 0) > 0
+                bigCount = (arr[1] as? NSNumber)?.intValue ?? 0
+                allCount = (arr[2] as? NSNumber)?.intValue ?? 0
+            }
+            if !hasCoverEl && bigCount == 0 {
+                return .notFound("结果页没有这部（页面上没有任何封面图，图片总数 \(allCount)）")
+            }
+            return .failed("定位的封面位置没取到图片地址（封面元素\(hasCoverEl ? "在" : "不在")，大图 \(bigCount) 张）")
         }
 
         // 9) 下载：直下 → 同源画布 → 直接截网页上那张图
