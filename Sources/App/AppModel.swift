@@ -353,8 +353,9 @@ final class AppModel: ObservableObject {
     private func runCleanupBackup(server: ServerConfig, root: String) async {
         let pwd = password(for: server)
 
-        // 先把这个文件夹（含子文件夹）在 NAS 上现存的全部文件列出来
+        // 先把这个文件夹（含子文件夹）在 NAS 上现存的全部文件 / 目录列出来
         var remote = Set<String>()
+        var remoteDirs = Set<String>([root])
         // 每个目录里「还在的视频」的同名基（用来判断封面图还该不该留）
         var videoBases: [String: Set<String>] = [:]
         var queue: [String] = [root]
@@ -374,12 +375,13 @@ final class AppModel: ObservableObject {
                 for it in items {
                     if it.isDirectory {
                         if Self.backupSkipDirs.contains(it.name.lowercased()) { continue }
+                        remoteDirs.insert(it.path)
                         queue.append(it.path)
                     } else {
                         remote.insert(it.path)
                         if it.isVideo {
                             let base = ((it.name as NSString).deletingPathExtension).lowercased()
-                            videoBases[dir, default: []].insert(base)
+                            videoBases[Self.normPathKey(dir), default: []].insert(base)
                         }
                     }
                 }
@@ -388,18 +390,42 @@ final class AppModel: ObservableObject {
             }
         }
 
-        // 安全闸：只要有目录没读到就整批不删。
-        // 宁可留一堆垃圾，也不能因为网络抽风把备份全清空
-        guard failedDirs == 0 else {
+        // 安全闸：一个目录都没读到就不动。
+        // 剩下的情况（比如这个文件夹在 NAS 上已经被清空）照常清理，
+        // 否则用户删掉整个文件夹后，本地备份永远清不掉
+        guard failedDirs == 0, scanned > 0 else {
             await finishBackup(message: "有 \(failedDirs) 个目录读不到，为防误删，本次不清理")
             return
         }
-        guard !remote.isEmpty else {
-            await finishBackup(message: "这个文件夹在 NAS 上是空的，为防误删，本次不清理")
-            return
+
+        // 目录级：NAS 上已经不存在的文件夹，本地备份里整棵删掉（含 图片/ 和里面的图）。
+        // 比对前统一去掉斜杠 / 大小写 / Unicode 差异，避免 `已读` 这种因为路径写法不同被判成"还在"
+        func normKey(_ p: String) -> String { Self.normPathKey(p) }
+        let rootKey = normKey(root)
+        let remoteKeys = Set(remoteDirs.map { normKey($0) })
+
+        var removedDirs = 0
+        let localDirs = CoverStore.shared.listLocalDirs(share: server.share, subPath: root)
+            .sorted { $0.count > $1.count }
+        for d in localDirs {
+            if Task.isCancelled { await finishBackup(message: "已取消清理"); return }
+            if normKey(d) == rootKey { continue }
+            let isPictureDir = FnUtils.fileName(d) == "图片"
+            // 1) 这个目录 NAS 上还在 → 留着
+            if remoteKeys.contains(normKey(d)) { continue }
+            // 2) 「图片」目录：上一层在 NAS 上还在 → 留着（里面可能是只存在手机里的提取封面）
+            if isPictureDir {
+                let parent = FnUtils.parentPath(d)
+                if normKey(parent) == rootKey || remoteKeys.contains(normKey(parent)) { continue }
+            }
+            // 3) 其余情况：NAS 上已经没有这层了 → 连同里面所有子目录、图片整棵删掉
+            backupLabel = "清理文件夹"
+            backupDetail = FnUtils.fileName(d)
+            CoverStore.shared.remove(share: server.share, path: d)
+            removedDirs += 1
         }
 
-        // 再逐个比对本地备份：源上没有的才删。
+        // 再逐个比对本地备份文件：源上没有的才删。
         // 关键例外：手动/批量提取的封面只存在手机里（不写 NAS），
         // 只要「对应那一集视频还在」，这张封面就必须留着，否则一清理就把封面全删光
         let locals = CoverStore.shared.listLocalFiles(share: server.share, subPath: root)
@@ -410,7 +436,7 @@ final class AppModel: ObservableObject {
             backupValue = locals.isEmpty ? 1 : Double(i) / Double(locals.count)
             backupLabel = "清理 \(i + 1) / \(locals.count)"
             backupDetail = FnUtils.fileName(p)
-            if remote.contains(p) { kept += 1; continue }
+            if remote.contains(p) || remoteKeys.contains(normKey(p)) { kept += 1; continue }
             if Self.isCoverOfLivingVideo(localPath: p, videoBases: videoBases) { kept += 1; continue }
             CoverStore.shared.remove(share: server.share, path: p)
             removed += 1
@@ -420,8 +446,17 @@ final class AppModel: ObservableObject {
         CoverStore.shared.pruneEmptyDirs()
         backupValue = 1
         backupLabel = "清理完成"
-        backupDetail = "保留 \(kept) · 删除 \(removed)"
-        await finishBackup(message: "清理完成：删掉 \(removed) 个已不存在的文件，保留 \(kept) 个")
+        backupDetail = "保留 \(kept) · 删文件 \(removed) · 删文件夹 \(removedDirs)"
+        await finishBackup(message: "清理完成：删掉 \(removed) 个文件和 \(removedDirs) 个文件夹")
+    }
+
+    /// 路径比对用：去斜杠方向 / 首尾斜杠 / Unicode 规范化 / 大小写差异
+    private static func normPathKey(_ p: String) -> String {
+        var s = p.replacingOccurrences(of: "\\", with: "/")
+        s = s.precomposedStringWithCanonicalMapping
+        while s.hasPrefix("/") { s.removeFirst() }
+        while s.hasSuffix("/") { s.removeLast() }
+        return s.lowercased()
     }
 
     /// 这张本地文件是不是「某一集还在的视频」的封面：
@@ -436,9 +471,9 @@ final class AppModel: ObservableObject {
 
         if FnUtils.fileName(dir) == "图片" {
             let videoDir = FnUtils.parentPath(dir)
-            if let set = videoBases[videoDir], set.contains(base) { return true }
+            if let set = videoBases[Self.normPathKey(videoDir)], set.contains(base) { return true }
         }
-        if let set = videoBases[dir], set.contains(base) { return true }
+        if let set = videoBases[Self.normPathKey(dir)], set.contains(base) { return true }
         return false
     }
 
