@@ -98,7 +98,7 @@ final class ComicCoverCrawler: ObservableObject {
 
         let doneSet = skipDone ? loadDone(server: server, folder: folder) : []
         job = Task { @MainActor in
-            await self.run(archives: archives, home: home, doneSet: doneSet)
+            await self.run(archives: archives, home: home, doneSet: doneSet, skipDone: skipDone)
         }
     }
 
@@ -110,7 +110,8 @@ final class ComicCoverCrawler: ObservableObject {
     // MARK: - 主循环
 
     @MainActor
-    private func run(archives: [FileItem], home: String, doneSet: Set<String>) async {
+    private func run(archives: [FileItem], home: String, doneSet: Set<String>,
+                     skipDone: Bool) async {
         defer {
             running = false
             finished = true
@@ -145,12 +146,15 @@ final class ComicCoverCrawler: ObservableObject {
             }
 
             // 已经有封面（同目录/图片/同名.jpg 已在 NAS 上）→ 直接跳过，不再搜索
-            if skipDone && await coverExists(item: item, server: srv) {
-                skipCount += 1
-                markDone(item.name, server: srv, folder: folder)
-                append(name: item.name, ok: true, msg: "已有封面，跳过")
-                doneCount = i + 1
-                continue
+            if skipDone {
+                let has = await coverExists(item: item, server: srv)
+                if has {
+                    skipCount += 1
+                    markDone(item.name, server: srv, folder: folder)
+                    append(name: item.name, ok: true, msg: "已有封面，跳过")
+                    doneCount = i + 1
+                    continue
+                }
             }
 
             let keyword = (item.name as NSString).deletingPathExtension
