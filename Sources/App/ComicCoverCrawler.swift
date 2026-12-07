@@ -644,7 +644,7 @@ final class ComicCoverCrawler: ObservableObject {
             s = s.replacingOccurrences(of: #"(.+)[\s]*第[一二三四五六七八九十0-9]+(季|部|篇)[\s]*$"#,
                                        with: "$1", options: .regularExpression)
             // 8) 尾巴上的 完 / 完结
-            s = s.replaceOccurrencesSafe(pattern: #"[\s]*(完|完结)[\s]*$"#, in: &s)
+            Self.replaceOccurrencesSafe(pattern: #"[\s]*(完|完结)[\s]*$"#, in: &s)
             // 9) 尾巴上的孤立集号：报告夫人 43 / 赤红之堂 7
             s = s.replacingOccurrences(of: #"[\s]+[0-9]{1,3}[\s]*$"#,
                                        with: "", options: .regularExpression)
@@ -733,7 +733,6 @@ final class ComicCoverCrawler: ObservableObject {
     /// 小工具：有些规则要连写几遍才干净，单独拆出来方便读
     private static func replaceOccurrencesSafe(pattern: String, in s: inout String) {
         s = s.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
-    }
     }
 
     /// 两个名字有多像：去掉标点空格后按字符重叠算覆盖率（0~1）
