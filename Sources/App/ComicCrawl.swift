@@ -1,0 +1,728 @@
+import SwiftUI
+import UIKit
+import WebKit
+
+// MARK: - 漫画爬取（通用网页版）
+
+/// 输入框用的几个定位代码，全部持久化，换网站只要改这里
+struct ComicCrawlConfig {
+    var page = ""       // 漫画详情页网址
+    var close = ""      // 弹窗退出按钮
+    var cover = ""      // 封面
+    var title = ""      // 标题
+    var chapter = ""    // 章节列表
+    var image = ""      // 章节里的图片区块
+}
+
+private enum CrawlError: LocalizedError {
+    case message(String)
+    var errorDescription: String? {
+        switch self {
+        case .message(let m): return m
+        }
+    }
+}
+
+// MARK: - 爬取引擎
+
+@MainActor
+final class ComicPageCrawler: NSObject, ObservableObject {
+    @Published var running = false
+    @Published var status = ""
+    @Published var logText = ""
+    @Published var progress: Double = 0
+    @Published var title = ""
+    @Published var finishedNote = ""
+
+    private var web: WKWebView?
+    private var waiter: CheckedContinuation<Void, Error>?
+    private var timeoutToken: UUID?
+    private var task: Task<Void, Never>?
+    private var okCount = 0
+    private var badCount = 0
+
+    // 日志
+    private func say(_ s: String) {
+        status = s
+        logText += (logText.isEmpty ? "" : "\n") + s
+        if logText.count > 6000 { logText = String(logText.suffix(4000)) }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        web?.stopLoading()
+        waiter = nil
+        running = false
+        say("已停止")
+    }
+
+    func start(cfg: ComicCrawlConfig, server: ServerConfig?, password: String, folder: String,
+               onFinish: @escaping () -> Void) {
+        guard !running else { return }
+        guard let url = URL(string: cfg.page.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.scheme?.hasPrefix("http") == true else {
+            say("网址不对：请填完整的 http(s) 网址")
+            return
+        }
+        running = true
+        logText = ""
+        progress = 0
+        okCount = 0
+        badCount = 0
+        finishedNote = ""
+        task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.run(url: url, cfg: cfg, server: server, password: password,
+                                   folder: folder, onFinish: onFinish)
+            } catch {
+                self.say("失败：\(error.localizedDescription)")
+            }
+            self.running = false
+            self.task = nil
+        }
+    }
+
+    // MARK: 主流程
+
+    private func run(url: URL, cfg: ComicCrawlConfig, server: ServerConfig?, password: String,
+                     folder: String, onFinish: @escaping () -> Void) async throws {
+        say("打开详情页…")
+        try await loadPage(url)
+
+        // 1. 关弹窗（没有就跳过）
+        let closeSel = cfg.close.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !closeSel.isEmpty {
+            let n = (try? await runJS("""
+            (function(){var s=\(jsString(closeSel));var n=0;
+            try{document.querySelectorAll(s).forEach(function(e){try{e.click();n++}catch(_){}})}catch(_){}
+            return n;})()
+            """).flatMap { $0 as? NSNumber }?.intValue) ?? 0
+            say(n > 0 ? "已关掉 \(n) 个弹窗" : "没找到弹窗，继续")
+        } else {
+            say("没有填弹窗按钮，跳过")
+        }
+
+        // 2. 标题 + 封面 + 章节列表
+        let metaScript = """
+        (function(){
+          var o={title:'',cover:'',chapters:[]};
+          try{var t=document.querySelector(\(jsString(cfg.title)));if(t){o.title=(t.innerText||t.textContent||'').trim();}}catch(_){}
+          if(!o.title){o.title=(document.title||'').trim();}
+          try{var c=document.querySelector(\(jsString(cfg.cover)));if(c){o.cover=c.getAttribute('src')||c.currentSrc||'';}}catch(_){}
+          try{document.querySelectorAll(\(jsString(cfg.chapter))).forEach(function(e){
+              var h=e.getAttribute('href')||''; var t=(e.innerText||e.textContent||'').trim();
+              if(h) o.chapters.push({t:t,h:e.href||h});
+          });}catch(_){}
+          return JSON.stringify(o);
+        })()
+        """
+        guard let metaStr = try await runJS(metaScript) as? String,
+              let metaData = metaStr.data(using: .utf8),
+              let meta = (try? JSONSerialization.jsonObject(with: metaData)) as? [String: Any] else {
+            throw CrawlError.message("解析详情页失败")
+        }
+
+        var rawTitle = (meta["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        rawTitle = rawTitle.replacingOccurrences(of: "《", with: "")
+            .replacingOccurrences(of: "》", with: "")
+            .replacingOccurrences(of: " - 鸟鸟韩漫", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawTitle.isEmpty { rawTitle = "未命名漫画" }
+        title = rawTitle
+        say("标题：\(rawTitle)")
+
+        let chapters = (meta["chapters"] as? [[String: Any]] ?? []).compactMap { c -> (String, URL)? in
+            guard let h = c["h"] as? String, let u = URL(string: h) else { return nil }
+            return ((c["t"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines), u)
+        }
+        guard !chapters.isEmpty else { throw CrawlError.message("章节列表是空的：检查「章节列表」定位代码") }
+
+        // 章节按「第N话」里的数字从小到大排；解析不出数字就按原顺序
+        let sorted = chapters.sorted { a, b in
+            let na = chapterNumber(a.0), nb = chapterNumber(b.0)
+            if na != nil || nb != nil { return (na ?? 9999) < (nb ?? 9999) }
+            return false
+        }
+        say("共 \(sorted.count) 章")
+
+        // 3. 本地目录
+        let base = localBase(title: rawTitle)
+        let imgDir = base.appendingPathComponent("图片", isDirectory: true)
+        try? FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
+        var onDisk: [(name: String, url: URL)] = []
+
+        // 4. 封面
+        if let cs = meta["cover"] as? String, !cs.isEmpty, let cu = URL(string: cs) {
+            let coverName = "\(rawTitle).JPEG"
+            let dest = imgDir.appendingPathComponent(coverName)
+            do {
+                let d = try await Self.fetchData(cu, referer: url.absoluteString)
+                guard isImageData(d) else { throw CrawlError.message("封面不是图片") }
+                try d.write(to: dest, options: .atomic)
+                onDisk.append((coverName, dest))
+                say("封面已下载：\(coverName)")
+            } catch {
+                // 直连失败，退回网页里取
+                if let d = try? await fetchViaWeb(cu, web: web), isImageData(d) {
+                    try? d.write(to: dest, options: .atomic)
+                    onDisk.append((coverName, dest))
+                    say("封面已下载（网页取图）：\(coverName)")
+                } else {
+                    say("封面下载失败：\(error.localizedDescription)")
+                }
+            }
+        }
+
+        // 5. 逐章抓图
+        var totalImages = 0
+        for (ci, ch) in sorted.enumerated() {
+            if Task.isCancelled { throw CrawlError.message("已取消") }
+            let chapterName = ch.0.isEmpty ? "第\(ci + 1)話" : ch.0
+            say("[\(ci + 1)/\(sorted.count)] \(chapterName)")
+            do {
+                try await loadPage(ch.1)
+            } catch {
+                say("  章节页打不开：\(error.localizedDescription)")
+                badCount += 1
+                continue
+            }
+            let listScript = """
+            (function(){var a=[];document.querySelectorAll(\(jsString(cfg.image))).forEach(function(e,i){
+              var s=e.getAttribute('data-src')||e.getAttribute('data-original')||e.getAttribute('data-lazy-src')||e.getAttribute('src')||'';
+              if(!s) return;
+              var idx=e.getAttribute('data-index');
+              if(idx===null||idx==='') idx=String(i);
+              a.push({s:s,i:String(idx),alt:(e.getAttribute('alt')||'').trim()});
+            });return JSON.stringify(a);})()
+            """
+            let imgs = (try? await runJS(listScript)).flatMap { $0 as? String }
+                .flatMap { $0.data(using: .utf8) }
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [[String: Any]] ?? []
+            if imgs.isEmpty {
+                say("  这章没抓到图片：检查「图片区块」定位代码")
+                badCount += 1
+                continue
+            }
+            totalImages += imgs.count
+            say("  共 \(imgs.count) 张")
+
+            let jobs: [(URL, String)] = imgs.compactMap { it in
+                guard let s = it["s"] as? String, let u = URL(string: s) else { return nil }
+                let idx = it["i"] as? String ?? "0"
+                let name = "\(rawTitle)_\(sanitize(chapterName))_\(idx).JPEG"
+                return (u, name)
+            }
+
+            // 每 6 张一批并发下载（网络部分在自己的线程，落盘回到主线程）
+            for chunk in stride(from: 0, to: jobs.count, by: 6) {
+                if Task.isCancelled { throw CrawlError.message("已取消") }
+                let slice = Array(jobs[chunk..<min(chunk + 6, jobs.count)])
+                let referer = ch.1.absoluteString
+                var got: [(name: String, data: Data?, url: URL)] = []
+                await withTaskGroup(of: (String, Data?, URL).self) { group in
+                    for job in slice {
+                        group.addTask {
+                            let d = try? await Self.fetchData(job.0, referer: referer)
+                            return (job.1, d, job.0)
+                        }
+                    }
+                    for await r in group { got.append((r.0, r.1, r.2)) }
+                }
+
+                // 落盘 + 直连失败的再走网页 fetch
+                for item in got {
+                    if Task.isCancelled { throw CrawlError.message("已取消") }
+                    let dest = imgDir.appendingPathComponent(item.name)
+                    if FileManager.default.fileExists(atPath: dest.path) {
+                        okCount += 1
+                        onDisk.append((item.name, dest))
+                        continue
+                    }
+                    var saved = false
+                    if let d = item.data, isImageData(d) {
+                        try? d.write(to: dest, options: .atomic)
+                        saved = true
+                    }
+                    if !saved, let d = try? await fetchViaWeb(item.url, web: web), isImageData(d) {
+                        try? d.write(to: dest, options: .atomic)
+                        saved = true
+                    }
+                    if saved {
+                        okCount += 1
+                        onDisk.append((item.name, dest))
+                    } else {
+                        badCount += 1
+                    }
+                }
+                let done = min(chunk + 6, jobs.count)
+                progress = (Double(ci) + Double(done) / Double(max(1, jobs.count))) / Double(sorted.count)
+                status = "[\(ci + 1)/\(sorted.count)] \(chapterName) · \(done)/\(jobs.count)"
+            }
+        }
+
+        say("图片下载完成：成功 \(okCount)，失败 \(badCount)")
+
+        // 6. 打包
+        say("正在打包 ZIP…")
+        let zipURL = base.appendingPathComponent("\(rawTitle).zip")
+        try? FileManager.default.removeItem(at: zipURL)
+        try FnZipStore.write(folder: imgDir, files: onDisk.map { $0.name }, to: zipURL)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: zipURL.path)
+        let zipSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        say("ZIP：\(rawTitle).zip（\(byteText(zipSize))）")
+
+        // 7. 回传到 NAS 当前文件夹
+        if let server = server, !folder.isEmpty {
+            do {
+                say("上传 ZIP 到 \(folder)…")
+                _ = await SMBStore.shared.ensureFolder(server: server, password: password, path: folder)
+                try await SMBStore.shared.uploadChunked(server: server, password: password,
+                                                        from: zipURL,
+                                                        to: folder + "/" + rawTitle + ".zip")
+                say("ZIP 已上传")
+                let imgFolder = folder + "/图片"
+                if await SMBStore.shared.ensureFolder(server: server, password: password, path: imgFolder),
+                   let cover = onDisk.first(where: { $0.name == "\(rawTitle).JPEG" }) {
+                    try await SMBStore.shared.uploadChunked(server: server, password: password,
+                                                            from: cover.url,
+                                                            to: imgFolder + "/\(rawTitle).JPEG")
+                    say("封面已上传到 图片/")
+                }
+            } catch {
+                say("上传失败：\(error.localizedDescription)")
+            }
+        }
+
+        finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章，ZIP \(byteText(zipSize))\n本地：文件App/飞牛共享/漫画爬取/\(rawTitle).zip"
+        progress = 1
+        say(finishedNote)
+        onFinish()
+    }
+
+    // MARK: 网页
+
+    private func ensureWeb() -> WKWebView? {
+        if let web { return web }
+        let cfg = WKWebViewConfiguration()
+        cfg.allowsInlineMediaPlayback = true
+        let w = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: cfg)
+        w.navigationDelegate = self
+        w.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        // 挂到窗口上看不见的位置：不上屏的 WKWebView 容易被系统降频，JS 会卡
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+           let win = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first {
+            w.alpha = 0.02
+            w.isUserInteractionEnabled = false
+            win.addSubview(w)
+            win.sendSubviewToBack(w)
+        }
+        self.web = w
+        return w
+    }
+
+    private func loadPage(_ url: URL) async throws {
+        guard let web = ensureWeb() else { throw CrawlError.message("网页容器创建失败") }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 30
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+                     forHTTPHeaderField: "User-Agent")
+        let token = UUID()
+        timeoutToken = token
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            waiter = c
+            web.load(req)
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 45_000_000_000)
+                guard self.timeoutToken == token, let w = self.waiter else { return }
+                self.waiter = nil
+                w.resume(throwing: CrawlError.message("页面加载超时：\(url.host ?? "")"))
+                self.web?.stopLoading()
+            }
+        }
+        // 等页面把懒加载/脚本跑一会儿
+        try? await Task.sleep(nanoseconds: 900_000_000)
+    }
+
+    private func runJS(_ script: String) async throws -> Any? {
+        guard let web = ensureWeb() else { throw CrawlError.message("网页容器创建失败") }
+        return try await web.evaluateJavaScript(script)
+    }
+
+    private func finishLoad(_ error: Error?) {
+        guard let w = waiter else { return }
+        waiter = nil
+        timeoutToken = nil
+        if let error { w.resume(throwing: error) } else { w.resume() }
+    }
+
+    // MARK: 下载
+
+    /// 直连取图（不带任何 UI 状态，可以在任意线程跑）
+    nonisolated static func fetchData(_ url: URL, referer: String) async throws -> Data {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 40
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+                     forHTTPHeaderField: "User-Agent")
+        req.setValue(referer, forHTTPHeaderField: "Referer")
+        req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200, data.count > 512, Self.looksLikeImage(data) else {
+            throw CrawlError.message("HTTP \(code)，\(data.count) B")
+        }
+        return data
+    }
+
+    private func fetchViaWeb(_ url: URL, web: WKWebView?) async throws -> Data {
+        guard let web else { throw CrawlError.message("没有网页容器") }
+        let js = """
+        (function(){return new Promise(function(res,rej){
+          fetch(\(jsString(url.absoluteString)),{credentials:'include'}).then(function(r){return r.blob()})
+          .then(function(b){var fr=new FileReader();fr.onload=function(){res(fr.result)};fr.onerror=function(){rej('read')};fr.readAsDataURL(b)})
+          .catch(function(e){rej(String(e))});
+        });})()
+        """
+        let v = try await web.callAsyncJavaScript(js, arguments: [:], in: nil, contentWorld: .page)
+        guard let s = v as? String, let range = s.range(of: "base64,") else {
+            throw CrawlError.message("网页里取图失败")
+        }
+        let b64 = String(s[range.upperBound...])
+        guard let d = Data(base64Encoded: b64) else { throw CrawlError.message("图片解码失败") }
+        return d
+    }
+
+    nonisolated static func looksLikeImage(_ d: Data) -> Bool {
+        guard d.count >= 4 else { return false }
+        let b = [UInt8](d.prefix(4))
+        if b[0] == 0xFF, b[1] == 0xD8 { return true }                    // jpg
+        if b[0] == 0x89, b[1] == 0x50 { return true }                    // png
+        if b[0] == 0x47, b[1] == 0x49 { return true }                    // gif
+        if b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46 { return true } // webp
+        return false
+    }
+
+    private func isImageData(_ d: Data) -> Bool { Self.looksLikeImage(d) }
+
+    // MARK: 小工具
+
+    private func jsString(_ s: String) -> String {
+        let data = (try? JSONSerialization.data(withJSONObject: [s])) ?? Data("[\"\"]".utf8)
+        let arr = String(data: data, encoding: .utf8) ?? "[\"\"]"
+        return String(arr.dropFirst().dropLast())
+    }
+
+    private func sanitize(_ s: String) -> String {
+        let bad = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t")
+        return s.components(separatedBy: bad).joined()
+    }
+
+    private func chapterNumber(_ s: String) -> Int? {
+        let digits = s.filter { $0.isNumber }
+        return Int(digits)
+    }
+
+    private func localBase(title: String) -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let base = docs.appendingPathComponent("漫画爬取", isDirectory: true)
+            .appendingPathComponent(sanitize(title), isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        return base
+    }
+
+    private func byteText(_ n: Int) -> String {
+        if n > 1024 * 1024 { return String(format: "%.1f MB", Double(n) / 1048576) }
+        return "\(max(1, n / 1024)) KB"
+    }
+}
+
+extension ComicPageCrawler: WKNavigationDelegate {
+    nonisolated func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        Task { @MainActor in self.finishLoad(nil) }
+    }
+    nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        Task { @MainActor in self.finishLoad(error) }
+    }
+    nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        Task { @MainActor in self.finishLoad(error) }
+    }
+}
+
+// MARK: - ZIP 打包（store，不压缩；边读边写，不占内存）
+
+enum FnZipStore {
+    private static let crcTable: [UInt32] = {
+        var t = [UInt32](repeating: 0, count: 256)
+        for i in 0..<256 {
+            var c = UInt32(i)
+            for _ in 0..<8 { c = (c & 1) == 1 ? (0xEDB88320 ^ (c >> 1)) : (c >> 1) }
+            t[i] = c
+        }
+        return t
+    }()
+
+    /// folder 里的这些文件（相对名）打进 zip
+    static func write(folder: URL, files: [String], to out: URL) throws {
+        FileManager.default.createFile(atPath: out.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: out)
+        defer { try? fh.close() }
+
+        var central: [Data] = []
+        var offset: UInt32 = 0
+        let dos = dosStamp(Date())
+
+        for name in files {
+            let src = folder.appendingPathComponent(name)
+            guard let size = (try? FileManager.default.attributesOfItem(atPath: src.path)[.size] as? NSNumber)?.uint32Value else { continue }
+            let nameData = Data(name.utf8)
+            let localOffset = offset
+
+            var local = Data()
+            local.append(u32: 0x04034b50)
+            local.append(u16: 20)            // version
+            local.append(u16: 0x0808)        // utf8 + data descriptor
+            local.append(u16: 0)             // store
+            local.append(u16: dos.time)
+            local.append(u16: dos.date)
+            local.append(u32: 0)             // crc（写在数据后面）
+            local.append(u32: 0)
+            local.append(u32: 0)
+            local.append(u16: UInt16(nameData.count))
+            local.append(u16: 0)
+            local.append(nameData)
+            try fh.write(contentsOf: local)
+            offset += UInt32(local.count)
+
+            // 流式复制文件内容 + 算 CRC
+            var crc: UInt32 = 0xFFFFFFFF
+            let inFh = try FileHandle(forReadingFrom: src)
+            while true {
+                let chunk = try inFh.read(upToCount: 1 << 20) ?? Data()
+                if chunk.isEmpty { break }
+                chunk.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+                    var c = crc
+                    for byte in buf {
+                        c = Self.crcTable[Int((c ^ UInt32(byte)) & 0xFF)] ^ (c >> 8)
+                    }
+                    crc = c
+                }
+                try fh.write(contentsOf: chunk)
+                offset += UInt32(chunk.count)
+            }
+            try? inFh.close()
+            let finalCRC = crc ^ 0xFFFFFFFF
+
+            var desc = Data()
+            desc.append(u32: 0x08074b50)
+            desc.append(u32: finalCRC)
+            desc.append(u32: size)
+            desc.append(u32: size)
+            try fh.write(contentsOf: desc)
+            offset += UInt32(desc.count)
+
+            var cd = Data()
+            cd.append(u32: 0x02014b50)
+            cd.append(u16: 20)
+            cd.append(u16: 20)
+            cd.append(u16: 0x0808)
+            cd.append(u16: 0)
+            cd.append(u16: dos.time)
+            cd.append(u16: dos.date)
+            cd.append(u32: finalCRC)
+            cd.append(u32: size)
+            cd.append(u32: size)
+            cd.append(u16: UInt16(nameData.count))
+            cd.append(u16: 0)
+            cd.append(u16: 0)
+            cd.append(u16: 0)
+            cd.append(u16: 0)
+            cd.append(u32: 0)
+            cd.append(u32: localOffset)
+            cd.append(nameData)
+            central.append(cd)
+        }
+
+        let cdOffset = offset
+        for cd in central {
+            try fh.write(contentsOf: cd)
+            offset += UInt32(cd.count)
+        }
+        var end = Data()
+        end.append(u32: 0x06054b50)
+        end.append(u16: 0)
+        end.append(u16: 0)
+        end.append(u16: UInt16(central.count))
+        end.append(u16: UInt16(central.count))
+        end.append(u32: offset - cdOffset)
+        end.append(u32: cdOffset)
+        end.append(u16: 0)
+        try fh.write(contentsOf: end)
+    }
+
+    private static func dosStamp(_ d: Date) -> (time: UInt16, date: UInt16) {
+        let c = Calendar(identifier: .gregorian).dateComponents(in: TimeZone.current, from: d)
+        let y = max(1980, (c.year ?? 2026) - 1980)
+        let mo = c.month ?? 1, da = c.day ?? 1, h = c.hour ?? 0, mi = c.minute ?? 0, s = c.second ?? 0
+        let time = UInt16((h << 11) | (mi << 5) | (s >> 1))
+        let date = UInt16((y << 9) | (mo << 5) | da)
+        return (time, date)
+    }
+}
+
+private extension Data {
+    mutating func append(u16 v: UInt16) {
+        append(contentsOf: [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF)])
+    }
+    mutating func append(u32 v: UInt32) {
+        append(contentsOf: [UInt8(v & 0xFF), UInt8((v >> 8) & 0xFF),
+                            UInt8((v >> 16) & 0xFF), UInt8((v >> 24) & 0xFF)])
+    }
+}
+
+// MARK: - 界面
+
+struct ComicCrawlSheet: View {
+    let server: ServerConfig?
+    let password: String
+    let folder: String
+    let onClose: () -> Void
+
+    @StateObject private var crawler = ComicPageCrawler()
+    @AppStorage("fn.crawl.page") private var page = ""
+    @AppStorage("fn.crawl.close") private var closeSel = ""
+    @AppStorage("fn.crawl.cover") private var coverSel = ""
+    @AppStorage("fn.crawl.title") private var titleSel = ""
+    @AppStorage("fn.crawl.chapter") private var chapterSel = ""
+    @AppStorage("fn.crawl.image") private var imageSel = ""
+
+    private let bg = Color(red: 0.06, green: 0.06, blue: 0.07)
+
+    var body: some View {
+        ZStack {
+            bg.ignoresSafeArea()
+            VStack(spacing: 0) {
+                header
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        field("漫画网页网址", text: $page, hint: "详情页，例如 https://xxx.com/comic/xxx.html")
+                        field("弹窗退出按钮", text: $closeSel, hint: "没有弹窗就留空，例如 .ad-close")
+                        field("封面", text: $coverSel, hint: "指向封面图，例如 #Cover img")
+                        field("标题", text: $titleSel, hint: "指向书名，例如 .sub_r h1")
+                        field("章节列表", text: $chapterSel, hint: "每条章节的链接，例如 #mh-chapter-list-ol-0 li a")
+                        field("漫画图片区块", text: $imageSel, hint: "章节页里的图片，例如 .img-wrap img")
+
+                        if crawler.running {
+                            ProgressView(value: crawler.progress)
+                                .tint(.green)
+                            Text(crawler.status)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.white.opacity(0.8))
+                        }
+
+                        if !crawler.finishedNote.isEmpty {
+                            Text(crawler.finishedNote)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.green)
+                        }
+
+                        if !crawler.logText.isEmpty {
+                            Text(crawler.logText)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.55))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(Color.white.opacity(0.05))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+                    .padding(16)
+                }
+                bottomBar
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("漫画爬取")
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundStyle(.white)
+                Text(folder.isEmpty ? "保存到 App 文档/漫画爬取" : "保存到 当前目录 + App 文档")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+            Spacer()
+            Button {
+                if crawler.running { crawler.cancel() }
+                onClose()
+            } label: {
+                Text(crawler.running ? "停止并退出" : "退出")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(Color.white.opacity(0.12))
+                    .clipShape(Capsule())
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Color.white.opacity(0.04))
+    }
+
+    private func field(_ label: String, text: Binding<String>, hint: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(label)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.9))
+            TextField("", text: text, prompt: Text(hint).foregroundColor(.white.opacity(0.28)))
+                .font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(.white)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .padding(10)
+                .background(Color.white.opacity(0.07))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    private var bottomBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                crawler.start(cfg: ComicCrawlConfig(page: page, close: closeSel, cover: coverSel,
+                                                    title: titleSel, chapter: chapterSel, image: imageSel),
+                              server: server, password: password, folder: folder,
+                              onFinish: {})
+            } label: {
+                Text(crawler.running ? "正在爬…" : "开始爬取")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(crawler.running ? Color.gray : Color(red: 0.18, green: 0.62, blue: 0.35))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .disabled(crawler.running || page.isEmpty)
+
+            if crawler.running {
+                Button {
+                    crawler.cancel()
+                } label: {
+                    Text("停止")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 92)
+                        .padding(.vertical, 14)
+                        .background(Color(red: 0.6, green: 0.2, blue: 0.2))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 24)
+        .padding(.top, 10)
+        .background(Color.black.opacity(0.5))
+    }
+}
