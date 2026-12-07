@@ -54,8 +54,29 @@ enum FnComicPdf {
         return doc.numberOfPages
     }
 
-    /// 渲染第 page 页（从 1 开始），长边压到 maxPixel 之内
-    static func render(_ url: URL, page: Int, maxPixel: CGFloat) -> UIImage? {
+    /// 这一页的原始尺寸（pt）——只读页面框，不渲染，几十页也是毫秒级
+    static func pageSize(_ url: URL, page: Int) -> CGSize? {
+        guard let doc = CGPDFDocument(url as CFURL),
+              page >= 1, page <= doc.numberOfPages,
+              let p = doc.page(at: page) else { return nil }
+        var box = p.getBoxRect(.cropBox)
+        if box.width < 2 || box.height < 2 { box = p.getBoxRect(.mediaBox) }
+        guard box.width >= 2, box.height >= 2 else { return nil }
+        return box.size
+    }
+
+    /// 高宽比：竖屏阅读按它算占位高度，比例一致就不会「一会儿大一会儿小」
+    static func pageRatio(_ url: URL, page: Int) -> CGFloat? {
+        guard let s = pageSize(url, page: page) else { return nil }
+        let r = s.height / s.width
+        guard r > 0.2, r < 8 else { return nil }
+        return r
+    }
+
+    /// 渲染第 page 页（从 1 开始）
+    /// - `minWidth`：保证渲染出来的像素宽至少这么宽（阅读时按屏幕宽度铺满，模糊就是因为宽度不够被拉伸）
+    /// - `maxPixel`：长边上限，防止超大页把内存吃满
+    static func render(_ url: URL, page: Int, maxPixel: CGFloat, minWidth: CGFloat = 0) -> UIImage? {
         guard let doc = CGPDFDocument(url as CFURL),
               page >= 1, page <= doc.numberOfPages,
               let p = doc.page(at: page) else { return nil }
@@ -63,9 +84,23 @@ enum FnComicPdf {
         if box.width < 2 || box.height < 2 { box = p.getBoxRect(.mediaBox) }
         guard box.width >= 2, box.height >= 2 else { return nil }
 
-        let scale = min(3.0, max(1.0, maxPixel / max(box.width, box.height)))
-        let w = Int(box.width * scale)
-        let h = Int(box.height * scale)
+        // 1) 按长边限制算一个比例；2) 按「页面宽度要够」再抬一次；3) 上限 4 倍，别无限放大
+        let byLong: CGFloat = maxPixel / max(box.width, box.height)
+        let byWidth: CGFloat = minWidth > 0 ? minWidth / box.width : 0
+        let wanted = max(byLong, byWidth, 1.0)
+        let floorScale: CGFloat = 3.0            // PDF 默认 72dpi，至少 ×3 才不发虚
+        var scale = min(4.5, max(wanted, floorScale))
+
+        var w = Int(box.width * scale)
+        var h = Int(box.height * scale)
+        // 兜底：像素总量别超过 ~4000 万
+        let cap = 4096
+        if w > cap || h > 8000 {
+            let fit = min(CGFloat(cap) / CGFloat(w), CGFloat(8000) / CGFloat(h))
+            scale *= fit
+            w = Int(box.width * scale)
+            h = Int(box.height * scale)
+        }
         guard w > 0, h > 0, w <= 16000, h <= 16000 else { return nil }
 
         guard let cg = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,

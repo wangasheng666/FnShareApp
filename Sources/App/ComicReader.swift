@@ -462,6 +462,15 @@ final class ComicModel: ObservableObject {
         pages = names
         cache.removeAll()
         pageErrors.removeAll()
+        ratios.removeAll()
+        lastRatio = 1.42
+        // PDF 页的比例能直接从页面框读出来，先全部填好：
+        // 每页占位高度一开始就是真值，滑动不会「一会儿大一会儿小」，也不会因为拉伸显得糊
+        for (i, s) in out.enumerated() {
+            if case .pdf(let url, let page, _) = s, let r = FnComicPdf.pageRatio(url, page: page) {
+                ratios[i] = r
+            }
+        }
         var tail = "图片 \(imgCount) 张"
         if pdfCount > 0 { tail += "，PDF \(pdfCount) 个共 \(pdfPageTotal) 页" }
         note("按 \(encoding.title) 识别出 \(sources.count) 页（\(tail)，已按文件名顺序排好）")
@@ -502,8 +511,9 @@ final class ComicModel: ObservableObject {
         switch sources[index] {
         case .pdf(let url, let page, _):
             let px = targetPixel
+            let minW = pdfMinWidth
             let img: UIImage? = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                FnComicPdf.render(url, page: page, maxPixel: px)
+                FnComicPdf.render(url, page: page, maxPixel: px, minWidth: minW)
             }.value
             if let img { origCache[index] = img }
             return img
@@ -531,10 +541,11 @@ final class ComicModel: ObservableObject {
             return await fetchEntry(e, index: index, silent: silent)
         case .pdf(let url, let page, let nm):
             let px = aiPath ? targetPixel : decodePixel
+            let minW = pdfMinWidth
             var lastReason = ""
             for attempt in 0..<2 {
                 let rendered: UIImage? = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                    FnComicPdf.render(url, page: page, maxPixel: px)
+                    FnComicPdf.render(url, page: page, maxPixel: px, minWidth: minW)
                 }.value
                 if let img = rendered {
                     pageErrors[index] = nil
@@ -562,6 +573,12 @@ final class ComicModel: ObservableObject {
     /// 增强 2 倍时按 2 倍像素解码，否则放大没意义
     private var decodePixel: CGFloat {
         min(4096, targetPixel * CGFloat(max(1, enhance.scale)))
+    }
+
+    /// PDF 页渲染的最小像素宽：按屏幕宽度 3 倍取，再兜底 1700
+    /// （宽度不够时会被 SwiftUI 按屏幕宽度拉伸，看起来就发虚）
+    private var pdfMinWidth: CGFloat {
+        max(1700, UIScreen.main.bounds.width * 3)
     }
 
     /// 只读这一张图对应的那段压缩数据（外加本地头 30 字节）
@@ -642,7 +659,9 @@ final class ComicModel: ObservableObject {
     func remember(_ img: UIImage, index: Int) {
         guard img.size.width > 4 else { return }
         let r = img.size.height / img.size.width
-        if ratios[index] == nil { ratios[index] = r }
+        // 跟已知比例差得不多就不改占位高度，避免已经排好的版面被顶一下
+        if let old = ratios[index], abs(old - r) < 0.02 { lastRatio = r; return }
+        ratios[index] = r
         lastRatio = r
     }
 
@@ -682,7 +701,11 @@ final class ComicModel: ObservableObject {
 
     private func scanOneRatio(_ j: Int) async {
         guard ratios[j] == nil, sources.indices.contains(j), let z = archive else { return }
-        // PDF 页没法读图片头，等它真渲染出来再记比例
+        // PDF 页的比例直接读页面框就行，不用渲染
+        if case .pdf(let url, let page, _) = sources[j] {
+            if let r = FnComicPdf.pageRatio(url, page: page) { ratios[j] = r }
+            return
+        }
         guard case .image(let e) = sources[j] else { return }
         do {
             let d = try await z.readPrefix(e, password: zipPassword, maxBytes: 65536)
@@ -715,8 +738,9 @@ final class ComicModel: ObservableObject {
                     }
                 case .pdf(let url, let page, _):
                     let px = pixel
+                    let minW = self.pdfMinWidth
                     pic = await Task.detached(priority: .utility) { () -> UIImage? in
-                        FnComicPdf.render(url, page: page, maxPixel: px)
+                        FnComicPdf.render(url, page: page, maxPixel: px, minWidth: minW)
                     }.value
                 }
                 self.fetching.remove(j)
@@ -1242,9 +1266,8 @@ struct ComicPage: View {
                     Image(uiImage: showOriginal ? (original ?? image) : (aiImage ?? image))
                         .resizable()
                         .interpolation(.high)
-                        .scaledToFill()
+                        .scaledToFit()
                         .frame(width: contentW, height: pageH)
-                        .clipped()
                         .frame(width: screenW)
                 } else {
                     Image(uiImage: showOriginal ? (original ?? image) : (aiImage ?? image))
