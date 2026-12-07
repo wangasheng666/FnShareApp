@@ -59,6 +59,8 @@ final class LocateHolder: NSObject, ObservableObject {
     @Published var lastPicked = ""
     @Published var showBox = true
     @Published var loading = true
+    /// 只有用户主动按下「开始记录」后，网页上的下一次点击才会被记录
+    @Published var arming = false
 
     var locator = FnLocator()
     var popupTotal = 1
@@ -99,13 +101,13 @@ final class LocateHolder: NSObject, ObservableObject {
     func pushHint() {
         switch step {
         case .popup(let i, let n):
-            hint = "点一下第 \(i) 个弹窗的「关闭 / 回头再说」按钮（共 \(n) 个）"
+            hint = "先点下面「开始记录」，再去网页点第 \(i) 个弹窗的关闭按钮（共 \(n) 个）"
         case .toggle:
-            hint = "点一下网页上的搜索放大镜按钮"
+            hint = "先点下面「开始记录」，再去点网页上的搜索放大镜"
         case .input:
-            hint = "搜索框应该已经弹出来了，点一下输入框本身（没弹出来就点跳过）"
+            hint = "先点下面「开始记录」，再去点弹出的搜索输入框"
         case .cover:
-            hint = "手动输入一个漫画名并回车，进结果页后点一下那部漫画的封面图"
+            hint = "手动搜索出结果页后，先点「开始记录」，再点那部漫画的封面图"
         case .done:
             hint = "定位完成"
         }
@@ -120,6 +122,7 @@ final class LocateHolder: NSObject, ObservableObject {
         step = last.0
         locator = last.1
         lastPicked = ""
+        arming = false
         pushHint()
     }
 
@@ -127,6 +130,7 @@ final class LocateHolder: NSObject, ObservableObject {
         history = []
         locator = FnLocator()
         lastPicked = ""
+        arming = false
         step = popupTotal == 0 ? .toggle : .popup(1, popupTotal)
         pushHint()
     }
@@ -135,6 +139,7 @@ final class LocateHolder: NSObject, ObservableObject {
     func skipStep() {
         snapshot()
         lastPicked = ""
+        arming = false
         switch step {
         case .popup:
             step = .toggle
@@ -151,6 +156,14 @@ final class LocateHolder: NSObject, ObservableObject {
 
     // MARK: 收到点击
 
+    func arm() {
+        arming = true
+    }
+
+    func disarm() {
+        arming = false
+    }
+
     func handle(body: Any) {
         guard let s = body as? String,
               let d = s.data(using: .utf8),
@@ -160,6 +173,9 @@ final class LocateHolder: NSObject, ObservableObject {
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            // 没按「开始记录」时，网页上怎么点都不记，绝不错记导航
+            guard self.arming else { return }
+            self.arming = false
             self.snapshot()
             self.lastPicked = sel
 
@@ -418,6 +434,27 @@ struct ComicLocateView: View {
                 .buttonStyle(.plain)
             }
 
+            // 记录开关：点它之后，网页上的下一次点击才被记录
+            Button {
+                if holder.arming {
+                    holder.disarm()
+                } else {
+                    holder.arm()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: holder.arming ? "hand.tap.fill" : "hand.tap")
+                    Text(holder.arming ? "等你在网页点目标…点此取消" : "① 开始记录这次点击")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 40)
+                .background(holder.arming ? Color(hex: 0xE86A3C) : FnColor.blue,
+                            in: RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+
             HStack(spacing: 8) {
                 FnButton(title: skipTitle, style: .white) { holder.skipStep() }
                     .frame(width: 96)
@@ -429,6 +466,7 @@ struct ComicLocateView: View {
                     dismiss()
                 }
             }
+            .opacity(holder.arming ? 0.5 : 1)
         }
         .padding(.horizontal, 12)
         .padding(.top, 10)
