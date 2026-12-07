@@ -260,11 +260,15 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                 progress = (Double(ci) + Double(done) / Double(max(1, jobs.count))) / Double(sorted.count)
                 status = "[\(ci + 1)/\(sorted.count)] \(chapterName) · \(done)/\(jobs.count)"
             }
+            // 这一章的图下完，把网页容器清空：不清的话 29 章下来的图片会被 WebKit 一路缓存，
+            // 收尾时内存爆掉就是「第 29 章完成瞬间闪退、什么都没有」
+            await blankWeb()
         }
 
         say("图片下载完成：成功 \(okCount)，失败 \(badCount)")
 
-        // 6. 打包
+        // 6. 打包（先把网页容器整个拆掉，把几百 MB 还回系统再动 ZIP）
+        teardownWeb()
         say("正在打包 ZIP…")
         let zipURL = base.appendingPathComponent("\(rawTitle).zip")
         try? FileManager.default.removeItem(at: zipURL)
@@ -279,9 +283,23 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             do {
                 say("上传 ZIP 到 \(folder)…")
                 _ = await SMBStore.shared.ensureFolder(server: server, password: password, path: folder)
-                try await SMBStore.shared.uploadChunked(server: server, password: password,
-                                                        from: zipURL,
-                                                        to: folder + "/" + rawTitle + ".zip")
+                var upErr: Error?
+                for round in 1...2 {
+                    upErr = nil
+                    do {
+                        try await SMBStore.shared.uploadChunked(server: server, password: password,
+                                                                from: zipURL,
+                                                                to: folder + "/" + rawTitle + ".zip",
+                                                                chunk: 1024 * 1024)
+                        upErr = nil
+                        break
+                    } catch {
+                        upErr = error
+                        say("上传第 \(round) 次失败（\(error.localizedDescription)），重试…")
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    }
+                }
+                if let upErr { throw upErr }
                 say("ZIP 已上传")
                 let imgFolder = folder + "/图片"
                 if await SMBStore.shared.ensureFolder(server: server, password: password, path: imgFolder),
@@ -323,9 +341,11 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         if let web { return web }
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
+        // 无痕数据存储：图片和网页缓存不落盘、也不在进程里长期驻留
+        cfg.websiteDataStore = .nonPersistent()
         let w = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: cfg)
         w.navigationDelegate = self
-        w.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        w.customUserAgent = Self.ua
         // 挂到窗口上看不见的位置：不上屏的 WKWebView 容易被系统降频，JS 会卡
         if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
            let win = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first {
@@ -336,6 +356,28 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         }
         self.web = w
         return w
+    }
+
+    /// 每章读完把网页内容清空，别让 WebKit 一直攒图片
+    private func blankWeb() async {
+        guard let web else { return }
+        web.stopLoading()
+        web.loadHTMLString("<html><head><meta name=\"viewport\" content=\"width=device-width\"></head><body></body></html>",
+                           baseURL: nil)
+        URLCache.shared.removeAllCachedResponses()
+        try? await Task.sleep(nanoseconds: 250_000_000)
+    }
+
+    /// 收尾打包前彻底拆掉网页容器，把内存还给系统
+    private func teardownWeb() {
+        guard let web else { return }
+        web.stopLoading()
+        web.navigationDelegate = nil
+        web.removeFromSuperview()
+        web.loadHTMLString("<html><body></body></html>", baseURL: nil)
+        self.web = nil
+        waiter = nil
+        URLCache.shared.removeAllCachedResponses()
     }
 
     /// 打开网页：先正常导航（脚本型站点最完整）；导航失败/超时就退回「直接抓 HTML 再灌进网页容器」。
@@ -573,21 +615,25 @@ enum FnZipStore {
             try fh.write(contentsOf: local)
             offset += UInt32(local.count)
 
-            // 流式复制文件内容 + 算 CRC
+            // 流式复制文件内容 + 算 CRC（每 512KB 一个自动释放池，峰值内存压住）
             var crc: UInt32 = 0xFFFFFFFF
             let inFh = try FileHandle(forReadingFrom: src)
             while true {
-                let chunk = try inFh.read(upToCount: 1 << 20) ?? Data()
-                if chunk.isEmpty { break }
-                chunk.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
-                    var c = crc
-                    for byte in buf {
-                        c = Self.crcTable[Int((c ^ UInt32(byte)) & 0xFF)] ^ (c >> 8)
+                var done = false
+                try autoreleasepool {
+                    let chunk = try inFh.read(upToCount: 512 * 1024) ?? Data()
+                    if chunk.isEmpty { done = true; return }
+                    chunk.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+                        var c = crc
+                        for byte in buf {
+                            c = Self.crcTable[Int((c ^ UInt32(byte)) & 0xFF)] ^ (c >> 8)
+                        }
+                        crc = c
                     }
-                    crc = c
+                    try fh.write(contentsOf: chunk)
+                    offset += UInt32(chunk.count)
                 }
-                try fh.write(contentsOf: chunk)
-                offset += UInt32(chunk.count)
+                if done { break }
             }
             try? inFh.close()
             let finalCRC = crc ^ 0xFFFFFFFF
