@@ -165,10 +165,8 @@ final class ComicCoverCrawler: ObservableObject {
             current = item.name
             doneCount = i
 
-            if doneSet.contains(item.name) {
-                skipCount += 1
-                continue
-            }
+            // 跳过只看「NAS 上这个包真的有没有封面」。
+            // 以前还会看「记录里跑过就算完成」，你删掉封面后仍然跳过，所以这条已经去掉
 
             // 已经有封面（同目录/图片/同名.jpg 已在 NAS 上）→ 直接跳过，不再搜索
             if skipDone {
@@ -183,19 +181,33 @@ final class ComicCoverCrawler: ObservableObject {
             }
 
             let keyword = (item.name as NSString).deletingPathExtension
-            var outcome: Outcome
-            if let loc = locator, loc.usable {
-                outcome = await crawlLocated(loc, keyword: keyword, item: item, home: homeURL)
-            } else {
-                outcome = await crawl(keyword: keyword, item: item, home: homeURL)
+            // 站点搜索前先把包名洗干净（去掉 [韩漫]、059-、1-32话、-PDF、[242M] 这类前后缀），
+            // 一次不中也按「去副标题 / 繁转简」换词再搜，最多 3 个候选
+            let candidates = Self.keywordCandidates(keyword)
+            var outcome: Outcome = .notFound("没有可用的搜索词")
+            for (ci, cand) in candidates.enumerated() {
+                if cancelled { break }
+                if ci > 0 {
+                    current = "\(item.name)  →  换词「\(cand)」"
+                    append(name: item.name, ok: false, msg: "换词再搜：\(cand)")
+                }
+                if let loc = locator, loc.usable {
+                    outcome = await crawlLocated(loc, keyword: cand, item: item, home: homeURL)
+                } else {
+                    outcome = await crawl(keyword: cand, item: item, home: homeURL)
+                }
+                if case .notFound = outcome { continue }
+                break
             }
 
-            // 鸟鸟漫画专用：搜索结果没有 → 按拼音网址直接进详情页再试一次
+            // 鸟鸟漫画专用：搜索没有 → 按拼音网址直接进详情页再试一次（拼音用洗干净的名字）
             if pinyinFallback, case .notFound(let why1) = outcome, let loc = locator, loc.usable {
                 append(name: item.name, ok: false, msg: "搜索没结果（\(why1)），改猜拼音页…")
-                let slug = Self.pinyinSlug(keyword)
+                let cleanName = Self.cleanedKeyword(keyword)
+                let slug = Self.pinyinSlug(cleanName.isEmpty ? keyword : cleanName)
                 current = "\(item.name)  →  /comic/\(slug).html"
-                let alt = await crawlPinyin(keyword: keyword, item: item, home: homeURL, loc: loc)
+                let alt = await crawlPinyin(keyword: cleanName.isEmpty ? keyword : cleanName,
+                                            item: item, home: homeURL, loc: loc)
                 if case .notFound(let why2) = alt {
                     outcome = .notFound("搜索没结果；拼音页也没这部（\(why2)）")
                 } else {
@@ -465,8 +477,22 @@ final class ComicCoverCrawler: ObservableObject {
           return src;
         })()
         """
-        let src = (await js(find) as? String) ?? ""
-        guard let imgURL = URL(string: src), imgURL.scheme?.hasPrefix("http") == true else {
+        var src = (await js(find) as? String) ?? ""
+        var imgURL: URL? = {
+            guard let u = URL(string: src), u.scheme?.hasPrefix("http") == true else { return nil }
+            return u
+        }()
+
+        // 定位的封面位置没取到 → 结果页里逐条比标题，挑跟包名最像的一条
+        // （救别名、副标题、站内只收另一种写法的情况，比如「狂徒法则」与「悲伤的拳头」）
+        if imgURL == nil, let best = await pickBestResult(keyword: keyword), best.score >= 0.65 {
+            src = best.src
+            imgURL = URL(string: best.src)
+            append(name: item.name, ok: false,
+                   msg: "按标题相似度命中「\(String(best.title.prefix(30)))」（\(Int(best.score * 100))%）")
+        }
+
+        guard let imgURL else {
             // 分不清「站内没这部」和「取不到地址」时，看页面上有没有像封面的图
             let probe = """
             (function(){
@@ -516,6 +542,40 @@ final class ComicCoverCrawler: ObservableObject {
         return .failed(why)
     }
 
+    // MARK: - 结果页兜底：按标题相似度挑一条
+
+    /// 把结果页里所有漫画条目（标题 + 封面地址）抓回来，按相似度挑最像的一条
+    @MainActor
+    private func pickBestResult(keyword: String) async -> (src: String, title: String, score: Double)? {
+        let script = """
+        (function(){
+          var out = [];
+          var links = document.querySelectorAll('a.ImgA, .col_3_1 li a, .comic-list a, ul li a');
+          for (var i = 0; i < links.length && out.length < 40; i++) {
+            var a = links[i];
+            var img = a.querySelector('picture img, img');
+            var src = img ? (img.getAttribute('data-src') || img.getAttribute('src') || img.currentSrc || '') : '';
+            if (!src) continue;
+            var t = (a.getAttribute('title') || '') + ' ' + (img.getAttribute('alt') || '') + ' ' + (a.textContent || '');
+            out.push({ s: src, t: t.replace(/\\s+/g, ' ').trim() });
+          }
+          return out;
+        })()
+        """
+        guard let arr = await js(script) as? [[String: Any]], !arr.isEmpty else { return nil }
+        var best: (src: String, title: String, score: Double)?
+        for e in arr {
+            let s = (e["s"] as? String) ?? ""
+            let t = (e["t"] as? String) ?? ""
+            guard let u = URL(string: s), u.scheme?.hasPrefix("http") == true else { continue }
+            let score = Self.nameSimilarity(keyword, t)
+            if score > (best?.score ?? 0) {
+                best = (s, t, score)
+            }
+        }
+        return best
+    }
+
     // MARK: - 拼音页兜底（鸟鸟漫画这类站，搜索结果没有时直接按拼音网址进详情页）
 
     /// 汉字转站点用的拼音串：「妈妈是女大学生」→ ma-ma-shi-nv-da-xue-sheng
@@ -536,6 +596,105 @@ final class ComicCoverCrawler: ObservableObject {
             if !s.isEmpty { out.append(s) }
         }
         return out.joined(separator: "-")
+    }
+
+    // MARK: - 包名清洗（网上下载的包名前后缀太多，直接拿去搜基本搜不到）
+
+    /// 去掉站点标签、论坛楼层号、卷话区间、格式/体积尾巴等，还原成漫画原名
+    /// `[韩漫]解禁01-55` → `解禁`；`代理孕母 1-54话 完 下载[242M]` → `代理孕母`；`合理怀疑-PDF` → `合理怀疑`
+    static func cleanedKeyword(_ raw: String) -> String {
+        var s = raw
+        for _ in 0..<8 {
+            let before = s
+            // 开头的 [韩漫] 【全彩】 (完结) 这类标签
+            s = s.replacingOccurrences(of: #"^[\s]*[\[【(（][^\]】)）]*[\]】)）][\s]*"#,
+                                       with: "", options: .regularExpression)
+            // 论坛楼层号：059- 或 174_ 
+            s = s.replacingOccurrences(of: #"^[\s]*[0-9]{2,4}[\s]*[-_.、][\s]*"#,
+                                       with: "", options: .regularExpression)
+            // 尾巴上的 PDF / JPG / 下载 / 完结 / 全集
+            s = s.replacingOccurrences(of: #"[\s]*(\(?[\s]*[Pp][Dd][Ff][\s]*\)?|\(?[\s]*[Jj][Pp][Gg][\s]*\)?|下载|未完结|已完结|完结|全集|连载)[\s]*$"#,
+                                       with: "", options: .regularExpression)
+            // 尾巴上的 [242M] 【571MB】 [1-3季]
+            s = s.replacingOccurrences(of: #"[\s]*[\[【][^\]】]*[\]】][\s]*$"#,
+                                       with: "", options: .regularExpression)
+            // 尾巴上的 01-17 / 1-54话 / 001-127
+            s = s.replacingOccurrences(of: #"[\s]*第?[\s]*[0-9]{1,4}[\s]*[-~至][\s]*[0-9]{1,4}[\s]*(话|話|集|季)?[\s]*$"#,
+                                       with: "", options: .regularExpression)
+            // 尾巴上的 第二季 / 第3季
+            s = s.replacingOccurrences(of: #"[\s]*第[一二三四五六七八九十0-9]+季[\s]*$"#,
+                                       with: "", options: .regularExpression)
+            // 尾巴上的 完 / 完结
+            s = s.replacingOccurrences(of: #"[\s]*(完|完结)[\s]*$"#,
+                                       with: "", options: .regularExpression)
+            // 尾巴上的分隔符和括号
+            s = s.replacingOccurrences(of: #"[\s\-—_·:：,，]+$"#,
+                                       with: "", options: .regularExpression)
+            s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s == before { break }
+        }
+        return s
+    }
+
+    /// 搜索候选词：洗干净的名字 → 去掉中段卷话区间 → 只要第一个分隔符之前那一段 → 繁转简
+    static func keywordCandidates(_ raw: String) -> [String] {
+        let base = cleanedKeyword(raw)
+        var out: [String] = []
+
+        func add(_ s: String) {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.count >= 2, !out.contains(t) { out.append(t) }
+        }
+
+        add(base.isEmpty ? raw : base)
+
+        // 去掉夹在中间或尾巴上的卷话区间：狂徒法则1-10 悲伤的拳头 → 狂徒法则 悲伤的拳头
+        var noRange = base.replacingOccurrences(of: #"[0-9]{1,4}[\s]*[-~至][\s]*[0-9]{1,4}[\s]*(话|話|集|季)?"#,
+                                               with: "", options: .regularExpression)
+        noRange = noRange.replacingOccurrences(of: #"[\s]{2,}"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        add(noRange)
+
+        // 副标题：取第一个分隔符之前那一段（傀儡-房东俏女儿：1-69话… → 傀儡）
+        var head = base
+        for sep in ["：", ":", " - ", "—", "-", " "] {
+            if let r = head.range(of: sep), head.distance(from: head.startIndex, to: r.lowerBound) >= 2 {
+                head = String(head[head.startIndex..<r.lowerBound])
+                add(head)
+                break
+            }
+        }
+
+        // 繁体转简体再试一次（販賣機 / 結婚 这类站点多是简体）
+        if !base.isEmpty {
+            let m = NSMutableString(string: base) as CFMutableString
+            if CFStringTransform(m, nil, "Hant-Hans" as CFString, false) {
+                let simp = (m as String).trimmingCharacters(in: .whitespacesAndNewlines)
+                if simp != base { add(simp) }
+            }
+        }
+
+        return Array(out.prefix(4))
+    }
+
+    /// 两个名字有多像：去掉标点空格后按字符重叠算覆盖率（0~1）
+    static func nameSimilarity(_ a: String, _ b: String) -> Double {
+        func norm(_ s: String) -> [Character] {
+            Array(s.filter { $0.isLetter || $0.isNumber })
+        }
+        let x = norm(cleanedKeyword(a)), y = norm(b)
+        guard x.count >= 2, y.count >= 2 else { return 0 }
+        var pool: [Character: Int] = [:]
+        for c in x { pool[c, default: 0] += 1 }
+        var common = 0
+        for c in y where (pool[c] ?? 0) > 0 {
+            common += 1
+            pool[c]! -= 1
+        }
+        guard common >= 2 else { return 0 }
+        let cover = Double(common) / Double(min(x.count, y.count))
+        let dice = Double(2 * common) / Double(x.count + y.count)
+        return max(cover, dice)
     }
 
     /// 用首页的域名 + /comic/<拼音>.html 直接进详情页抓封面
@@ -588,7 +747,6 @@ final class ComicCoverCrawler: ObservableObject {
         guard let imgURL = URL(string: src), imgURL.scheme?.hasPrefix("http") == true else {
             return .notFound("拼音页没有封面（\(pageURL.lastPathComponent)）")
         }
-
         var why = ""
         let direct = await httpData(imgURL, referer: pageURL)
         if let data = direct.0,
