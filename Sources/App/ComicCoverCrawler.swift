@@ -310,6 +310,12 @@ final class ComicCoverCrawler: ObservableObject {
             return n == 0 ? .notFound("站内没有这部（结果为空）") : .failed("结果页有 \(n) 个条目，但没取到封面图")
         }
 
+        // 下载前核对页面标题：搜到别的漫画就不存这张图
+        if let bad = await verifyTitle(keyword: keyword, item: item,
+                                       coverSel: (picked?["sel"] as? String) ?? "") {
+            return bad
+        }
+
         // 6) 下载：先直下，不行再用网页同源画布取像素
         var why = ""
         let direct = await httpData(imgURL, referer: webView.url)
@@ -520,6 +526,11 @@ final class ComicCoverCrawler: ObservableObject {
             return .failed("定位的封面位置没取到图片地址（封面元素\(hasCoverEl ? "在" : "不在")，大图 \(bigCount) 张）")
         }
 
+        // 下载前核对页面标题：搜到别的漫画就不存这张图
+        if let bad = await verifyTitle(keyword: keyword, item: item, coverSel: loc.cover) {
+            return bad
+        }
+
         // 9) 下载：直下 → 直接截网页上那张图（秒级，不依赖网络）→ 同源画布
         var why = ""
         let direct = await httpData(imgURL, referer: webView.url)
@@ -541,6 +552,81 @@ final class ComicCoverCrawler: ObservableObject {
         }
         why += "；网页取像素失败：\(shot.1)"
         return .failed(why)
+    }
+
+    // MARK: - 下载前核对标题（防止下错图）
+
+    /// 把封面图附近（一层层往上、以及兄弟节点）的短文本 + 网页标题都抓回来
+    @MainActor
+    private func pageTitlesNear(coverSel: String) async -> [String] {
+        let sel = coverSel.isEmpty ? "IMG" : coverSel
+        let code = """
+        (function(){
+          var sel = \(jsQuote(sel));
+          var out = [];
+          function push(t){
+            t = (t || '').replace(/\\s+/g, ' ').trim();
+            if (t.length >= 2 && t.length <= 50 && out.indexOf(t) < 0) out.push(t);
+          }
+          var el = null;
+          try { el = document.querySelector(sel); } catch (e) { el = null; }
+          if (el) {
+            var node = el;
+            for (var d = 0; node && d < 4; d++, node = node.parentElement) {
+              push(node.innerText);
+              var kids = node.querySelectorAll ? node.querySelectorAll('h1,h2,h3,h4,.title,.book-title,.comic-title,.name,.comicName,.bookname,a') : [];
+              for (var i = 0; i < kids.length && i < 15; i++) push(kids[i].innerText);
+            }
+            var p = el.parentElement;
+            if (p) {
+              for (var j = 0; j < p.children.length && j < 10; j++) {
+                if (p.children[j] !== el) push(p.children[j].innerText);
+              }
+            }
+          }
+          var dt = document.title || '';
+          var parts = dt.split(/[-_|｜—–]/);
+          for (var k = 0; k < parts.length; k++) push(parts[k]);
+          return out;
+        })()
+        """
+        return (await js(code) as? [String]) ?? []
+    }
+
+    /// 包名和页面标题像不像（0~1）：包含关系直接满分，否则按字符重叠算
+    static func titleMatchScore(key: String, title: String) -> Double {
+        var t = title
+        for sep in [" - ", " – ", " — ", " | ", "｜", "_", "－"] {
+            if let r = t.range(of: sep), t.distance(from: t.startIndex, to: r.lowerBound) >= 2 {
+                t = String(t[t.startIndex..<r.lowerBound])
+                break
+            }
+        }
+        let a = key.filter { $0.isLetter || $0.isNumber }
+        let b = t.filter { $0.isLetter || $0.isNumber }
+        guard !a.isEmpty, !b.isEmpty else { return 0 }
+        if b.contains(a) || a.contains(b) { return 1.0 }
+        return nameSimilarity(key, t)
+    }
+
+    /// 下载前核对：大致像就放行（返回 nil），完全不像就不存这张图
+    @MainActor
+    private func verifyTitle(keyword: String, item: FileItem, coverSel: String) async -> Outcome? {
+        let texts = await pageTitlesNear(coverSel: coverSel)
+        guard !texts.isEmpty else { return nil }   // 页面上一个标题都抓不到，就不拦
+        let clean = Self.cleanedKeyword(keyword)
+        var best = 0.0
+        var bestText = ""
+        for t in texts {
+            let s = Self.titleMatchScore(key: clean, title: t)
+            if s > best { best = s; bestText = t }
+        }
+        if best >= 0.5 {
+            append(name: item.name, ok: true,
+                   msg: "标题核对 \(Int(best * 100))%：「\(String(bestText.prefix(24)))」")
+            return nil
+        }
+        return .failed("标题对不上，这张图没存（页面是「\(String(bestText.prefix(24)))」，像 \(Int(best * 100))%）")
     }
 
     // MARK: - 结果页兜底：按标题相似度挑一条
@@ -804,6 +890,10 @@ final class ComicCoverCrawler: ObservableObject {
         let src = (await js(find) as? String) ?? ""
         guard let imgURL = URL(string: src), imgURL.scheme?.hasPrefix("http") == true else {
             return .notFound("拼音页没有封面（\(pageURL.lastPathComponent)）")
+        }
+        // 拼音页也核对标题（拼音猜错会落到别的漫画上）
+        if let bad = await verifyTitle(keyword: keyword, item: item, coverSel: loc.cover) {
+            return bad
         }
         var why = ""
         let direct = await httpData(imgURL, referer: pageURL)
