@@ -330,6 +330,102 @@ final class FnRemoteZip {
         }
         return try FnZipDecoder.decode(entry: entry, payload: raw, password: zipPwd, trace: trace)
     }
+
+    /// 把整个条目按块流式写到本地文件，不整块塞内存。
+    /// 漫画里的 PDF 动辄几百 MB，一次 read 会把内存打爆、也容易超时。
+    /// - 未压缩（store）条目：分块原样拷
+    /// - deflate 条目：分块读入 → 流式 inflate → 边解边写
+    /// - 加密条目：解不了流，退回整块读取（少见）
+    func export(_ entry: Entry, to url: URL, password zipPwd: String?,
+                progress: ((Double) -> Void)? = nil) async throws {
+        let head = try await read(entry.localOffset, 30, what: "本地头")
+        guard FnZipParser.u32(head, 0) == 0x04034B50 else {
+            trace.add("本地头标记不是 PK\\x03\\x04（offset \(entry.localOffset)）")
+            throw FnZipArchive.ZipError.badFormat
+        }
+        let nameLen = Int(FnZipParser.u16(head, 26))
+        let extraLen = Int(FnZipParser.u16(head, 28))
+        let dataStart = entry.localOffset + 30 + Int64(nameLen + extraLen)
+        let comp = Int(entry.compSize)
+        guard comp > 0 else { throw FnZipArchive.ZipError.shortData(0, 1) }
+
+        // 加密条目：整块读出再落盘（ZipCrypto 头 / AES 都需要完整 payload）
+        if entry.isEncrypted || entry.isAES || entry.payloadMethod != 0 && entry.payloadMethod != 8 {
+            let data = try await read(entry, password: zipPwd)
+            try data.write(to: url, options: .atomic)
+            progress?(1)
+            return
+        }
+
+        let fm = FileManager.default
+        fm.createFile(atPath: url.path, contents: nil)
+        guard let fh = FileHandle(forWritingAtPath: url.path) else {
+            throw FnZipArchive.ZipError.notFound
+        }
+        defer { try? fh.close() }
+
+        // 每次读 8MB 压缩数据：SMB 往返次数少，内存也稳
+        let chunk = 8 * 1024 * 1024
+        var done = 0
+
+        if entry.payloadMethod == 0 {
+            while done < comp {
+                let n = min(chunk, comp - done)
+                let d = try await read(dataStart + Int64(done), n, what: "流式数据")
+                try fh.write(contentsOf: d)
+                done += d.count
+                progress?(Double(done) / Double(comp))
+            }
+            trace.add("流式导出（store）：\(entry.uncompSize) 字节")
+            return
+        }
+
+        // deflate：流式解压
+        let sp = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { sp.deallocate() }
+        guard compression_stream_init(sp, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            throw FnZipArchive.ZipError.inflate
+        }
+        var streamInited = true
+        defer { if streamInited { compression_stream_destroy(sp) } }
+
+        let outSize = 1 * 1024 * 1024
+        let outBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: outSize)
+        defer { outBuf.deallocate() }
+
+        var finished = false
+        while done < comp && !finished {
+            let n = min(chunk, comp - done)
+            let d = try await read(dataStart + Int64(done), n, what: "流式数据")
+            done += d.count
+            let isLast = done >= comp
+            try d.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+                sp.pointee.src_ptr = UnsafePointer(base)
+                sp.pointee.src_size = raw.count
+                repeat {
+                    sp.pointee.dst_ptr = outBuf
+                    sp.pointee.dst_size = outSize
+                    let status = compression_stream_process(sp, isLast ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0)
+                    let produced = outSize - sp.pointee.dst_size
+                    if produced > 0 {
+                        try fh.write(contentsOf: Data(bytes: outBuf, count: produced))
+                    }
+                    if status == COMPRESSION_STATUS_ERROR {
+                        throw FnZipArchive.ZipError.inflate
+                    }
+                    if status == COMPRESSION_STATUS_END {
+                        finished = true
+                        break
+                    }
+                } while sp.pointee.src_size > 0
+            }
+            progress?(Double(done) / Double(comp))
+        }
+        compression_stream_destroy(sp)
+        streamInited = false
+        trace.add("流式导出（deflate）：\(entry.uncompSize) 字节")
+    }
 }
 
 // MARK: - 中央目录解析（本地与远程共用）

@@ -298,6 +298,17 @@ final class FnAnyArchive {
         }
     }
 
+    /// 把条目流式导出到本地文件（ZIP 分块，其它格式整块读出再写）
+    func export(_ entry: FnZipArchive.Entry, to url: URL, password zipPwd: String?,
+                progress: ((Double) -> Void)? = nil) async throws {
+        if kind == .zip, let zip {
+            return try await zip.export(entry, to: url, password: zipPwd, progress: progress)
+        }
+        let data = try await read(entry, password: zipPwd)
+        try data.write(to: url, options: .atomic)
+        progress?(1)
+    }
+
     /// 只取开头若干字节（页面比例预扫用）。非 zip 只能先整页解出来再截。
     func readPrefix(_ entry: FnZipArchive.Entry, password zipPwd: String?, maxBytes: Int) async throws -> Data {
         if kind == .zip, let zip {

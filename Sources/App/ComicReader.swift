@@ -328,8 +328,16 @@ final class ComicModel: ObservableObject {
         await preparePDFs(encoding: encoding)
         refresh(encoding: encoding)
         guard !sources.isEmpty else {
-            error = "压缩包里没有图片，也没有 PDF"
-            errorDetail = "识别到 \(allEntries.count) 个条目，但按当前编码没有一条是图片或 PDF（可以换编码试试）"
+            let hasPDF = allEntries.contains {
+                (name(of: $0, encoding: encoding) as NSString).pathExtension.lowercased() == "pdf"
+            }
+            if hasPDF {
+                error = "压缩包里的 PDF 打不开"
+                errorDetail = "压缩包里有 PDF，但一页都没读出来（可能带密码、已损坏，或者不是真正的 PDF）。详细日志见「诊断信息」。"
+            } else {
+                error = "压缩包里没有图片，也没有 PDF"
+                errorDetail = "识别到 \(allEntries.count) 个条目，但按当前编码没有一条是图片或 PDF（可以换编码试试）"
+            }
             loading = false
             return
         }
@@ -355,7 +363,9 @@ final class ComicModel: ObservableObject {
         prefetch(0)
     }
 
-    /// 把压缩包里的 PDF 落到本地缓存并数页数（只在第一次读这个包时做一遍）
+    /// 把压缩包里的 PDF 落到本地缓存并数页数
+    /// - 分块流式落盘：几百 MB 的 PDF 也不会把内存打爆
+    /// - 本地已有同名同大小的就不重下（第二次打开秒进）
     private func preparePDFs(encoding: FnComicEncoding) async {
         guard let z = archive else { return }
         let pdfs = allEntries.filter {
@@ -364,27 +374,50 @@ final class ComicModel: ObservableObject {
         }
         guard !pdfs.isEmpty else { return }
         status = "压缩包里是 PDF，正在准备（共 \(pdfs.count) 个）…"
-        note("发现 \(pdfs.count) 个 PDF 条目，准备落盘")
+        note("发现 \(pdfs.count) 个 PDF 条目，开始准备")
+
         for (i, e) in pdfs.enumerated() {
             if pdfFiles[e.index] != nil { continue }
             let nm = name(of: e, encoding: encoding)
-            status = "正在准备 PDF \(i + 1)/\(pdfs.count)：\(nm)"
-            do {
-                let data = try await z.read(e, password: zipPassword)
-                let key = FnComicPdf.key(item.path + "#" + nm + "#\(e.uncompSize)")
-                if let url = FnComicPdf.store(data: data, key: key) {
-                    let n = FnComicPdf.pageCount(url)
+            let label = pdfs.count > 1 ? "\(i + 1)/\(pdfs.count)" : ""
+            status = "正在准备 PDF \(label)：\(nm)"
+            let key = FnComicPdf.key(item.path + "#" + nm + "#\(e.uncompSize)")
+            let url = FnComicPdf.target(key)
+
+            // 本地已经有了，直接数页数
+            if FnComicPdf.existing(url, size: e.uncompSize) {
+                let n = FnComicPdf.pageCount(url)
+                if n > 0 {
                     pdfFiles[e.index] = url
                     pdfPages[e.index] = n
-                    note("PDF「\(nm)」\(data.count) 字节，\(n) 页")
-                    if n == 0 {
-                        note("PDF「\(nm)」读不出页数（可能损坏或加密）")
+                    note("PDF「\(nm)」本地已缓存，\(n) 页")
+                    continue
+                }
+                FnComicPdf.wipe(url)   // 缓存坏了，删掉重下
+            }
+
+            do {
+                var lastStage = -1
+                try await z.export(e, to: url, password: zipPassword) { p in
+                    let pct = min(100, max(0, Int(p * 100)))
+                    let stage = pct / 10
+                    guard stage != lastStage else { return }
+                    lastStage = stage
+                    Task { @MainActor [weak self] in
+                        self?.status = "正在准备 PDF \(label)（\(pct)%）：\(nm)"
                     }
+                }
+                let n = FnComicPdf.pageCount(url)
+                pdfFiles[e.index] = url
+                pdfPages[e.index] = n
+                if n > 0 {
+                    note("PDF「\(nm)」\(e.uncompSize) 字节，\(n) 页")
                 } else {
-                    note("PDF「\(nm)」落盘失败")
+                    note("PDF「\(nm)」读不出页数（可能损坏、或带密码）→ 这个 PDF 会跳过")
                 }
             } catch {
                 note("PDF「\(nm)」读取失败：\(error.localizedDescription)")
+                FnComicPdf.wipe(url)
             }
         }
     }
@@ -400,11 +433,12 @@ final class ComicModel: ObservableObject {
                 items.append(e)
             }
         }
-        items.sort { FnUtils.naturalCompare(name(of: $0, encoding: encoding), name(of: $1, encoding: encoding)) }
+        items.sort { FnComicOrder.key(name(of: $0, encoding: encoding)) < FnComicOrder.key(name(of: $1, encoding: encoding)) }
 
         var out: [PageSource] = []
         var names: [String] = []
         var pdfCount = 0
+        var pdfPageTotal = 0
         var imgCount = 0
         for e in items {
             let n = name(of: e, encoding: encoding)
@@ -413,6 +447,7 @@ final class ComicModel: ObservableObject {
                 let count = max(0, pdfPages[e.index] ?? 0)
                 guard count > 0 else { continue }
                 pdfCount += 1
+                pdfPageTotal += count
                 for p in 1...count {
                     out.append(.pdf(url: url, page: p, name: n))
                     names.append(count > 1 ? "\(n) · \(p)/\(count)" : n)
@@ -427,7 +462,9 @@ final class ComicModel: ObservableObject {
         pages = names
         cache.removeAll()
         pageErrors.removeAll()
-        note("按 \(encoding.title) 识别出 \(sources.count) 页（图片 \(imgCount) 张，PDF \(pdfCount) 个）")
+        var tail = "图片 \(imgCount) 张"
+        if pdfCount > 0 { tail += "，PDF \(pdfCount) 个共 \(pdfPageTotal) 页" }
+        note("按 \(encoding.title) 识别出 \(sources.count) 页（\(tail)，已按文件名顺序排好）")
     }
 
     func name(of e: FnZipArchive.Entry, encoding: FnComicEncoding) -> String {
