@@ -16,7 +16,7 @@ struct ComicCoverSheet: View {
     @ObservedObject var crawler: ComicCoverCrawler
     let folder: String
     let archiveCount: Int
-    let onStart: (String, Bool, FnLocator?) -> Void
+    let onStart: (String, Bool, FnLocator?, Bool) -> Void
     let onClose: () -> Void
 
     @AppStorage("fn.comicCover.home") private var home = "https://nnhm6.com/"
@@ -27,6 +27,7 @@ struct ComicCoverSheet: View {
     @State private var showFull = false
     @State private var showNotFound = false
     @State private var copied = false
+    @AppStorage("fn.comicCover.pinyin") private var pinyinMode = false
     @State private var locator: FnLocator?
 
     var body: some View {
@@ -176,23 +177,39 @@ struct ComicCoverSheet: View {
     }
 
     private var toggleRow: some View {
-        HStack(spacing: 8) {
-            FnButton(title: locator == nil ? "开始定位" : "重新定位", style: .white,
-                     disabled: crawler.running || locateURL == nil) {
-                showLocate = true
-            }
-            if locator != nil {
-                FnButton(title: "清除定位", style: .white, disabled: crawler.running) {
-                    FnLocatorStore.clear(host: currentHost)
-                    locator = nil
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                FnButton(title: locator == nil ? "开始定位" : "重新定位", style: .white,
+                         disabled: crawler.running || locateURL == nil) {
+                    showLocate = true
                 }
+                if locator != nil {
+                    FnButton(title: "清除定位", style: .white, disabled: crawler.running) {
+                        FnLocatorStore.clear(host: currentHost)
+                        locator = nil
+                    }
+                }
+                Toggle(isOn: $skipDone) {
+                    Text("跳过已有封面的包")
+                        .font(.system(size: 11))
+                        .foregroundStyle(FnColor.meta)
+                }
+                .disabled(crawler.running)
             }
-            Toggle(isOn: $skipDone) {
-                Text("跳过已有封面的包")
-                    .font(.system(size: 11))
+            HStack(spacing: 8) {
+                Toggle(isOn: $pinyinMode) {
+                    Text("鸟鸟漫画专用")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(pinyinMode ? FnColor.blue : FnColor.meta)
+                }
+                .disabled(crawler.running)
+                Spacer(minLength: 0)
+                Text(pinyinMode ? "搜索没结果 → 用拼音网址 /comic/拼音.html 再试一次" : "开启后，搜不到就按拼音网址进详情页抓封面")
+                    .font(.system(size: 10))
                     .foregroundStyle(FnColor.meta)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.trailing)
             }
-            .disabled(crawler.running)
         }
     }
 
@@ -255,7 +272,7 @@ struct ComicCoverSheet: View {
         HStack(spacing: 8) {
             FnButton(title: crawler.running ? "正在爬取…" : "开始提取", style: .blue,
                      disabled: crawler.running || archiveCount == 0) {
-                onStart(home, skipDone, locator)
+                onStart(home, skipDone, locator, pinyinMode)
             }
             if crawler.running {
                 FnButton(title: "停止", style: .white) { crawler.stop() }

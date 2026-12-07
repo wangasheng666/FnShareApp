@@ -334,7 +334,7 @@ struct BrowseView: View {
             ComicCoverSheet(crawler: comicCrawler,
                             folder: currentPath,
                             archiveCount: comicArchives.count,
-                            onStart: { home, skip, loc in
+                            onStart: { home, skip, loc, py in
                                 guard let s = server else { return }
                                 comicCrawler.onFinish = {
                                     ImageCache.shared.clear()
@@ -343,7 +343,8 @@ struct BrowseView: View {
                                 }
                                 comicCrawler.start(server: s, password: pwd, folder: currentPath,
                                                    archives: comicArchives, home: home,
-                                                   skipDone: skip, locator: loc)
+                                                   skipDone: skip, locator: loc,
+                                                   pinyinFallback: py)
                             },
                             onClose: { showComicCover = false })
             .presentationDetents([.large])

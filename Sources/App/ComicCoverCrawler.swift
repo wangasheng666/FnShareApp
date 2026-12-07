@@ -76,7 +76,8 @@ final class ComicCoverCrawler: ObservableObject {
     // MARK: - 对外
 
     func start(server: ServerConfig, password: String, folder: String,
-               archives: [FileItem], home: String, skipDone: Bool, locator: FnLocator?) {
+               archives: [FileItem], home: String, skipDone: Bool, locator: FnLocator?,
+               pinyinFallback: Bool = false) {
         guard !running else { return }
         self.server = server
         self.password = password
@@ -98,7 +99,8 @@ final class ComicCoverCrawler: ObservableObject {
 
         let doneSet = skipDone ? loadDone(server: server, folder: folder) : []
         job = Task { @MainActor in
-            await self.run(archives: archives, home: home, doneSet: doneSet, skipDone: skipDone)
+            await self.run(archives: archives, home: home, doneSet: doneSet,
+                           skipDone: skipDone, pinyinFallback: pinyinFallback)
         }
     }
 
@@ -111,7 +113,7 @@ final class ComicCoverCrawler: ObservableObject {
 
     @MainActor
     private func run(archives: [FileItem], home: String, doneSet: Set<String>,
-                     skipDone: Bool) async {
+                     skipDone: Bool, pinyinFallback: Bool) async {
         defer {
             running = false
             finished = true
@@ -158,18 +160,31 @@ final class ComicCoverCrawler: ObservableObject {
             }
 
             let keyword = (item.name as NSString).deletingPathExtension
-            let outcome: Outcome
+            var outcome: Outcome
             if let loc = locator, loc.usable {
                 outcome = await crawlLocated(loc, keyword: keyword, item: item, home: homeURL)
             } else {
                 outcome = await crawl(keyword: keyword, item: item, home: homeURL)
             }
 
+            // 鸟鸟漫画专用：搜索结果没有 → 按拼音网址直接进详情页再试一次
+            if pinyinFallback, case .notFound(let why1) = outcome, let loc = locator, loc.usable {
+                append(name: item.name, ok: false, msg: "搜索没结果（\(why1)），改猜拼音页…")
+                let slug = Self.pinyinSlug(keyword)
+                current = "\(item.name)  →  /comic/\(slug).html"
+                let alt = await crawlPinyin(keyword: keyword, item: item, home: homeURL, loc: loc)
+                if case .notFound(let why2) = alt {
+                    outcome = .notFound("搜索没结果；拼音页也没这部（\(why2)）")
+                } else {
+                    outcome = alt
+                }
+            }
+
             switch outcome {
             case .ok:
                 okCount += 1
                 markDone(item.name, server: srv, folder: folder)
-                append(name: item.name, ok: true, msg: "已保存")
+                append(name: item.name, ok: true, msg: pinyinFallback ? "已保存（拼音页）" : "已保存")
             case .notFound(let why):
                 notFoundCount += 1
                 if !notFoundNames.contains(keyword) { notFoundNames.append(keyword) }
@@ -456,6 +471,100 @@ final class ComicCoverCrawler: ObservableObject {
         }
         why += "；截取网页画面也失败"
         return .failed(why)
+    }
+
+    // MARK: - 拼音页兜底（鸟鸟漫画这类站，搜索结果没有时直接按拼音网址进详情页）
+
+    /// 汉字转站点用的拼音串：「妈妈是女大学生」→ ma-ma-shi-nv-da-xue-sheng
+    static func pinyinSlug(_ name: String) -> String {
+        let m = NSMutableString(string: name) as CFMutableString
+        CFStringTransform(m, nil, kCFStringTransformMandarinLatin, false)
+        let latin = m as String
+        var out: [String] = []
+        for syl in latin.split(whereSeparator: { $0 == " " }) {
+            var s = String(syl)
+            // 女/绿 这类 ü 韵母，站点写成 nv / lv，得单独判断
+            let umlaut = s.unicodeScalars.contains { "üǖǘǚǛǜ".unicodeScalars.contains($0) }
+            let m2 = NSMutableString(string: s) as CFMutableString
+            CFStringTransform(m2, nil, kCFStringTransformStripDiacritics, false)
+            s = (m2 as String).lowercased()
+            if umlaut { s = s.replacingOccurrences(of: "u", with: "v") }
+            s = String(s.filter { $0.isLetter || $0.isNumber })
+            if !s.isEmpty { out.append(s) }
+        }
+        return out.joined(separator: "-")
+    }
+
+    /// 用首页的域名 + /comic/<拼音>.html 直接进详情页抓封面
+    @MainActor
+    private func crawlPinyin(keyword: String, item: FileItem, home: URL, loc: FnLocator) async -> Outcome {
+        let slug = Self.pinyinSlug(keyword)
+        guard !slug.isEmpty, slug.contains("-") || slug.count > 1 else {
+            return .notFound("拼音页也猜不出网址（\(keyword)）")
+        }
+        var comps = URLComponents(url: home, resolvingAgainstBaseURL: false)
+        comps?.path = "/comic/\(slug).html"
+        comps?.query = nil
+        guard let pageURL = comps?.url else { return .notFound("拼音页网址拼不出来") }
+
+        // 打开详情页（不等搜索框，这页没有）
+        webView.load(URLRequest(url: pageURL))
+        _ = await waitJS("document.readyState === 'complete'", timeout: 25)
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        await dismissPopupFallback()
+
+        // 详情页 404 会被站里重定向走，这里看地址和标题
+        let finalHref = (await js("location.href") as? String) ?? ""
+        if finalHref.isEmpty { return .notFound("拼音页打不开（\(pageURL.path)）") }
+
+        await scrollThrough()
+
+        let find = """
+        (function(){
+          function pickImg(root){
+            if (!root) return null;
+            if (root.tagName === 'IMG') return root;
+            var imgs = root.querySelectorAll ? root.querySelectorAll('picture img, img') : [];
+            for (var i = 0; i < imgs.length; i++) return imgs[i];
+            return null;
+          }
+          var el = \(loc.cover.isEmpty ? "null" : "document.querySelector(\(jsQuote(loc.cover)))");
+          var img = pickImg(el);
+          if (!img) {
+            var all = document.querySelectorAll('picture img, .comic-cover img, img');
+            for (var k = 0; k < all.length; k++) {
+              var r = all[k].getBoundingClientRect();
+              if (all[k].naturalWidth > 120 && r.width > 80 && r.height > 100) { img = all[k]; break; }
+            }
+          }
+          if (!img) return '';
+          return img.getAttribute('src') || img.currentSrc || '';
+        })()
+        """
+        let src = (await js(find) as? String) ?? ""
+        guard let imgURL = URL(string: src), imgURL.scheme?.hasPrefix("http") == true else {
+            return .notFound("拼音页没有封面（\(pageURL.lastPathComponent)）")
+        }
+
+        var why = ""
+        let direct = await httpData(imgURL, referer: pageURL)
+        if let data = direct.0,
+           let img = UIImage(data: data), let jpg = img.jpegData(compressionQuality: 0.92) {
+            return await save(jpg, item: item)
+        }
+        if direct.0 == nil { why = direct.1 } else { why = "直下拿到的不是图片" }
+
+        let shot = await canvasData(imgURL)
+        if let data = shot.0,
+           let img = UIImage(data: data), let jpg = img.jpegData(compressionQuality: 0.92) {
+            return await save(jpg, item: item)
+        }
+        why += "；网页取像素失败：\(shot.1)"
+
+        if let jpg = await snapshotCover(sel: loc.cover, imgSrc: src) {
+            return await save(jpg, item: item)
+        }
+        return .failed("拼音页找到封面但没下下来：\(why)")
     }
 
     /// 定位没给弹窗选择器时的兜底：点几个常见关闭按钮
