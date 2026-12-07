@@ -69,7 +69,7 @@ enum FnComicPdf {
     }
 
     private static func normalizedRotation(_ p: CGPDFPage) -> Int {
-        let r = p.rotationAngle % 360
+        let r = Int(p.rotationAngle) % 360
         return r < 0 ? r + 360 : r
     }
 
