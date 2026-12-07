@@ -1880,8 +1880,10 @@ struct BrowseView: View {
         renameTarget = nil
         guard !name.isEmpty, name != item.name else { return }
         do {
+            let dest = destPath(item, name)
             try await SMBStore.shared.renameRobust(server: server, password: pwd,
-                                                   from: item.path, to: destPath(item, name))
+                                                   from: item.path, to: dest)
+            CoverStore.shared.moveLocal(share: server.share, from: item.path, to: dest)
             model.toast("已重命名为 \(name)")
             await load()
         } catch { model.toast("重命名失败：\(SMBStore.shared.lastRenameError.isEmpty ? error.localizedDescription : SMBStore.shared.lastRenameError)") }
@@ -1951,8 +1953,10 @@ struct BrowseView: View {
                 i += 1
             }
             do {
+                let dest = destPath(it, newName)
                 try await SMBStore.shared.renameRobust(server: server, password: pwd,
-                                                       from: it.path, to: destPath(it, newName))
+                                                       from: it.path, to: dest)
+                CoverStore.shared.moveLocal(share: server.share, from: it.path, to: dest)
                 taken.insert(newName.lowercased())
                 ok += 1
             } catch { failed += 1 }
@@ -1991,8 +1995,10 @@ struct BrowseView: View {
             var newName = ext.isEmpty ? base : base + "." + ext
             guard newName != it.name else { continue }
             do {
+                let dest = FnUtils.join(currentPath, newName)
                 try await SMBStore.shared.rename(server: server, password: pwd,
-                                                 from: it.path, to: FnUtils.join(currentPath, newName))
+                                                 from: it.path, to: dest)
+                CoverStore.shared.moveLocal(share: server.share, from: it.path, to: dest)
                 ok += 1
             } catch { failed += 1 }
         }
@@ -2027,8 +2033,10 @@ struct BrowseView: View {
             let newName = bracketName(it.name)
             guard newName != it.name else { continue }
             do {
+                let dest = destPath(it, newName)
                 try await SMBStore.shared.renameRobust(server: server, password: pwd,
-                                                       from: it.path, to: destPath(it, newName))
+                                                       from: it.path, to: dest)
+                CoverStore.shared.moveLocal(share: server.share, from: it.path, to: dest)
                 ok += 1
             } catch { }
         }
@@ -2260,7 +2268,9 @@ struct BrowseView: View {
                 conflict = nil
                 switch d {
                 case .skip: skipped += 1; continue
-                case .overwrite: try? await SMBStore.shared.remove(server: server, password: pwd, path: target)
+                case .overwrite:
+                    try? await SMBStore.shared.remove(server: server, password: pwd, path: target)
+                    CoverStore.shared.remove(share: server.share, path: target)
                 case .keepBoth: target = uniqueName(target)
                 }
             }
@@ -2268,6 +2278,8 @@ struct BrowseView: View {
             do {
                 if move {
                     try await SMBStore.shared.move(server: server, password: pwd, from: it.path, to: target)
+                    // NAS 上搬走了，手机备份镜像跟着搬（不然旧位置会留一堆孤儿备份）
+                    CoverStore.shared.moveLocal(share: server.share, from: it.path, to: target)
                 } else {
                     // 大文件复制会显示百分比：服务器不支持服务端拷贝时自动改「读一块写一块」
                     try await SMBStore.shared.copy(
@@ -2280,6 +2292,7 @@ struct BrowseView: View {
                             syncLabel = "复制 \(it.name)  \(Int(frac * 100))%"
                         }
                     }
+                    CoverStore.shared.copyLocal(share: server.share, from: it.path, to: target)
                 }
                 done += 1
             } catch {

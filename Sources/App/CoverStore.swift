@@ -118,6 +118,27 @@ final class CoverStore {
         try? fm.removeItem(at: url)
     }
 
+    /// NAS 上的文件/文件夹移动了，本地备份镜像跟着移动（含它下面的 图片/）
+    func moveLocal(share: String, from: String, to: String) {
+        guard from != to else { return }
+        let src = localURL(share: share, path: from)
+        let dst = localURL(share: share, path: to)
+        guard fm.fileExists(atPath: src.path) else { return }
+        if fm.fileExists(atPath: dst.path) { try? fm.removeItem(at: dst) }
+        try? fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? fm.moveItem(at: src, to: dst)
+    }
+
+    /// NAS 上的文件/文件夹复制了，本地备份镜像跟着复制一份
+    func copyLocal(share: String, from: String, to: String) {
+        let src = localURL(share: share, path: from)
+        let dst = localURL(share: share, path: to)
+        guard fm.fileExists(atPath: src.path) else { return }
+        if fm.fileExists(atPath: dst.path) { try? fm.removeItem(at: dst) }
+        try? fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? fm.copyItem(at: src, to: dst)
+    }
+
     /// 清理某个视频目录下「图片」文件夹里、名字对不上任何视频的图（只保留与视频同名的封面）
     /// 直接对本地目录做列举 / 删除，不绕相对路径，删完再列一次确认
     /// - Returns: 扫到几张、删掉几张、剩几张
