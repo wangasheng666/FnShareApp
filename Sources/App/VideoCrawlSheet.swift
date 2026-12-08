@@ -544,6 +544,10 @@ struct VideoCrawlSheet: View {
                 .padding(10)
                 .background(Color.white.opacity(0.05))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
+            Text("完整日志：App 文档/视频爬取/运行日志.txt    ·    崩溃追踪：漫画爬取/崩溃追踪.txt")
+                .font(.system(size: 10))
+                .foregroundStyle(.white.opacity(0.38))
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

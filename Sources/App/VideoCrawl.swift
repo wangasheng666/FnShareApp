@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import WebKit
 import AVFoundation
+import CommonCrypto
 
 // MARK: - 视频爬取（网页视频 → mp4 → NAS 当前目录/<标题>/）
 
@@ -56,7 +57,36 @@ final class VideoPageCrawler: NSObject, ObservableObject {
         status = s
         logText += (logText.isEmpty ? "" : "\n") + s
         if logText.count > 6000 { logText = String(logText.suffix(4000)) }
-        ComicPageCrawler.appendLogFile(s)
+        // 面板里的日志只留最近一段；完整的一份落盘（闪退也能回溯到卡在哪一步）
+        Self.appendLog(s)
+    }
+
+    /// 视频爬取自己的运行日志：App 文档/视频爬取/运行日志.txt，每行带时间
+    nonisolated static func appendLog(_ line: String) {
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let dir = docs.appendingPathComponent("视频爬取", isDirectory: true)
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let f = dir.appendingPathComponent("运行日志.txt")
+        let df = DateFormatter()
+        df.dateFormat = "MM-dd HH:mm:ss"
+        let text = "[\(df.string(from: Date()))] \(line)\n"
+        let d = Data(text.utf8)
+        if let h = try? FileHandle(forWritingTo: f) {
+            h.seekToEndOfFile()
+            h.write(d)
+            try? h.close()
+        } else {
+            try? d.write(to: f)
+        }
+        // 超过 256KB 就砍掉前半段，别让日志无限长
+        if let attrs = try? fm.attributesOfItem(atPath: f.path),
+           let sz = attrs[.size] as? NSNumber, sz.intValue > 262144,
+           let t = try? String(contentsOf: f, encoding: .utf8) {
+            try? String(t.suffix(130000)).write(to: f, atomically: true, encoding: .utf8)
+        }
     }
 
     func cancel() {
@@ -66,6 +96,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
         waiter = nil
         running = false
         UIApplication.shared.isIdleTimerDisabled = false
+        FnCrashTrace.step("video: 用户点了停止")
         say("已停止")
     }
 
@@ -84,6 +115,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
         loadedURL = ""
         UIApplication.shared.isIdleTimerDisabled = true
         FnCrashTrace.install()
+        FnCrashTrace.step("video: 开始 \(cfg.page)")
         task = Task { [weak self] in
             guard let self else { return }
             do {
@@ -104,7 +136,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: VideoCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v226 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v227 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("video run 开始")
         say("打开视频页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -137,6 +169,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
         if rawTitle.isEmpty { rawTitle = "未命名视频" }
         title = rawTitle
         say("标题：\(rawTitle)")
+        FnCrashTrace.step("video: 标题 \(rawTitle)")
 
         var eps = meta.episodes
         if eps.isEmpty {
@@ -153,6 +186,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
             if await SMBStore.shared.ensureFolder(server: server, password: password, path: dir) {
                 nasOK = true
                 say("目录已就绪：\(dir)")
+                FnCrashTrace.step("video: 目录就绪")
             } else {
                 say("目录建不出来（\(dir)），这一轮视频先留在手机")
             }
@@ -226,16 +260,30 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
                 if vu.pathExtension.lowercased() == "mp4" {
                     say("  直链是 mp4，直接下载…")
+                    FnCrashTrace.step("第 \(i + 1) 集: 直链下载")
                     try await Self.downloadFile(vu, referer: ep.1.absoluteString, to: outURL)
                 } else {
-                    say("  m3u8 → mp4 转换中…")
-                    try await Self.exportMP4(vu, referer: ep.1.absoluteString, to: outURL) { p in
+                    // 远端 m3u8 直接交给 AVAssetExportSession 会失败（站点带 referer 校验、导出器读不了远端流），
+                    // 改成「先把分片全下到本地，再用本地 m3u8 导出」，网络这段完全自己控制
+                    let work = localDir.appendingPathComponent("tmp_\(i + 1)")
+                    try? FileManager.default.removeItem(at: work)
+                    try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+                    defer { try? FileManager.default.removeItem(at: work) }
+                    say("  下载 m3u8 与分片…")
+                    FnCrashTrace.step("第 \(i + 1) 集: 拉 m3u8 与分片")
+                    let localPL = try await Self.downloadHLS(vu, referer: ep.1.absoluteString, work: work) { note in
+                        Task { @MainActor in self.status = note }
+                    }
+                    say("  分片已下齐，开始转 mp4…")
+                    FnCrashTrace.step("第 \(i + 1) 集: 分片下齐, 导出")
+                    try await Self.exportMP4(localPL, to: outURL) { p in
                         Task { @MainActor in
                             let baseP = 0.05 + 0.9 * (Double(i) / Double(max(1, eps.count)))
                             self.progress = baseP + 0.9 * (p / Double(max(1, eps.count)))
                             self.status = "转 mp4 \(Int(p * 100))% · \(epName)"
                         }
                     }
+                    FnCrashTrace.step("第 \(i + 1) 集: 导出完成")
                 }
 
                 let attrs = try? FileManager.default.attributesOfItem(atPath: outURL.path)
@@ -535,64 +583,321 @@ final class VideoPageCrawler: NSObject, ObservableObject {
         try FileManager.default.moveItem(at: tmp, to: out)
     }
 
-    /// m3u8（HLS）→ mp4。
-    /// 站点对 Referer 敏感，AVURLAsset 必须带 HTTP 头，否则直接 403。
-    /// 先 passthrough（只重新封装、不重编码，速度快画质无损），不行再 HighestQuality 重编码。
-    nonisolated static func exportMP4(_ m3u8: URL, referer: String, to out: URL,
-                                      onProgress: @escaping (Double) -> Void) async throws {
-        try? FileManager.default.removeItem(at: out)
-        let headers: [String: Any] = ["Referer": referer, "User-Agent": ComicPageCrawler.ua]
-        let asset = AVURLAsset(url: m3u8, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-        _ = try await asset.load(.duration)
+    // MARK: HLS 下载
 
-        var errs: [String] = []
-        for preset in [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality] {
-            guard let session = AVAssetExportSession(asset: asset, presetName: preset) else {
-                errs.append("\(preset) 不支持")
-                continue
-            }
-            guard session.supportedFileTypes.contains(.mp4) else {
-                errs.append("\(preset) 不支持 mp4")
-                continue
-            }
-            session.outputURL = out
-            session.outputFileType = .mp4
-            session.shouldOptimizeForNetworkUse = true
+    nonisolated static func fetchText(_ url: URL, referer: String) async throws -> String {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 30
+        req.setValue(ComicPageCrawler.ua, forHTTPHeaderField: "User-Agent")
+        req.setValue(referer, forHTTPHeaderField: "Referer")
+        let (data, resp) = try await fnTrustSession.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200, data.count > 20 else {
+            throw VideoCrawlError.message("取 m3u8 失败 HTTP \(code)")
+        }
+        guard let s = String(data: data, encoding: .utf8) else {
+            throw VideoCrawlError.message("m3u8 不是文本")
+        }
+        return s
+    }
 
-            let poll = Task {
-                while !Task.isCancelled {
-                    onProgress(Double(session.progress))
-                    try? await Task.sleep(nanoseconds: 500_000_000)
+    nonisolated static func fetchBytes(_ url: URL, referer: String) async throws -> Data {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 60
+        req.setValue(ComicPageCrawler.ua, forHTTPHeaderField: "User-Agent")
+        req.setValue(referer, forHTTPHeaderField: "Referer")
+        let (data, resp) = try await fnTrustSession.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200, !data.isEmpty else {
+            throw VideoCrawlError.message("取分片失败 HTTP \(code)")
+        }
+        return data
+    }
+
+    /// 把 m3u8（多清晰度主列表 / AES-128 加密都认）整段下到本地，生成一份只指向本地分片的 m3u8。
+    /// 远端 m3u8 直接交给 AVAssetExportSession 会「操作已停止」（导出器读不了远端的带 referer 流），
+    /// 所以网络这一段完全自己走 URLSession，导出只用本地文件。
+    nonisolated static func downloadHLS(_ m3u8: URL, referer: String, work: URL,
+                                        onNote: @escaping (String) -> Void) async throws -> URL {
+        var playlistText = try await fetchText(m3u8, referer: referer)
+        var playlistURL = m3u8
+
+        // 主列表：挑带宽最高的子列表
+        if playlistText.contains("#EXT-X-STREAM-INF") {
+            var bestBW = -1
+            var bestURI = ""
+            let lines = playlistText.components(separatedBy: "\n")
+            for (i, line) in lines.enumerated() where line.hasPrefix("#EXT-X-STREAM-INF") {
+                let bw = attributeInt(line, name: "BANDWIDTH") ?? 0
+                var j = i + 1
+                while j < lines.count {
+                    let t = lines[j].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if t.isEmpty { j += 1; continue }
+                    if t.hasPrefix("#") { j += 1; continue }
+                    if bw > bestBW { bestBW = bw; bestURI = t }
+                    break
                 }
             }
-            do {
-                try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-                    session.exportAsynchronously {
-                        switch session.status {
-                        case .completed:
-                            c.resume()
-                        case .cancelled:
-                            c.resume(throwing: VideoCrawlError.message("导出被取消"))
-                        default:
-                            c.resume(throwing: session.error ?? VideoCrawlError.message("导出失败"))
-                        }
+            guard let sub = ComicPageCrawler.absURL(bestURI, base: m3u8) else {
+                throw VideoCrawlError.message("主列表里没找到子播放列表")
+            }
+            playlistURL = sub
+            playlistText = try await fetchText(sub, referer: referer)
+        }
+
+        // 解析分片 / 密钥 / fMP4 的初始化段
+        var segs: [(Double, String)] = []
+        var keyURI: String?
+        var keyIV: String?
+        var mapURI: String?
+        var pendingDur = 0.0
+        for raw in playlistText.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            if line.hasPrefix("#EXTINF:") {
+                let v = line.dropFirst("#EXTINF:".count).split(separator: ",")[0]
+                pendingDur = Double(v) ?? 0
+            } else if line.hasPrefix("#EXT-X-KEY") {
+                if attributeText(line, name: "METHOD") == "AES-128" {
+                    keyURI = attributeText(line, name: "URI")
+                    keyIV = attributeText(line, name: "IV")
+                } else {
+                    keyURI = nil
+                }
+            } else if line.hasPrefix("#EXT-X-MAP") {
+                mapURI = attributeText(line, name: "URI")
+            } else if !line.hasPrefix("#") {
+                segs.append((pendingDur, line))
+                pendingDur = 0
+            }
+        }
+        guard !segs.isEmpty else { throw VideoCrawlError.message("m3u8 里没有分片") }
+
+        var keyData: Data?
+        if let keyURI, let ku = ComicPageCrawler.absURL(keyURI, base: playlistURL) {
+            keyData = try await fetchBytes(ku, referer: referer)
+        }
+
+        var initName: String?
+        if let mapURI, let mu = ComicPageCrawler.absURL(mapURI, base: playlistURL) {
+            let d = try await fetchBytes(mu, referer: referer)
+            let name = "init_00000.mp4"
+            try d.write(to: work.appendingPathComponent(name))
+            initName = name
+        }
+
+        var totalBytes = 0
+        for (i, seg) in segs.enumerated() {
+            if Task.isCancelled { throw VideoCrawlError.message("已取消") }
+            guard let su = ComicPageCrawler.absURL(seg.1, base: playlistURL) else {
+                throw VideoCrawlError.message("分片地址不合法：\(seg.1)")
+            }
+            var data = try await fetchBytes(su, referer: referer)
+            if let keyData {
+                guard let dec = aes128Decrypt(data, key: keyData, iv: aesIV(keyIV, index: i)) else {
+                    throw VideoCrawlError.message("分片解密失败（第 \(i + 1) 片）")
+                }
+                data = dec
+            }
+            let name = String(format: "seg_%05d.ts", i)
+            try data.write(to: work.appendingPathComponent(name))
+            totalBytes += data.count
+            if i % 5 == 0 || i == segs.count - 1 {
+                onNote("下载分片 \(i + 1)/\(segs.count)（\(totalBytes / 1024) KB）")
+            }
+        }
+
+        // 本地 m3u8：分片顺序、时长、初始化段全部保留
+        var out = ["#EXTM3U", "#EXT-X-VERSION:3"]
+        let maxDur = segs.map { $0.0 }.max() ?? 10
+        out.append("#EXT-X-TARGETDURATION:\(Int(ceil(maxDur)) + 1)")
+        out.append("#EXT-X-MEDIA-SEQUENCE:0")
+        out.append("#EXT-X-PLAYLIST-TYPE:VOD")
+        if let initName { out.append("#EXT-X-MAP:URI=\"\(initName)\"") }
+        for (i, seg) in segs.enumerated() {
+            out.append("#EXTINF:\(seg.0),")
+            out.append(String(format: "seg_%05d.ts", i))
+        }
+        out.append("#EXT-X-ENDLIST")
+        let localPL = work.appendingPathComponent("local.m3u8")
+        try out.joined(separator: "\n").write(to: localPL, atomically: true, encoding: .utf8)
+        return localPL
+    }
+
+    nonisolated static func attributeText(_ line: String, name: String) -> String? {
+        let pattern = "\(name)=\"([^\"]*)\""
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = line as NSString
+        guard let m = re.firstMatch(in: line, options: [], range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges > 1 else { return nil }
+        return ns.substring(with: m.range(at: 1))
+    }
+
+    nonisolated static func attributeInt(_ line: String, name: String) -> Int? {
+        let pattern = "\(name)=([0-9]+)"
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = line as NSString
+        guard let m = re.firstMatch(in: line, options: [], range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges > 1 else { return nil }
+        return Int(ns.substring(with: m.range(at: 1)))
+    }
+
+    /// HLS 的 AES-128：IV 写在 EXT-X-KEY 里就用它，没写就用分片序号（16 字节大端）
+    nonisolated static func aesIV(_ hex: String?, index: Int) -> Data {
+        if var h = hex, h.lowercased().hasPrefix("0x") {
+            h = String(h.dropFirst(2))
+            var d = Data()
+            var i = h.startIndex
+            while i < h.endIndex {
+                guard let j = h.index(i, offsetBy: 2, limitedBy: h.endIndex) else { break }
+                if let b = UInt8(h[i..<j], radix: 16) { d.append(b) }
+                i = j
+            }
+            if d.count >= 16 { return d.prefix(16) }
+        }
+        var d = Data(count: 16)
+        var v = UInt64(index)
+        for k in (8..<16).reversed() {
+            d[k] = UInt8(v & 0xFF)
+            v >>= 8
+        }
+        return d
+    }
+
+    nonisolated static func aes128Decrypt(_ data: Data, key: Data, iv: Data) -> Data? {
+        guard key.count == 16, iv.count == 16, data.count > 0 else { return nil }
+        var out = Data(count: data.count + 16)
+        var outLen = 0
+        let status = out.withUnsafeMutableBytes { outPtr -> Int32 in
+            data.withUnsafeBytes { dataPtr in
+                key.withUnsafeBytes { keyPtr in
+                    iv.withUnsafeBytes { ivPtr in
+                        CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                                CCOptions(kCCOptionPKCS7Padding),
+                                keyPtr.baseAddress, kCCKeySizeAES128,
+                                ivPtr.baseAddress,
+                                dataPtr.baseAddress, data.count,
+                                outPtr.baseAddress, out.count, &outLen)
                     }
                 }
-                poll.cancel()
-                let attrs = try? FileManager.default.attributesOfItem(atPath: out.path)
-                let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-                if size > 1024 {
-                    onProgress(1.0)
-                    return
-                }
-                errs.append("\(preset) 导出了 0 字节")
+            }
+        }
+        guard status == kCCSuccess, outLen > 0 else { return nil }
+        return out.prefix(outLen)
+    }
+
+    // MARK: 转 mp4
+
+    /// 本地 m3u8 → mp4。先按本地播放列表导；导不出来再把分片拼成 composition 兜底。
+    nonisolated static func exportMP4(_ playlist: URL, to out: URL,
+                                      onProgress: @escaping (Double) -> Void) async throws {
+        try? FileManager.default.removeItem(at: out)
+        var errs: [String] = []
+
+        do {
+            try await exportAsset(AVURLAsset(url: playlist), to: out, onProgress: onProgress)
+            return
+        } catch {
+            errs.append("本地 m3u8：\(error.localizedDescription)")
+        }
+
+        do {
+            let dir = playlist.deletingLastPathComponent()
+            let list = (try? FileManager.default.contentsOfDirectory(at: dir,
+                                                                     includingPropertiesForKeys: nil))?
+                .filter { $0.pathExtension.lowercased() == "ts" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
+            guard !list.isEmpty else { throw VideoCrawlError.message("本地没有分片文件") }
+            let comp = try await makeComposition(list)
+            try await exportAsset(comp, to: out, onProgress: onProgress)
+            return
+        } catch {
+            errs.append("分片拼接：\(error.localizedDescription)")
+        }
+        throw VideoCrawlError.message("转 mp4 失败：\(errs.joined(separator: "；"))")
+    }
+
+    nonisolated static func exportAsset(_ asset: AVAsset, to out: URL,
+                                        onProgress: @escaping (Double) -> Void) async throws {
+        var errs: [String] = []
+        for preset in [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality] {
+            do {
+                try await runExport(asset, preset: preset, to: out, onProgress: onProgress)
+                return
             } catch {
-                poll.cancel()
                 errs.append("\(preset)：\(error.localizedDescription)")
             }
             try? FileManager.default.removeItem(at: out)
         }
-        throw VideoCrawlError.message("转 mp4 失败：\(errs.joined(separator: "；"))")
+        throw VideoCrawlError.message(errs.joined(separator: "；"))
+    }
+
+    nonisolated static func runExport(_ asset: AVAsset, preset: String, to out: URL,
+                                      onProgress: @escaping (Double) -> Void) async throws {
+        guard let session = AVAssetExportSession(asset: asset, presetName: preset) else {
+            throw VideoCrawlError.message("\(preset) 不可用")
+        }
+        guard session.supportedFileTypes.contains(.mp4) else {
+            throw VideoCrawlError.message("\(preset) 不支持 mp4")
+        }
+        session.outputURL = out
+        session.outputFileType = .mp4
+        session.shouldOptimizeForNetworkUse = false
+
+        let poll = Task {
+            while !Task.isCancelled {
+                onProgress(Double(session.progress))
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+        do {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                session.exportAsynchronously {
+                    switch session.status {
+                    case .completed:
+                        c.resume()
+                    case .cancelled:
+                        c.resume(throwing: VideoCrawlError.message("导出被取消"))
+                    default:
+                        c.resume(throwing: session.error ?? VideoCrawlError.message("导出失败"))
+                    }
+                }
+            }
+        } catch {
+            poll.cancel()
+            throw error
+        }
+        poll.cancel()
+
+        let attrs = try? FileManager.default.attributesOfItem(atPath: out.path)
+        let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        guard size > 1024 else { throw VideoCrawlError.message("导出 0 字节") }
+        onProgress(1.0)
+    }
+
+    /// 兜底：把每个分片当独立资产读进来，按顺序接成一条时间线
+    nonisolated static func makeComposition(_ segs: [URL]) async throws -> AVMutableComposition {
+        let comp = AVMutableComposition()
+        let vTrack = comp.addMutableTrack(withMediaType: .video,
+                                          preferredTrackID: kCMPersistentTrackID_Invalid)
+        let aTrack = comp.addMutableTrack(withMediaType: .audio,
+                                          preferredTrackID: kCMPersistentTrackID_Invalid)
+        var cursor = CMTime.zero
+        for s in segs {
+            let asset = AVURLAsset(url: s)
+            guard let dur = try? await asset.load(.duration), dur.seconds > 0 else { continue }
+            let vts = (try? await asset.loadTracks(withMediaType: .video)) ?? []
+            if let vt = vts.first, let vTrack {
+                try? vTrack.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: vt, at: cursor)
+            }
+            let ats = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+            if let at = ats.first, let aTrack {
+                try? aTrack.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: at, at: cursor)
+            }
+            cursor = CMTimeAdd(cursor, dur)
+        }
+        guard cursor.seconds > 0 else { throw VideoCrawlError.message("分片里读不出视频轨") }
+        return comp
     }
 
     nonisolated static func mp4Name(title: String, episode: String, fallback: Int, total: Int) -> String {
@@ -653,3 +958,4 @@ extension VideoPageCrawler: WKNavigationDelegate {
         finishLoad(error)
     }
 }
+
