@@ -798,13 +798,21 @@ actor SMBStore {
         let p = normalize(path)
         let attrs = try? FileManager.default.attributesOfItem(atPath: file.path)
         let total = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        let fh = try FileHandle(forReadingFrom: file)
+        FnCrashTrace.step("上传: 本地 \(file.lastPathComponent) 大小 \(total)，目标 \(p)")
+        let fh: FileHandle
+        do {
+            fh = try FileHandle(forReadingFrom: file)
+        } catch {
+            throw SMBError.denied("打不开本地包（\(error.localizedDescription)）")
+        }
+        FnCrashTrace.step("上传: 本地句柄已打开")
         var offset: Int64 = 0
+        var firstChunk = true
         do {
             if total == 0 {
                 // 空文件也要真的建出来
                 try await fnWithTimeout(seconds: 30) {
-                    try await c.append(data: Data(), toPath: p, offset: 0) { _ in true }
+                    try await c.write(data: Data(), toPath: p, progress: nil)
                 }
             }
             while offset < total {
@@ -812,9 +820,18 @@ actor SMBStore {
                 let data = try fh.read(upToCount: max(64 * 1024, chunk)) ?? Data()
                 if data.isEmpty { break }
                 let at = offset
-                // 单块也上超时：NAS 不响应就抛错，不会一直挂着
-                try await fnWithTimeout(seconds: 60) {
-                    try await c.append(data: data, toPath: p, offset: at) { _ in true }
+                if firstChunk {
+                    // 第一块用 write：远端文件这时还不存在，AMSMB2 的 append 对不存在的文件会直接报 ENOENT（Error code 2）
+                    try await fnWithTimeout(seconds: 90) {
+                        try await c.write(data: data, toPath: p, progress: nil)
+                    }
+                    firstChunk = false
+                    FnCrashTrace.step("上传: 首块已建好远端文件 \(data.count) 字节")
+                } else {
+                    // 之后按偏移追加，单块也上超时：NAS 不响应就抛错，不会一直挂着
+                    try await fnWithTimeout(seconds: 60) {
+                        try await c.append(data: data, toPath: p, offset: at) { _ in true }
+                    }
                 }
                 offset += Int64(data.count)
                 progress?(offset, total)
@@ -822,7 +839,9 @@ actor SMBStore {
             if total > 0 && offset < total {
                 throw SMBError.denied("上传不完整（\(offset)/\(total) 字节）")
             }
+            FnCrashTrace.step("上传: 全部写完 \(offset) 字节")
         } catch {
+            FnCrashTrace.step("上传: 失败 \(error.localizedDescription)")
             try? fh.close()
             // 传一半的文件别留着冒充完整视频
             try? await removeRobust(server: server, password: password, path: p)
