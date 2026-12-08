@@ -68,7 +68,7 @@ targets:
         NSBonjourServices:
           - _smb._tcp
         NSAppTransportSecurity:
-        NSAllowsArbitraryLoads: true
+          NSAllowsArbitraryLoads: true
           NSAllowsArbitraryLoadsInWebContent: true
           NSAllowsArbitraryLoadsForMedia: true
           NSAllowsLocalNetworking: true
