@@ -978,28 +978,30 @@ final class FnZipWriter {
         var local = Data()
         local.append(u32: 0x04034b50)
         local.append(u16: 20)            // version
-        local.append(u16: 0x0808)        // utf8 + data descriptor
+        local.append(u16: 0x0800)        // 只标 utf-8，不用 data descriptor（兼容性最好）
         local.append(u16: 0)             // store
         local.append(u16: dos.time)
         local.append(u16: dos.date)
-        local.append(u32: 0)
-        local.append(u32: 0)
+        local.append(u32: 0)             // crc，写完再回填
+        local.append(u32: 0)             // 大小，写完再回填
         local.append(u32: 0)
         local.append(u16: UInt16(nameData.count))
         local.append(u16: 0)
         local.append(nameData)
 
-        var desc = Data()
-        desc.append(u32: 0x08074b50)
-        desc.append(u32: crc)
-        desc.append(u32: UInt32(data.count))
-        desc.append(u32: UInt32(data.count))
-
         try fh.seek(toOffset: UInt64(offset))
         try fh.write(contentsOf: local)
         try fh.write(contentsOf: data)
-        try fh.write(contentsOf: desc)
-        dataEnd = offset + UInt32(local.count) + UInt32(data.count) + UInt32(desc.count)
+
+        // 回填 crc 和压缩/原始大小，做成一个最普通的 zip 条目（解压库全都认）
+        var patch = Data()
+        patch.append(u32: crc)
+        patch.append(u32: UInt32(data.count))
+        patch.append(u32: UInt32(data.count))
+        try fh.seek(toOffset: UInt64(offset + 14))
+        try fh.write(contentsOf: patch)
+
+        dataEnd = offset + UInt32(local.count) + UInt32(data.count)
         entries.append(Entry(name: name, crc: crc, size: UInt32(data.count), offset: offset))
         return true
     }
@@ -1012,7 +1014,7 @@ final class FnZipWriter {
             cd.append(u32: 0x02014b50)
             cd.append(u16: 20)           // version made by
             cd.append(u16: 20)           // version needed
-            cd.append(u16: 0x0808)
+            cd.append(u16: 0x0800)
             cd.append(u16: 0)
             cd.append(u16: dos.time)
             cd.append(u16: dos.date)
