@@ -136,7 +136,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: VideoCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v229 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v230 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("video run 开始")
         say("打开视频页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -196,8 +196,10 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
         // 4. 封面：固定命名 封面.jpg，跟视频同级
         if let cs = meta.cover, !cs.isEmpty,
-           let cu = ComicPageCrawler.absURL(Self.realImageURL(cs), base: url) {
-            say("下载封面…")
+           let rawCU = ComicPageCrawler.absURL(Self.realImageURL(cs), base: url) {
+            // 页面是 http:// 打开的时候，相对地址的 poster 会被拼成 http://，ATS 直接拒载
+            let cu = Self.secureURL(rawCU)
+            say("下载封面…（\(cu.host ?? "")）")
             var raw: Data?
             do {
                 let d = try await ComicPageCrawler.fetchData(cu, referer: url.absoluteString)
@@ -249,9 +251,10 @@ final class VideoPageCrawler: NSObject, ObservableObject {
                 guard !src.isEmpty else {
                     throw VideoCrawlError.message("没找到视频地址：检查「视频区块」（可填 player_aaaa 或 m3u8 直链）")
                 }
-                guard let vu = ComicPageCrawler.absURL(src, base: ep.1) else {
+                guard let vuRaw = ComicPageCrawler.absURL(src, base: ep.1) else {
                     throw VideoCrawlError.message("视频地址不合法：\(src)")
                 }
+                let vu = Self.secureURL(vuRaw)
                 say("  视频地址：\(vu.absoluteString)")
 
                 let fileName = Self.mp4Name(title: rawTitle, episode: ep.0,
@@ -346,6 +349,15 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
     /// 封面地址剥壳：Next.js 的 `/_next/image?url=…`、站点的 `/media-proxy?url=…`
     /// 都会把真地址塞进 url 参数（有时是两重百分号编码），一层层解出来才拿到原图
+    /// http → https。iOS 的 ATS 不允许明文 http，页面若是以 http 打开，相对路径的
+    /// poster、封面会被拼成 http://，必须升到 https 再取。
+    nonisolated static func secureURL(_ u: URL) -> URL {
+        guard var c = URLComponents(url: u, resolvingAgainstBaseURL: false),
+              c.scheme?.lowercased() == "http" else { return u }
+        c.scheme = "https"
+        return c.url ?? u
+    }
+
     nonisolated static func realImageURL(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         for _ in 0..<4 {
@@ -374,12 +386,19 @@ final class VideoPageCrawler: NSObject, ObservableObject {
           if(!o.title){o.title=(document.title||'').trim();}
           try{var c=document.querySelector(\(jsLit(cfg.cover)));
             if(c){
-              o.cover=c.getAttribute('fn-src')||c.getAttribute('data-src')||c.getAttribute('data-original')||c.getAttribute('src')||c.currentSrc||'';
+              // <video> 的 src 是 m3u8，封面在 poster 里，别抓反了
+              if(c.tagName==='VIDEO'||c.tagName==='SOURCE') o.cover=c.getAttribute('poster')||'';
+              if(!o.cover) o.cover=c.getAttribute('fn-src')||c.getAttribute('data-src')||c.getAttribute('data-original')||c.getAttribute('src')||c.currentSrc||'';
               if(!o.cover) o.cover=c.getAttribute('poster')||'';
             }}catch(_){}
-          // 选择器没命中、或封面元素是 <video> 时，退一步读页面里 video 的 poster
+          // 选择器没命中时，退一步读页面里 video 的 poster（Next 站点的封面原图就藏在这儿）
           if(!o.cover){
             try{var v=document.querySelector('video[poster]'); if(v){ o.cover=v.getAttribute('poster')||''; }}catch(_){}
+          }
+          // 再退一步：站点自己写在 head 里的社交分享图
+          if(!o.cover){
+            try{var m=document.querySelector('meta[property="og:image"],meta[name="og:image"],meta[name="twitter:image"]');
+              if(m) o.cover=m.getAttribute('content')||'';}catch(_){}
           }
           try{document.querySelectorAll(\(jsLit(cfg.episodes))).forEach(function(e){
               var h=e.getAttribute('href')||'';
@@ -397,8 +416,8 @@ final class VideoPageCrawler: NSObject, ObservableObject {
         m.title = (o["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if let c = o["cover"] as? String, !c.isEmpty { m.cover = c }
         for e in (o["episodes"] as? [[String: Any]] ?? []) {
-            guard let h = e["h"] as? String, let u = ComicPageCrawler.absURL(h, base: base) else { continue }
-            m.episodes.append(((e["t"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines), u))
+            guard let h = e["h"] as? String, let u0 = ComicPageCrawler.absURL(h, base: base) else { continue }
+            m.episodes.append(((e["t"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines), Self.secureURL(u0)))
         }
         return m
     }
