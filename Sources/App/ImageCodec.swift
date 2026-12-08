@@ -168,7 +168,9 @@ enum FnImageCodec {
         //    原尺寸的页只在 2 档以上动，干净的图不动它
         if upscaled || level >= 2 {
             let nr = CIFilter.noiseReduction()
-            nr.inputImage = img
+            // 卷积/降噪会读到画面以外的像素，不夹紧的话外面是「透明黑」，
+            // 最外一圈就会被拉暗 —— 表现出来就是每页底部多一条黑线
+            nr.inputImage = img.clampedToExtent()
             // 放大过的用低强度（只洗噪点不糊线），未放大的按档位
             nr.noiseLevel = upscaled ? 0.010 : (0.005 * Float(level))
             nr.sharpness = 0.0          // 不在这里补锐化
@@ -178,14 +180,18 @@ enum FnImageCodec {
         // 3) 只留一点点结构锐化（幅度压到很低）——真正的清晰度交给后面的 AI 超分；
         //    这里给多了就是上一版那种「白底一圈灰脏边」
         let us = CIFilter.unsharpMask()
-        us.inputImage = img
+        us.inputImage = img.clampedToExtent()
         us.radius = upscaled ? 2.2 : 1.8
         us.intensity = 0.06 + 0.025 * Float(level)      // 0.06 / 0.085 / 0.11 / 0.135
         if let out = us.outputImage { img = out }
 
-        let rect = img.extent
+        // 出图必须裁成「整数像素」的矩形，并且先把边缘夹紧：
+        // 放大后宽高是小数，createCGImage 若按小数范围出图，最外一行会采到画面外的透明黑，
+        // 这一行落到阅读器里就是一条黑细线（开关画质增强才会出现，就是这么来的）
+        let rect = CGRect(x: 0, y: 0,
+                          width: max(1, w.rounded()), height: max(1, h.rounded()))
         guard rect.width > 1, rect.height > 1 else { return cg }
-        if let done = ciContext.createCGImage(img, from: rect) { return done }
+        if let done = ciContext.createCGImage(img.clampedToExtent(), from: rect) { return done }
 
         // 出图失败（多半是内存）：降级只做一次很轻的锐化，宁可轻一点，也不要一页有一页没有
         if let fallback = fallbackSharpen(cg, level: level) { return fallback }
@@ -195,19 +201,21 @@ enum FnImageCodec {
     /// 轻量兜底：只做一次很轻的 unsharp，成功就返回，失败交给上层保留原图
     private static func fallbackSharpen(_ cg: CGImage, level: Int) -> CGImage? {
         let us = CIFilter.unsharpMask()
-        us.inputImage = CIImage(cgImage: cg)
+        us.inputImage = CIImage(cgImage: cg).clampedToExtent()
         us.radius = 1.6
         us.intensity = 0.09 + 0.03 * Float(level)
         guard let out = us.outputImage else { return nil }
-        let r = out.extent
+        let r = CGRect(x: 0, y: 0, width: max(1, CGFloat(cg.width).rounded()),
+                       height: max(1, CGFloat(cg.height).rounded()))
         guard r.width > 1, r.height > 1 else { return nil }
-        return ciContext.createCGImage(out, from: r)
+        return ciContext.createCGImage(out.clampedToExtent(), from: r)
     }
 
     private static func lanczos(_ img: CIImage, _ s: CGFloat) -> CIImage? {
         guard s > 0.001, abs(s - 1) > 0.001 else { return img }
         let lz = CIFilter.lanczosScaleTransform()
-        lz.inputImage = img
+        // 缩放同样会采到画面外的像素：不夹紧，图像最外一圈会被混进透明黑
+        lz.inputImage = img.clampedToExtent()
         lz.scale = Float(s)
         lz.aspectRatio = 1.0
         return lz.outputImage

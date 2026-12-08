@@ -710,15 +710,16 @@ final class ComicModel: ObservableObject {
         let w = CGFloat(cg.width)
         guard w > 1, width > w + 1 else { return cg }
         let s = width / w
-        var img = CIImage(cgImage: cg)
         let lz = CIFilter.lanczosScaleTransform()
-        lz.inputImage = img
+        // 夹紧边缘 + 按整数像素出图：否则最外一行会采到画面外的透明黑，页缝处就是一条黑线
+        lz.inputImage = CIImage(cgImage: cg).clampedToExtent()
         lz.scale = Float(s)
         lz.aspectRatio = 1.0
         guard let out = lz.outputImage else { return nil }
-        img = out
+        let h = CGFloat(cg.height)
+        let rect = CGRect(x: 0, y: 0, width: max(1, (w * s).rounded()), height: max(1, (h * s).rounded()))
         let ctx = CIContext(options: [.useSoftwareRenderer: false])
-        return ctx.createCGImage(img, from: img.extent)
+        return ctx.createCGImage(out.clampedToExtent(), from: rect)
     }
 
     private func trimAI(around index: Int) {        guard aiCache.count > 6 else { return }
@@ -982,11 +983,11 @@ struct ComicReaderView: View {
         spacing <= 2.01 ? 0 : CGFloat(spacing)
     }
 
-    /// 间距为 0 时，每页往上叠 1 个点（3x 屏约 3 像素）：下一页的顶边盖住交界处的抗锯齿灰线。
-    /// 之前只叠 1 个物理像素不够 —— 每页高度是分数点，SwiftUI 各自取整后会漏出 1 像素，
-    /// 背景是黑的就成了一条黑细线。叠 1 点只吃掉 0.2% 的画面，肉眼不可见，缝彻底没有
+    /// 间距为 0 时，每页往上叠 1 个物理像素：只用来盖住交界处的抗锯齿灰线，
+    /// 幅度只有 0.33pt，肉眼绝对看不出两页叠在一起（真正的黑细线是增强出图时边缘采到透明黑，
+    /// 已在 ImageCodec 里夹紧边缘 + 裁整数像素，跟叠加无关）
     private var seamOverlap: CGFloat {
-        pageGap == 0 ? -1.0 : 0
+        pageGap == 0 ? -1.0 / UIScreen.main.scale : 0
     }
 
     private var reader: some View {
