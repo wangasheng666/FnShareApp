@@ -1,7 +1,8 @@
 import SwiftUI
 import WebKit
 
-/// 「添加链接」用的全屏内置浏览器：地址栏 + 打开、多网站标签、一键提取当前网页地址
+/// 「添加链接」用的全屏内置浏览器：地址栏 + 打开、多网站标签（自动保存）、一键提取当前网页地址，
+/// 并内置一层「净化」：去掉浮在页面上的广告层，拦掉滑动/误触时被脚本强行带去的外站跳转
 final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
 
     struct Tab: Identifiable {
@@ -17,6 +18,15 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         }
     }
 
+    private struct SavedTab: Codable {
+        var url: String
+        var title: String
+    }
+
+    private static let tabsKey = "fn.crawl.browser.tabs"
+    private static let selKey = "fn.crawl.browser.selected"
+    private static let filterKey = "fn.crawl.browser.filter"
+
     @Published var tabs: [Tab] = [Tab()]
     @Published var selected: UUID = UUID()
     @Published var address: String = ""
@@ -25,16 +35,24 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
     @Published var progress: Double = 0
     @Published var note: String = ""
     @Published var canGoBack = false
+    /// 净化开关：默认开，关掉后网页不做任何删改，脚本跳转也全放行
+    @Published var filterEnabled: Bool = true
 
     let web: WKWebView
     private var obs: NSKeyValueObservation?
     /// https 失败时自动换 http 再试一次（不少漫画站还是 http）
     private var httpRetried = false
+    /// 我们自己主动 load 的地址：判决时放行（否则会被当成脚本跳转拦掉）
+    private var selfLoadTarget: String?
 
     override init() {
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
+        let userScript = WKUserScript(source: CrawlLinkBrowserModel.cleanScript,
+                                      injectionTime: .atDocumentStart,
+                                      forMainFrameOnly: true)
+        cfg.userContentController.addUserScript(userScript)
         web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 780), configuration: cfg)
         super.init()
         web.navigationDelegate = self
@@ -45,14 +63,49 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
             let p = w.estimatedProgress
             Task { @MainActor in self?.progress = p }
         }
-        selected = tabs[0].id
+        if let raw = UserDefaults.standard.object(forKey: Self.filterKey) as? Bool {
+            filterEnabled = raw
+        }
+        restoreTabs()
     }
 
     deinit { obs?.invalidate() }
-    // MARK: 标签
+
+    // MARK: 标签（会存下来，下次点开还在）
+
+    private func restoreTabs() {
+        guard let d = UserDefaults.standard.data(forKey: Self.tabsKey),
+              let arr = try? JSONDecoder().decode([SavedTab].self, from: d),
+              !arr.isEmpty else {
+            selected = tabs[0].id
+            return
+        }
+        tabs = arr.map { Tab(url: $0.url, title: $0.title) }
+        let idx = UserDefaults.standard.integer(forKey: Self.selKey)
+        let i = (idx >= 0 && idx < tabs.count) ? idx : 0
+        selected = tabs[i].id
+    }
+
+    func saveTabs() {
+        let arr = tabs.map { SavedTab(url: $0.url, title: $0.title) }
+        if let d = try? JSONEncoder().encode(arr) {
+            UserDefaults.standard.set(d, forKey: Self.tabsKey)
+        }
+        let idx = tabs.firstIndex(where: { $0.id == selected }) ?? 0
+        UserDefaults.standard.set(idx, forKey: Self.selKey)
+    }
 
     var selectedTab: Tab? {
         tabs.first(where: { $0.id == selected })
+    }
+
+    /// 打开全屏时：优先回到上次看的那一页；没有再用面板里已有的网址
+    func openOnAppear(_ start: String) {
+        if let t = selectedTab, !t.url.isEmpty {
+            load(t.url, reuseTab: t.id)
+        } else if !start.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            load(start, reuseTab: tabs[0].id)
+        }
     }
 
     func addTab() {
@@ -63,6 +116,7 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         current = ""
         note = ""
         web.load(URLRequest(url: URL(string: "about:blank")!))
+        saveTabs()
     }
 
     func closeTab(_ id: UUID) {
@@ -79,11 +133,13 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         } else {
             load(u)
         }
+        saveTabs()
     }
 
     func select(_ id: UUID) {
         guard id != selected else { return }
         selected = id
+        saveTabs()
         if let t = tabs.first(where: { $0.id == id }) {
             if t.url.isEmpty {
                 address = ""
@@ -105,10 +161,11 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         if let t = selectedTab, t.url.isEmpty {
             load(normalize(raw), reuseTab: t.id)
         } else {
-            let t = Tab(url: normalize(raw), title: hostOf(raw))
+            let s = normalize(raw)
+            let t = Tab(url: s, title: hostOf(s))
             tabs.append(t)
             selected = t.id
-            load(t.url)
+            load(s)
         }
     }
 
@@ -120,6 +177,7 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         current = s
         address = s
         loading = true
+        selfLoadTarget = s
         if let id = reuseTab, let i = tabs.firstIndex(where: { $0.id == id }) {
             tabs[i].url = s
             tabs[i].title = "加载中…"
@@ -129,6 +187,7 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
                 tabs[i].title = "加载中…"
             }
         }
+        saveTabs()
         web.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 25))
     }
 
@@ -167,9 +226,81 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
             let t = web.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             tabs[i].title = t.isEmpty ? (web.url?.host ?? "未命名") : t
         }
+        saveTabs()
+    }
+
+    // MARK: 净化
+
+    func toggleFilter() {
+        filterEnabled.toggle()
+        UserDefaults.standard.set(filterEnabled, forKey: Self.filterKey)
+        applyFilter()
+    }
+
+    func applyFilter() {
+        let on = filterEnabled ? "true" : "false"
+        web.evaluateJavaScript("window.__fnFilter = \(on); if (typeof window.__fnSweep === 'function') { window.__fnSweep(); }")
+    }
+
+    /// 同站判断：只比最后两段域名（www.a.com 和 m.a.com 算同一站）
+    static func sameSite(_ a: String, _ b: String) -> Bool {
+        func base(_ h: String) -> String {
+            let parts = h.lowercased().split(separator: ".")
+            if parts.count <= 2 { return h.lowercased() }
+            return parts.suffix(2).joined(separator: ".")
+        }
+        return base(a) == base(b)
     }
 
     // MARK: WKNavigationDelegate
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow); return
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        // 只放行网页本身，其他 scheme（跳微信/支付宝/App 唤起）一律拦
+        if scheme == "about" || scheme == "blob" { decisionHandler(.allow); return }
+        guard scheme == "http" || scheme == "https" else {
+            DispatchQueue.main.async { self.note = "已拦下外部唤起：\(scheme)" }
+            decisionHandler(.cancel); return
+        }
+
+        let s = url.absoluteString
+        if let t = selfLoadTarget, s == t {
+            selfLoadTarget = nil
+            decisionHandler(.allow); return
+        }
+
+        switch navigationAction.navigationType {
+        case .linkActivated, .formSubmitted, .formResubmitted, .backForward, .reload:
+            selfLoadTarget = nil
+            decisionHandler(.allow); return
+        default:
+            break
+        }
+
+        // 剩下的都是脚本自己发起的跳转：广告劫持、误触弹窗最爱走这条
+        if !filterEnabled {
+            selfLoadTarget = nil
+            decisionHandler(.allow); return
+        }
+        let curHost = webView.url?.host ?? ""
+        let newHost = url.host ?? ""
+        selfLoadTarget = nil
+        if newHost.isEmpty || curHost.isEmpty || newHost == curHost
+            || CrawlLinkBrowserModel.sameSite(curHost, newHost) {
+            decisionHandler(.allow); return
+        }
+        DispatchQueue.main.async {
+            self.note = "已拦下自动跳转：\(newHost)"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                if self.note.hasPrefix("已拦下自动跳转") { self.note = "" }
+            }
+        }
+        decisionHandler(.cancel)
+    }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         DispatchQueue.main.async {
@@ -187,6 +318,7 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
             self.loading = false
             self.progress = 0
             self.syncFromWeb()
+            self.applyFilter()
         }
     }
 
@@ -210,6 +342,7 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
                 current = alt
                 address = alt
                 loading = true
+                selfLoadTarget = alt
                 web.load(URLRequest(url: u, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 25))
                 return
             }
@@ -217,6 +350,91 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         let msg = (error as NSError).localizedDescription
         note = msg.isEmpty ? "打开失败" : msg
     }
+
+    // MARK: 注入的净化脚本
+
+    /// 进页面就开始干活：删浮层广告、把 target=_blank 收回来、干掉 window.open；
+    /// 真正的「滑动就跳站」交给原生那边的跳转判决去拦
+    static let cleanScript = """
+    (function(){
+      if (window.__fnCleanInstalled) { return; }
+      window.__fnCleanInstalled = true;
+      if (typeof window.__fnFilter === 'undefined') { window.__fnFilter = true; }
+
+      try { window.open = function(){ return null; }; } catch(e){}
+
+      var ADKEY = /(^|[-_ ])(ad|ads|adv|advert|gg|float|pop|popup|guanggao|banner|sponsor|tuiguang|mask|overlay|dialog|notice)([-_ ]|$)/i;
+
+      function hide(el){
+        try {
+          el.style.setProperty('display','none','important');
+          el.style.setProperty('visibility','hidden','important');
+          el.style.setProperty('pointer-events','none','important');
+          el.setAttribute('data-fn-killed','1');
+        } catch(e){}
+      }
+
+      function sweep(){
+        if (window.__fnFilter === false) { return; }
+        var vw = window.innerWidth || 1, vh = window.innerHeight || 1;
+        var nodes = document.body ? document.body.querySelectorAll('*') : [];
+        for (var i = 0; i < nodes.length; i++) {
+          var el = nodes[i];
+          if (el.getAttribute && el.getAttribute('data-fn-killed')) { continue; }
+          var tag = el.tagName;
+          if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'META') { continue; }
+          var cs = window.getComputedStyle(el);
+          if (!cs) { continue; }
+          var pos = cs.position;
+          var rect = el.getBoundingClientRect();
+          var area = Math.max(0, rect.width) * Math.max(0, rect.height);
+          var ratio = area / (vw * vh);
+          var z = parseInt(cs.zIndex, 10);
+          if (isNaN(z)) { z = 0; }
+          var key = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+          var adLike = ADKEY.test(key);
+
+          if (pos === 'fixed' || pos === 'sticky') {
+            // 浮在页面上、盖住 15% 以上屏幕的整层，基本就是广告层/遮罩
+            if (ratio >= 0.15 || adLike) { hide(el); continue; }
+            // 超高 z-index 又贴着屏幕顶部的横条
+            if (z >= 100000 && rect.top <= 8) { hide(el); continue; }
+          } else if (adLike && (z >= 1000 || ratio >= 0.25)) {
+            hide(el); continue;
+          }
+        }
+        var as = document.querySelectorAll('a[target]');
+        for (var j = 0; j < as.length; j++) {
+          var tg = (as[j].getAttribute('target') || '').toLowerCase();
+          if (tg !== '_self') { as[j].setAttribute('target','_self'); }
+        }
+      }
+
+      window.__fnSweep = sweep;
+
+      var count = 0;
+      function tick(){
+        sweep();
+        count++;
+        if (count < 30) { setTimeout(tick, 1000); }
+      }
+      var trailing = null;
+      function later(){
+        if (trailing) { return; }
+        trailing = setTimeout(function(){ trailing = null; sweep(); }, 250);
+      }
+      try {
+        new MutationObserver(later).observe(document.documentElement, { childList: true, subtree: true });
+      } catch(e){}
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', tick);
+      } else {
+        tick();
+      }
+      window.addEventListener('load', function(){ setTimeout(sweep, 300); });
+    })();
+    """
 }
 
 // MARK: - 界面
@@ -263,11 +481,7 @@ struct CrawlLinkBrowser: View {
                 bottomBar
             }
         }
-        .onAppear {
-            if m.tabs.first?.url.isEmpty == true && !startURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                m.load(startURL, reuseTab: m.tabs[0].id)
-            }
-        }
+        .onAppear { m.openOnAppear(startURL) }
     }
 
     private var topBar: some View {
@@ -374,14 +588,14 @@ struct CrawlLinkBrowser: View {
     }
 
     private var bottomBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button {
                 m.goBack()
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(m.canGoBack ? Color.white : Color.white.opacity(0.3))
-                    .frame(width: 40, height: 40)
+                    .frame(width: 38, height: 40)
                     .background(Color.white.opacity(0.10))
                     .clipShape(RoundedRectangle(cornerRadius: 10))
             }
@@ -393,9 +607,25 @@ struct CrawlLinkBrowser: View {
                 Image(systemName: "arrow.clockwise")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 40, height: 40)
+                    .frame(width: 38, height: 40)
                     .background(Color.white.opacity(0.10))
                     .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+
+            // 净化开关：图标直接反映当前状态
+            Button {
+                m.toggleFilter()
+            } label: {
+                VStack(spacing: 1) {
+                    Image(systemName: m.filterEnabled ? "eye.slash.fill" : "eye")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(m.filterEnabled ? "屏蔽中" : "未屏蔽")
+                        .font(.system(size: 9))
+                }
+                .foregroundStyle(m.filterEnabled ? Color.green : Color.white.opacity(0.6))
+                .frame(width: 44, height: 40)
+                .background(Color.white.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
             }
 
             Button {
