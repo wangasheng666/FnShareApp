@@ -99,7 +99,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: ComicCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v211 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v212 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("run 开始")
         say(cfg.directHTML ? "打开详情页…（直接 HTML 直读）" : "打开详情页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -193,19 +193,33 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         }
 
         // 4. 封面：先下载，名字用（清洗过的）标题，然后立刻传到 NAS 当前目录/图片/ 并马上提示成功
+        // 封面统一存 JPEG（列表面板、NAS 目录、Windows 看图、飞牛相册都认）；解码失败才退回原始格式
+        var coverFinalName = "\(rawTitle).jpeg"
         if let cs = meta["cover"] as? String, !cs.isEmpty, let cu = URL(string: cs) {
-            let coverName = "\(rawTitle).JPEG"
-            var coverData: Data?
+            var coverRaw: Data?
             do {
                 FnCrashTrace.step("4 封面: 开始下载")
                 let d = try await Self.fetchData(cu, referer: url.absoluteString)
                 FnCrashTrace.step("4 封面: 下载完 \(d.count) 字节")
-                if isImageData(d) { coverData = d }
+                if isImageData(d) { coverRaw = d }
             } catch {
                 FnCrashTrace.step("4 封面: 直连失败 \(error.localizedDescription)，走网页")
-                if let d = try? await fetchViaWeb(cu, web: web), isImageData(d) { coverData = d }
+                if let d = try? await fetchViaWeb(cu, web: web), isImageData(d) { coverRaw = d }
             }
-            if let d = coverData {
+            if let raw = coverRaw {
+                // 转 JPEG：质量 0.92，漫画封面尺寸不大，画质损失可接受
+                var coverBytes = raw
+                if Self.imageExt(raw, url: cu) != "jpeg" {
+                    if let ui = UIImage(data: raw), let j = ui.jpegData(compressionQuality: 0.92) {
+                        coverBytes = j
+                        FnCrashTrace.step("4 封面: 已转 JPEG \(raw.count)→\(j.count) 字节")
+                    } else {
+                        coverFinalName = "\(rawTitle).\(Self.imageExt(raw, url: cu))"
+                        FnCrashTrace.step("4 封面: 转 JPEG 失败，保留原格式 \(coverFinalName)")
+                    }
+                }
+                let coverName = coverFinalName
+                let d = coverBytes
                 if zip.contains(coverName) {
                     say("封面已在包里，跳过：\(coverName)")
                 } else if (try? zip.append(name: coverName, data: d)) == true {
@@ -295,8 +309,9 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             let jobs: [(URL, String)] = imgs.compactMap { it in
                 guard let s = it["s"] as? String, let u = URL(string: s) else { return nil }
                 let idx = it["i"] as? String ?? "0"
-                let name = "\(rawTitle)_\(cleanName(chapterName, limit: 40))_\(idx).JPEG"
-                return (u, name)
+                // 先只给名字，扩展名等图片下回来按真实字节决定（存原格式，不再一律转 JPEG）
+                let base = "\(rawTitle)_\(cleanName(chapterName, limit: 40))_\(idx)"
+                return (u, base)
             }
 
             // 每 6 张一批并发下载（网络部分在自己的线程，落盘回到主线程）
@@ -318,7 +333,8 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                 // 直接写进 ZIP；直连失败的再走网页 fetch；包里已有的跳过（闪退后续抓）
                 for item in got {
                     if Task.isCancelled { throw CrawlError.message("已取消") }
-                    if zip.contains(item.name) {
+                    // 扩展名还没定，先把可能的几种名字都查一遍（含旧版 .JPEG 命名，续抓不重下）
+                    if Self.anyNameInZip(zip, base: item.name, url: item.url) {
                         okCount += 1
                         continue
                     }
@@ -331,12 +347,14 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                         badCount += 1
                         continue
                     }
+                    // 存原格式：字节是什么就给什么扩展名（webp 就 .webp，gif 还是 gif）
+                    let name = item.name + "." + Self.imageExt(d, url: item.url)
                     do {
-                        try zip.append(name: item.name, data: d)
+                        try zip.append(name: name, data: d)
                         okCount += 1
                     } catch {
                         badCount += 1
-                        say("  写包失败 \(item.name)：\(error.localizedDescription)")
+                        say("  写包失败 \(name)：\(error.localizedDescription)")
                     }
                 }
                 let done = min(chunk + 6, jobs.count)
@@ -411,7 +429,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         if uploaded {
             // 上传成功就把本地这个包删掉，不占手机空间
             try? FileManager.default.removeItem(at: base)
-            finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章\nZIP：\(folder)/\(rawTitle).zip\n封面：\(folder)/图片/\(rawTitle).JPEG"
+            finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章\nZIP：\(folder)/\(rawTitle).zip\n封面：\(folder)/图片/\(coverFinalName)"
         } else {
             // 没连 NAS 或上传失败：包留在本地（不再复制一份），下次重跑同一条目会接着续抓
             finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章\n没传上 NAS，包在 App 文档/漫画爬取/ComicCrawl/\(rawTitle)/\(rawTitle).zip"
@@ -720,6 +738,43 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func isImageData(_ d: Data) -> Bool { Self.looksLikeImage(d) }
 
+    /// 按字节头判断真实图片格式，返回小写扩展名（不带头点）。
+    /// 源站给什么就存什么：不看 URL 后缀，避免「webp 的字节名叫 .JPEG」这种名实不符。
+    nonisolated static func imageExt(_ d: Data, url: URL? = nil) -> String {
+        if d.count >= 3 {
+            let b = [UInt8](d.prefix(4))
+            if b[0] == 0xFF, b[1] == 0xD8, b[2] == 0xFF { return "jpeg" }
+            if b[0] == 0x89, b[1] == 0x50, b[2] == 0x4E, b[3] == 0x47 { return "png" }
+            if b[0] == 0x47, b[1] == 0x49, b[2] == 0x46 { return "gif" }
+            if b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46 {
+                // RIFF....WEBP
+                if d.count >= 12, String(data: d.subdata(in: 8..<12), encoding: .ascii)?.uppercased() == "WEBP" {
+                    return "webp"
+                }
+                return "webp"
+            }
+            if b[0] == 0x42, b[1] == 0x4D { return "bmp" }
+            if b[0] == 0x00, b[1] == 0x00, b[2] == 0x01, b[3] == 0x00 { return "ico" }
+        }
+        // 兜底：URL 后缀，只认这几种，其他一律当 jpg
+        let e = url?.pathExtension.lowercased() ?? ""
+        if e == "webp" || e == "png" || e == "gif" || e == "jpeg" { return e }
+        if e == "jpg" { return "jpeg" }
+        return "jpeg"
+    }
+
+    /// 扩展名还没确定时，把可能的几种名字都查一遍：
+    /// 兼容旧版「一律 .JPEG」的包，续抓时不会因为改名而重下整本
+    nonisolated static func anyNameInZip(_ zip: FnZipWriter, base: String, url: URL?) -> Bool {
+        if zip.contains(base + ".JPEG") { return true }
+        let guess = url?.pathExtension.lowercased() ?? ""
+        if !guess.isEmpty, zip.contains(base + "." + guess) { return true }
+        for e in ["webp", "jpeg", "jpg", "png", "gif"] where zip.contains(base + "." + e) {
+            return true
+        }
+        return false
+    }
+
     // MARK: 小工具
 
     private func jsString(_ s: String) -> String {
@@ -961,6 +1016,8 @@ final class FnZipWriter {
 
     private let fh: FileHandle
     private(set) var entries: [Entry] = []
+    /// 已入包的名字索引：续抓时每张图都要查一次，线性扫 2000 多条太慢
+    private(set) var names: Set<String> = []
     /// 正文写到的位置 = 中央目录该写的起点
     private(set) var dataEnd: UInt32 = 0
     private let dos: (time: UInt16, date: UInt16)
@@ -973,7 +1030,7 @@ final class FnZipWriter {
     }
 
     var count: Int { entries.count }
-    func contains(_ name: String) -> Bool { entries.contains { $0.name == name } }
+    func contains(_ name: String) -> Bool { names.contains(name) }
 
     static func create(at url: URL) throws -> FnZipWriter {
         FnCrashTrace.step("create 1: createFile 开始")
@@ -1030,6 +1087,7 @@ final class FnZipWriter {
         }
         let w = FnZipWriter(fh: fh)
         w.entries = list
+        w.names = Set(list.map { $0.name })
         // 目录之后的数据（旧目录、写到一半的条目）全部截掉，保证接下来写的是干净正文
         try fh.truncate(atOffset: UInt64(cdOffset))
         w.dataEnd = UInt32(cdOffset)
@@ -1073,6 +1131,7 @@ final class FnZipWriter {
 
         dataEnd = offset + UInt32(local.count) + UInt32(data.count)
         entries.append(Entry(name: name, crc: crc, size: UInt32(data.count), offset: offset))
+        names.insert(name)
         return true
     }
 
@@ -1697,6 +1756,7 @@ enum FnCrashTrace {
         lock.unlock()
     }
 }
+
 
 
 
