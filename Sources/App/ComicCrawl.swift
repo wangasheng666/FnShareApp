@@ -99,7 +99,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: ComicCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v218 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v219 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("run 开始")
         say(cfg.directHTML ? "打开详情页…（直接 HTML 直读）" : "打开详情页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -1445,6 +1445,8 @@ struct ComicCrawlSheet: View {
     @State private var showPresets = false
     @State private var showNamePrompt = false
     @State private var draftName = ""
+    /// 「添加链接」全屏内置浏览器
+    @State private var showBrowser = false
 
     private let bg = Color(red: 0.06, green: 0.06, blue: 0.07)
 
@@ -1456,7 +1458,7 @@ struct ComicCrawlSheet: View {
                 presetBar
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
-                        field("漫画网页网址", text: $page, hint: "详情页，例如 https://xxx.com/comic/xxx.html")
+                        urlField
                         field("弹窗退出按钮", text: $closeSel, hint: "没有弹窗就留空，例如 .ad-close")
                         field("封面", text: $coverSel, hint: "指向封面图，例如 #Cover img")
                         field("标题", text: $titleSel, hint: "指向书名，例如 .sub_r h1")
@@ -1496,6 +1498,11 @@ struct ComicCrawlSheet: View {
         }
         .onAppear { loadPresets() }
         .sheet(isPresented: $showPresets, onDismiss: { savePresets() }) { presetManager }
+        .fullScreenCover(isPresented: $showBrowser) {
+            CrawlLinkBrowser(startURL: page) { url in
+                page = url
+            }
+        }
         .alert("预设名称", isPresented: $showNamePrompt) {
             TextField("例如：鸟鸟韩漫", text: $draftName)
             Button("保存") { saveCurrentAsPreset() }
@@ -1729,6 +1736,46 @@ struct ComicCrawlSheet: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
+    /// 漫画网页网址：可以直接手输，也可以点「添加链接」用内置浏览器逛到详情页再一键提取
+    private var urlField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("漫画网页网址")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.9))
+            HStack(spacing: 8) {
+                TextField("", text: $page,
+                          prompt: Text("详情页，例如 https://xxx.com/comic/xxx.html").foregroundColor(.white.opacity(0.28)))
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .padding(10)
+                    .background(Color.white.opacity(0.07))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                Button {
+                    showBrowser = true
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "safari")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("添加链接")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color(red: 0.18, green: 0.42, blue: 0.62))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
     private func field(_ label: String, text: Binding<String>, hint: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(label)
@@ -1863,6 +1910,7 @@ enum FnCrashTrace {
         lock.unlock()
     }
 }
+
 
 
 
