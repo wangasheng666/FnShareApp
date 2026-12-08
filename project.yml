@@ -86,6 +86,10 @@ targets:
         LSApplicationQueriesSchemes:
           - vlc-x-callback
           - vlc
+          # 「添加链接」内置浏览器打不开时，可以交给 Edge 打开
+          - microsoft-edge
+          - microsoft-edge-https
+          - microsoft-edge-http
 
 schemes:
   FnShare:

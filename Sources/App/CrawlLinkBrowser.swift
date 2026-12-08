@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WebKit
 
 /// 「添加链接」用的全屏内置浏览器：地址栏 + 打开、多网站标签（自动保存）、一键提取当前网页地址，
@@ -23,9 +24,32 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         var title: String
     }
 
+    /// 网页身份：有些站只对「手机」给内容，平板上默认按桌面 UA 请求会白屏 / 403
+    enum UA: String, CaseIterable {
+        case iphone, ipad, desktop
+        var title: String {
+            switch self {
+            case .iphone: return "手机（推荐）"
+            case .ipad: return "平板"
+            case .desktop: return "桌面电脑"
+            }
+        }
+        var value: String {
+            switch self {
+            case .iphone:
+                return "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+            case .ipad:
+                return "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+            case .desktop:
+                return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+            }
+        }
+    }
+
     private static let tabsKey = "fn.crawl.browser.tabs"
     private static let selKey = "fn.crawl.browser.selected"
     private static let filterKey = "fn.crawl.browser.filter"
+    private static let uaKey = "fn.crawl.browser.ua"
 
     @Published var tabs: [Tab] = [Tab()]
     @Published var selected: UUID = UUID()
@@ -37,6 +61,8 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
     @Published var canGoBack = false
     /// 净化开关：默认开，关掉后网页不做任何删改，脚本跳转也全放行
     @Published var filterEnabled: Bool = true
+    /// 当前网页身份（默认手机）
+    @Published var uaKind: UA = .iphone
 
     let web: WKWebView
     private var obs: NSKeyValueObservation?
@@ -49,6 +75,8 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
+        // 平板默认会按桌面版排版，这条强制回手机版（有站点桌面版直接白屏）
+        cfg.defaultWebpagePreferences.preferredContentMode = .mobile
         let userScript = WKUserScript(source: CrawlLinkBrowserModel.cleanScript,
                                       injectionTime: .atDocumentStart,
                                       forMainFrameOnly: true)
@@ -57,8 +85,12 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         super.init()
         web.navigationDelegate = self
         web.allowsBackForwardNavigationGestures = true
-        // 用 Safari 的 UA，避免站点把 App 内置浏览器当成不支持的客户端
-        web.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        if let raw = UserDefaults.standard.string(forKey: Self.uaKey),
+           let k = UA(rawValue: raw) {
+            uaKind = k
+        }
+        // 用 Safari 的手机 UA，避免站点把 App 内置浏览器当成不支持的客户端
+        web.customUserAgent = uaKind.value
         obs = web.observe(\.estimatedProgress, options: [.new]) { [weak self] w, _ in
             let p = w.estimatedProgress
             Task { @MainActor in self?.progress = p }
@@ -240,6 +272,16 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
     func applyFilter() {
         let on = filterEnabled ? "true" : "false"
         web.evaluateJavaScript("window.__fnFilter = \(on); if (typeof window.__fnSweep === 'function') { window.__fnSweep(); }")
+    }
+
+    /// 换一个「网页身份」并重载当前页：平板上打不开时可以先切「手机」，还不行再切「桌面」对照
+    func setUA(_ k: UA) {
+        uaKind = k
+        UserDefaults.standard.set(k.rawValue, forKey: Self.uaKey)
+        web.customUserAgent = k.value
+        if let t = selectedTab, !t.url.isEmpty {
+            load(t.url, reuseTab: t.id)
+        }
     }
 
     /// 同站判断：只比最后两段域名（www.a.com 和 m.a.com 算同一站）
@@ -468,9 +510,32 @@ struct CrawlLinkBrowser: View {
                                 .font(.system(size: 12))
                                 .foregroundStyle(.white.opacity(0.85))
                                 .multilineTextAlignment(.center)
-                            Text("可以点地址栏重新输入，或点「刷新」再试")
+                            Text("可以点地址栏重新输入、点「刷新」再试，或换一个网页身份")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.white.opacity(0.45))
+                                .multilineTextAlignment(.center)
+                            HStack(spacing: 10) {
+                                Button {
+                                    openInEdge()
+                                } label: {
+                                    Text("用 Edge 打开")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 12).padding(.vertical, 8)
+                                        .background(Color(red: 0.18, green: 0.42, blue: 0.72))
+                                        .clipShape(Capsule())
+                                }
+                                Button {
+                                    copyCurrent()
+                                } label: {
+                                    Text("复制链接")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 12).padding(.vertical, 8)
+                                        .background(Color.white.opacity(0.18))
+                                        .clipShape(Capsule())
+                                }
+                            }
                         }
                         .padding(14)
                         .background(Color.black.opacity(0.75))
@@ -482,6 +547,36 @@ struct CrawlLinkBrowser: View {
             }
         }
         .onAppear { m.openOnAppear(startURL) }
+    }
+
+    // MARK: 交给别的浏览器 / 复制
+
+    /// 先试 Edge，装不上就退回系统默认浏览器
+    private func openInEdge() {
+        let u = m.current
+        guard u.hasPrefix("http") else { return }
+        for prefix in ["microsoft-edge:", "microsoft-edge-https:"] {
+            if let x = URL(string: prefix + u), UIApplication.shared.canOpenURL(x) {
+                UIApplication.shared.open(x)
+                return
+            }
+        }
+        m.note = "没检测到 Edge，已用系统浏览器打开；地址也已复制"
+        UIPasteboard.general.string = u
+        if let x = URL(string: u) { UIApplication.shared.open(x) }
+    }
+
+    private func openInSystem() {
+        let u = m.current
+        guard u.hasPrefix("http"), let x = URL(string: u) else { return }
+        UIPasteboard.general.string = u
+        UIApplication.shared.open(x)
+    }
+
+    private func copyCurrent() {
+        guard m.current.hasPrefix("http") else { return }
+        UIPasteboard.general.string = m.current
+        m.note = "已复制地址：\(m.current)"
     }
 
     private var topBar: some View {
@@ -532,6 +627,39 @@ struct CrawlLinkBrowser: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12).padding(.vertical, 9)
                     .background(Color(red: 0.18, green: 0.42, blue: 0.62))
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+            }
+
+            // 更多：换网页身份、交给 Edge / 系统浏览器、复制链接
+            Menu {
+                Section {
+                    Button {
+                        openInEdge()
+                    } label: { Label("用 Edge 打开", systemImage: "arrow.up.right.square") }
+                    Button {
+                        openInSystem()
+                    } label: { Label("用系统浏览器打开", systemImage: "safari") }
+                    Button {
+                        copyCurrent()
+                    } label: { Label("复制当前地址", systemImage: "doc.on.doc") }
+                }
+                Section {
+                    ForEach(CrawlLinkBrowserModel.UA.allCases, id: \.rawValue) { k in
+                        Button {
+                            m.setUA(k)
+                        } label: {
+                            Text(k == m.uaKind ? "✓ " + k.title : k.title)
+                        }
+                    }
+                } header: {
+                    Text("网页身份（打不开时换一个试试）")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 34)
+                    .background(Color.white.opacity(0.10))
                     .clipShape(RoundedRectangle(cornerRadius: 9))
             }
         }

@@ -99,7 +99,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: ComicCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v220 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v221 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("run 开始")
         say(cfg.directHTML ? "打开详情页…（直接 HTML 直读）" : "打开详情页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -484,6 +484,8 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         cfg.allowsInlineMediaPlayback = true
         // 无痕数据存储：图片和网页缓存不落盘、也不在进程里长期驻留
         cfg.websiteDataStore = .nonPersistent()
+        // 平板上有站点按「桌面版」给页面直接白屏，强制走手机版排版
+        cfg.defaultWebpagePreferences.preferredContentMode = .mobile
         let w = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: cfg)
         w.navigationDelegate = self
         w.customUserAgent = Self.ua
@@ -1910,6 +1912,7 @@ enum FnCrashTrace {
         lock.unlock()
     }
 }
+
 
 
 
