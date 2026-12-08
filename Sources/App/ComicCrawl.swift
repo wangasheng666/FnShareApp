@@ -1777,6 +1777,19 @@ struct ComicCrawlSheet: View {
     /// 广告定位框：写在漫画网页网址上方，可以加多条，点「添加链接」进网页时按这些代码精确屏蔽
     private var adsField: some View {
         VStack(alignment: .leading, spacing: 8) {
+            adsHeader
+            ForEach($ads) { $f in
+                adRow($f)
+            }
+            adsAddButton
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var adsHeader: some View {
+        VStack(alignment: .leading, spacing: 3) {
             Text("广告定位（可加多条）")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.9))
@@ -1784,45 +1797,45 @@ struct ComicCrawlSheet: View {
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.45))
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
 
-            ForEach($ads) { $f in
-                HStack(spacing: 8) {
-                    TextField("", text: $f.text,
-                              prompt: Text("例如 .float-wrap").foregroundColor(.white.opacity(0.28)))
-                        .font(.system(size: 13, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .padding(10)
-                        .background(Color.white.opacity(0.07))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                    if ads.count > 1 {
-                        Button {
-                            ads.removeAll { $0.id == f.wrappedValue.id }
-                            saveAds()
-                        } label: {
-                            Image(systemName: "minus.circle.fill")
-                                .font(.system(size: 18))
-                                .foregroundStyle(.white.opacity(0.4))
-                        }
-                    }
+    private func adRow(_ f: Binding<CrawlAdField>) -> some View {
+        HStack(spacing: 8) {
+            TextField("", text: f.text,
+                      prompt: Text("例如 .float-wrap").foregroundColor(.white.opacity(0.28)))
+                .font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(.white)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(10)
+                .background(Color.white.opacity(0.07))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            if ads.count > 1 {
+                Button {
+                    let target = f.wrappedValue.id
+                    ads.removeAll { $0.id == target }
+                    saveAds()
+                } label: {
+                    Image(systemName: "minus.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(.white.opacity(0.4))
                 }
             }
-
-            Button {
-                ads.append(CrawlAdField())
-            } label: {
-                Label("添加一条广告定位", systemImage: "plus.circle.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .padding(.horizontal, 12).padding(.vertical, 7)
-                    .background(Color.white.opacity(0.10))
-                    .clipShape(Capsule())
-            }
         }
-        .padding(12)
-        .background(Color.white.opacity(0.05))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var adsAddButton: some View {
+        Button {
+            ads.append(CrawlAdField())
+        } label: {
+            Label("添加一条广告定位", systemImage: "plus.circle.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.85))
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(Color.white.opacity(0.10))
+                .clipShape(Capsule())
+        }
     }
 
     /// 漫画网页网址：可以直接手输，也可以点「添加链接」用内置浏览器逛到详情页再一键提取
