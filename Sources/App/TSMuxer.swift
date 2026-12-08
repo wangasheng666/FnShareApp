@@ -324,7 +324,8 @@ enum TSMuxer {
         }
 
         if let p = pending {
-            try await appendVideo(vIn, writer: writer, desc: vDesc!, sample: p,
+            guard let w = writer else { throw TSMuxError.message("写入器没准备好") }
+            try await appendVideo(vIn, writer: w, desc: vDesc!, sample: p,
                                   dur: max(1, lastDuration), base: base)
             totalVideo += 1
         }
