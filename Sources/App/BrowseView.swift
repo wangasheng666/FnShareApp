@@ -155,6 +155,8 @@ struct BrowseView: View {
     /// 漫画封面提取：内嵌网页爬封面的面板 / 爬取器
     @State private var showComicCover = false
     @State private var showComicCrawl = false
+    /// 视频爬取：网页视频 → mp4，存到 当前目录/<标题>/（封面固定 封面.jpg）
+    @State private var showVideoCrawl = false
     @StateObject private var comicCrawler = ComicCoverCrawler()
 
     /// 选中后长按空白区域的「复制 / 移动 / 删除」小弹窗
@@ -351,6 +353,13 @@ struct BrowseView: View {
             ComicCrawlSheet(server: server, password: pwd, folder: currentPath,
                             onClose: {
                                 showComicCrawl = false
+                                coverTick += 1
+                            })
+        }
+        .fullScreenCover(isPresented: $showVideoCrawl) {
+            VideoCrawlSheet(server: server, password: pwd, folder: currentPath,
+                            onClose: {
+                                showVideoCrawl = false
                                 coverTick += 1
                             })
         }
@@ -674,6 +683,11 @@ struct BrowseView: View {
         // 漫画爬取：全屏爬取模式，输入网页里的定位代码，把整部漫画下回来打成 ZIP
         items.append(FnMenuItem(title: "漫画爬取", style: .white, disabled: false) {
             showComicCrawl = true
+        })
+        // 视频爬取：跟漫画爬取同一套定位思路，但把网页视频转成 mp4，连封面一起存到 当前目录/<视频标题>/
+        items.append(FnMenuItem(title: "视频爬取", style: .white,
+                                disabled: server == nil || currentPath.isEmpty) {
+            showVideoCrawl = true
         })
         // 上传封面（从相册选图当封面，写给选中的文件夹 / 当前目录的 封面.jpg）
         items.append(FnMenuItem(title: "上传封面", style: .white, disabled: false) {
