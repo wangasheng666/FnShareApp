@@ -65,13 +65,16 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
     @Published var uaKind: UA = .iphone
 
     let web: WKWebView
+    /// 用户在漫画爬取面板里填的「广告定位」代码（CSS 选择器），命中即屏蔽
+    let adSelectors: [String]
     private var obs: NSKeyValueObservation?
     /// https 失败时自动换 http 再试一次（不少漫画站还是 http）
     private var httpRetried = false
     /// 我们自己主动 load 的地址：判决时放行（否则会被当成脚本跳转拦掉）
     private var selfLoadTarget: String?
 
-    override init() {
+    init(adSelectors: [String] = []) {
+        self.adSelectors = adSelectors
         let cfg = WKWebViewConfiguration()
         cfg.allowsInlineMediaPlayback = true
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -271,7 +274,12 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
 
     func applyFilter() {
         let on = filterEnabled ? "true" : "false"
-        web.evaluateJavaScript("window.__fnFilter = \(on); if (typeof window.__fnSweep === 'function') { window.__fnSweep(); }")
+        let sels = adSelectors.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        var json = "[]"
+        if let d = try? JSONEncoder().encode(sels), let s = String(data: d, encoding: .utf8) {
+            json = s
+        }
+        web.evaluateJavaScript("window.__fnAdSel = \(json); window.__fnFilter = \(on); if (typeof window.__fnSweep === 'function') { window.__fnSweep(); }")
     }
 
     /// 换一个「网页身份」并重载当前页：平板上打不开时可以先切「手机」，还不行再切「桌面」对照
@@ -335,13 +343,28 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
             || CrawlLinkBrowserModel.sameSite(curHost, newHost) {
             decisionHandler(.allow); return
         }
-        DispatchQueue.main.async {
-            self.note = "已拦下自动跳转：\(newHost)"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                if self.note.hasPrefix("已拦下自动跳转") { self.note = "" }
+        // 用户手指刚点过：即使跳转是脚本发起的（漫画列表 onclick 进详情页常见这么写），也算用户意图，放行
+        self.tappedRecently { tapped in
+            if tapped {
+                decisionHandler(.allow)
+                return
             }
+            DispatchQueue.main.async {
+                self.note = "已拦下自动跳转：\(newHost)"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                    if self.note.hasPrefix("已拦下自动跳转") { self.note = "" }
+                }
+            }
+            decisionHandler(.cancel)
         }
-        decisionHandler(.cancel)
+    }
+
+    /// 页面里 2.5 秒内有没有过点击/触摸（由注入脚本打点）
+    private func tappedRecently(_ done: @escaping (Bool) -> Void) {
+        web.evaluateJavaScript("(function(){var t = window.__fnTapAt || 0; return (Date.now() - t) < 2500 ? 1 : 0;})()") { value, _ in
+            let ok = (value as? NSNumber)?.intValue ?? 0
+            done(ok == 1)
+        }
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -395,15 +418,31 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
 
     // MARK: 注入的净化脚本
 
-    /// 进页面就开始干活：删浮层广告、把 target=_blank 收回来、干掉 window.open；
-    /// 真正的「滑动就跳站」交给原生那边的跳转判决去拦
+    /// 进页面就开始干活：按用户填的定位代码精确屏蔽广告块、兜底清理明显的浮层广告、
+    /// 把新窗口链接收回当前页、并记录点击时间给原生跳转判决用（不再靠「面积大就砍」，导航条不会被误伤）
     static let cleanScript = """
     (function(){
       if (window.__fnCleanInstalled) { return; }
       window.__fnCleanInstalled = true;
       if (typeof window.__fnFilter === 'undefined') { window.__fnFilter = true; }
+      if (!window.__fnAdSel) { window.__fnAdSel = []; }
 
-      try { window.open = function(){ return null; }; } catch(e){}
+      // 新窗口/新标签的链接：不掐死，改成在同一个页面里打开（漫画章节常这么写）
+      try {
+        window.open = function(u){
+          try { if (u && typeof u === 'string') { window.location.href = u; } } catch(e){}
+          return null;
+        };
+      } catch(e){}
+
+      // 记录「刚刚手指点过」，交给原生判断这次跳转是不是用户自己点的
+      function markTap(){ window.__fnTapAt = Date.now(); }
+      try {
+        document.addEventListener('touchstart', markTap, true);
+        document.addEventListener('pointerdown', markTap, true);
+        document.addEventListener('mousedown', markTap, true);
+        document.addEventListener('click', markTap, true);
+      } catch(e){}
 
       var ADKEY = /(^|[-_ ])(ad|ads|adv|advert|gg|float|pop|popup|guanggao|banner|sponsor|tuiguang|mask|overlay|dialog|notice)([-_ ]|$)/i;
 
@@ -416,34 +455,37 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         } catch(e){}
       }
 
+      // 用户填的定位代码：精确命中才隐藏
+      function hideSelectors(){
+        var sels = window.__fnAdSel || [];
+        for (var i = 0; i < sels.length; i++) {
+          var s = (sels[i] || '').trim();
+          if (!s) { continue; }
+          var list = null;
+          try { list = document.querySelectorAll(s); } catch(e) { continue; }
+          if (!list) { continue; }
+          for (var j = 0; j < list.length; j++) { hide(list[j]); }
+        }
+      }
+
       function sweep(){
         if (window.__fnFilter === false) { return; }
-        var vw = window.innerWidth || 1, vh = window.innerHeight || 1;
+        hideSelectors();
+        // 兜底只认「类名/ID 明显是广告 + 本身是浮层」，不再按面积砍，普通导航条一律不碰
         var nodes = document.body ? document.body.querySelectorAll('*') : [];
         for (var i = 0; i < nodes.length; i++) {
           var el = nodes[i];
           if (el.getAttribute && el.getAttribute('data-fn-killed')) { continue; }
           var tag = el.tagName;
           if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'META') { continue; }
+          var key = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+          if (!ADKEY.test(key)) { continue; }
           var cs = window.getComputedStyle(el);
           if (!cs) { continue; }
           var pos = cs.position;
-          var rect = el.getBoundingClientRect();
-          var area = Math.max(0, rect.width) * Math.max(0, rect.height);
-          var ratio = area / (vw * vh);
+          if (pos === 'fixed' || pos === 'sticky') { hide(el); continue; }
           var z = parseInt(cs.zIndex, 10);
-          if (isNaN(z)) { z = 0; }
-          var key = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
-          var adLike = ADKEY.test(key);
-
-          if (pos === 'fixed' || pos === 'sticky') {
-            // 浮在页面上、盖住 15% 以上屏幕的整层，基本就是广告层/遮罩
-            if (ratio >= 0.15 || adLike) { hide(el); continue; }
-            // 超高 z-index 又贴着屏幕顶部的横条
-            if (z >= 100000 && rect.top <= 8) { hide(el); continue; }
-          } else if (adLike && (z >= 1000 || ratio >= 0.25)) {
-            hide(el); continue;
-          }
+          if (!isNaN(z) && z >= 1000) { hide(el); continue; }
         }
         var as = document.querySelectorAll('a[target]');
         for (var j = 0; j < as.length; j++) {
@@ -485,11 +527,17 @@ struct CrawlLinkBrowser: View {
     let startURL: String
     let onPick: (String) -> Void
 
-    @StateObject private var m = CrawlLinkBrowserModel()
+    @StateObject private var m: CrawlLinkBrowserModel
     @Environment(\.dismiss) private var dismiss
     @FocusState private var addrFocused: Bool
 
     private let bar = Color(red: 0.09, green: 0.09, blue: 0.10)
+
+    init(startURL: String, adSelectors: [String] = [], onPick: @escaping (String) -> Void) {
+        self.startURL = startURL
+        self.onPick = onPick
+        _m = StateObject(wrappedValue: CrawlLinkBrowserModel(adSelectors: adSelectors))
+    }
 
     var body: some View {
         ZStack {

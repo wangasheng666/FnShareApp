@@ -99,7 +99,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: ComicCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v221 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v222 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("run 开始")
         say(cfg.directHTML ? "打开详情页…（直接 HTML 直读）" : "打开详情页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -1426,6 +1426,12 @@ struct CrawlPreset: Codable, Identifiable, Hashable {
     }
 }
 
+/// 面板里的一条「广告定位」输入框
+struct CrawlAdField: Identifiable, Equatable {
+    let id = UUID()
+    var text: String = ""
+}
+
 struct ComicCrawlSheet: View {
     let server: ServerConfig?
     let password: String
@@ -1449,6 +1455,9 @@ struct ComicCrawlSheet: View {
     @State private var draftName = ""
     /// 「添加链接」全屏内置浏览器
     @State private var showBrowser = false
+    /// 广告定位：每条一个 CSS 选择器，命中就屏蔽（会带进「添加链接」打开的网页）
+    @State private var ads: [CrawlAdField] = []
+    @AppStorage("fn.crawl.ads") private var adsRaw = ""
 
     private let bg = Color(red: 0.06, green: 0.06, blue: 0.07)
 
@@ -1460,6 +1469,7 @@ struct ComicCrawlSheet: View {
                 presetBar
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
+                        adsField
                         urlField
                         field("弹窗退出按钮", text: $closeSel, hint: "没有弹窗就留空，例如 .ad-close")
                         field("封面", text: $coverSel, hint: "指向封面图，例如 #Cover img")
@@ -1498,10 +1508,16 @@ struct ComicCrawlSheet: View {
                 bottomBar
             }
         }
-        .onAppear { loadPresets() }
+        .onAppear {
+            loadPresets()
+            loadAds()
+        }
+        .onChange(of: adsKey) { saveAds() }
         .sheet(isPresented: $showPresets, onDismiss: { savePresets() }) { presetManager }
         .fullScreenCover(isPresented: $showBrowser) {
-            CrawlLinkBrowser(startURL: page) { url in
+            CrawlLinkBrowser(startURL: page,
+                             adSelectors: ads.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                             .filter { !$0.isEmpty }) { url in
                 page = url
             }
         }
@@ -1738,6 +1754,77 @@ struct ComicCrawlSheet: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
+    // MARK: 广告定位
+
+    /// 任意一条文字变化就落盘（用分隔符拼成键，onChange 才认得出来）
+    private var adsKey: String {
+        ads.map { $0.text }.joined(separator: "\u{1F}")
+    }
+
+    private func loadAds() {
+        guard ads.isEmpty else { return }
+        var arr = adsRaw.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { CrawlAdField(text: String($0)) }
+        if arr.isEmpty { arr = [CrawlAdField()] }
+        ads = arr
+    }
+
+    private func saveAds() {
+        let lines = ads.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        adsRaw = lines.joined(separator: "\n")
+    }
+
+    /// 广告定位框：写在漫画网页网址上方，可以加多条，点「添加链接」进网页时按这些代码精确屏蔽
+    private var adsField: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("广告定位（可加多条）")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.9))
+            Text("填要屏蔽那一块的定位代码，例如 .float-wrap、#adBox、div[class*=pop]。只屏蔽命中的元素，不会误伤导航条。")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.45))
+                .fixedSize(horizontal: false, vertical: true)
+
+            ForEach($ads) { $f in
+                HStack(spacing: 8) {
+                    TextField("", text: $f.text,
+                              prompt: Text("例如 .float-wrap").foregroundColor(.white.opacity(0.28)))
+                        .font(.system(size: 13, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .padding(10)
+                        .background(Color.white.opacity(0.07))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    if ads.count > 1 {
+                        Button {
+                            ads.removeAll { $0.id == f.wrappedValue.id }
+                            saveAds()
+                        } label: {
+                            Image(systemName: "minus.circle.fill")
+                                .font(.system(size: 18))
+                                .foregroundStyle(.white.opacity(0.4))
+                        }
+                    }
+                }
+            }
+
+            Button {
+                ads.append(CrawlAdField())
+            } label: {
+                Label("添加一条广告定位", systemImage: "plus.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(Color.white.opacity(0.10))
+                    .clipShape(Capsule())
+            }
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
     /// 漫画网页网址：可以直接手输，也可以点「添加链接」用内置浏览器逛到详情页再一键提取
     private var urlField: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1912,6 +1999,7 @@ enum FnCrashTrace {
         lock.unlock()
     }
 }
+
 
 
 
