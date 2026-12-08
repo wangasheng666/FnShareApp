@@ -99,7 +99,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: ComicCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v215 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v216 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("run 开始")
         say(cfg.directHTML ? "打开详情页…（直接 HTML 直读）" : "打开详情页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -311,24 +311,20 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                     say("  章节页打不开：\(error.localizedDescription)")
                     break
                 }
-            let listScript = """
-            (function(){var a=[];document.querySelectorAll(\(jsString(cfg.image))).forEach(function(e,i){
-              var s=e.getAttribute('data-src')||e.getAttribute('data-original')||e.getAttribute('data-lazy-src')||e.getAttribute('fn-src')||e.getAttribute('src')||'';
-              if(!s) return;
-              var idx=e.getAttribute('data-index');
-              if(idx===null||idx==='') idx=String(i);
-              a.push({s:s,i:String(idx),alt:(e.getAttribute('alt')||'').trim()});
-            });return JSON.stringify(a);})()
-            """
-            let imgs = (try? await runJS(listScript)).flatMap { $0 as? String }
-                .flatMap { $0.data(using: .utf8) }
-                .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [[String: Any]] ?? []
+            var imgs = await listImages()
             if imgs.isEmpty {
                 if pageNo == 1 {
                     say("  这章没抓到图片：检查「图片区块」定位代码")
-                } else {
-                    say("  第 \(pageNo) 组没有图，当成本章结束")
+                    break
                 }
+                // 分组页偶尔会拿到半截 HTML（空骨架/广告页），重新打开一次再取
+                say("  第 \(pageNo) 组没读到图，重新打开一次")
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                try? await loadPage(pageURL, direct: cfg.directHTML)
+                imgs = await listImages()
+            }
+            if imgs.isEmpty {
+                say("  第 \(pageNo) 组还是没有图，当成本章结束")
                 break
             }
             chapterOK = true
@@ -394,7 +390,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             }
                 // 这一组抓完：找同章的下一组页（/read/3180-2.html 这类），有就接着抓，序号继续往后排
                 offset += imgs.count
-                if let next = await nextGroupURL(from: pageURL, chapterPath: chapterPath) {
+                if let next = await nextGroupURL(from: pageURL, chapterPath: chapterPath, visited: visitedPages) {
                     pageURL = next
                     pageNo += 1
                     continue
@@ -794,9 +790,26 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         return d
     }
 
+    /// 从当前页面里把「图片区块」下的图片地址全部读出来（src / data-src / 直读改名的 fn-src 都认）
+    private func listImages() async -> [[String: Any]] {
+        let script = """
+        (function(){var a=[];document.querySelectorAll(\(jsString(cfg.image))).forEach(function(e,i){
+          var s=e.getAttribute('data-src')||e.getAttribute('data-original')||e.getAttribute('data-lazy-src')||e.getAttribute('fn-src')||e.getAttribute('src')||'';
+          if(!s) return;
+          var idx=e.getAttribute('data-index');
+          if(idx===null||idx==='') idx=String(i);
+          a.push({s:s,i:String(idx),alt:(e.getAttribute('alt')||'').trim()});
+        });return JSON.stringify(a);})()
+        """
+        return (try? await runJS(script)).flatMap { $0 as? String }
+            .flatMap { $0.data(using: .utf8) }
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [[String: Any]] ?? []
+    }
+
     /// 同一章被站点拆成多组页时，从当前页找「下一组」链接。
-    /// 只认同域名、且路径是同章前缀的（/read/3180 → /read/3180-2.html），不会误跳到下一章
-    private func nextGroupURL(from page: URL, chapterPath: String) async -> URL? {
+    /// 只认同域名、且路径是同章前缀的（/read/3180 → /read/3180-2.html），不会误跳到下一章；
+    /// 页码条里同时列着「上一组」的地址，所以必须跳过已经抓过的页，否则会在第 2 组就回头、直接结束
+    private func nextGroupURL(from page: URL, chapterPath: String, visited: Set<String>) async -> URL? {
         let script = """
         (function(){var out=[];
         try{document.querySelectorAll('.img-page-numbers a, .img-page-btn-next, .img-page-nav a, .page-next').forEach(function(e){
@@ -814,6 +827,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             guard p != page.path, p.hasPrefix(chapterPath) else { continue }
             // 前缀后面紧跟数字说明是另一章（3180 vs 31801），跳过
             if let first = p.dropFirst(chapterPath.count).first, first.isNumber { continue }
+            guard !visited.contains(u.absoluteString) else { continue }
             return u
         }
         return nil

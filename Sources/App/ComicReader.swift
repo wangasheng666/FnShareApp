@@ -982,10 +982,11 @@ struct ComicReaderView: View {
         spacing <= 2.01 ? 0 : CGFloat(spacing)
     }
 
-    /// 间距为 0 时，每页往上叠 1 个物理像素：下一页的顶边盖住交界处的抗锯齿灰线。
-    /// 1 像素的内容重叠肉眼看不出来，但页缝会彻底消失。
+    /// 间距为 0 时，每页往上叠 1 个点（3x 屏约 3 像素）：下一页的顶边盖住交界处的抗锯齿灰线。
+    /// 之前只叠 1 个物理像素不够 —— 每页高度是分数点，SwiftUI 各自取整后会漏出 1 像素，
+    /// 背景是黑的就成了一条黑细线。叠 1 点只吃掉 0.2% 的画面，肉眼不可见，缝彻底没有
     private var seamOverlap: CGFloat {
-        pageGap == 0 ? -1.0 / UIScreen.main.scale : 0
+        pageGap == 0 ? -1.0 : 0
     }
 
     private var reader: some View {
