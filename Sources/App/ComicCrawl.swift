@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import WebKit
+import Darwin
 
 // MARK: - 漫画爬取（通用网页版）
 
@@ -117,7 +118,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
           var o={title:'',cover:'',chapters:[]};
           try{var t=document.querySelector(\(jsString(cfg.title)));if(t){o.title=(t.innerText||t.textContent||'').trim();}}catch(_){}
           if(!o.title){o.title=(document.title||'').trim();}
-          try{var c=document.querySelector(\(jsString(cfg.cover)));if(c){o.cover=c.getAttribute('src')||c.currentSrc||'';}}catch(_){}
+          try{var c=document.querySelector(\(jsString(cfg.cover)));if(c){o.cover=c.getAttribute('fn-src')||c.getAttribute('data-src')||c.getAttribute('src')||c.currentSrc||'';}}catch(_){}
           try{document.querySelectorAll(\(jsString(cfg.chapter))).forEach(function(e){
               var h=e.getAttribute('href')||''; var t=(e.innerText||e.textContent||'').trim();
               if(h) o.chapters.push({t:t,h:e.href||h});
@@ -234,7 +235,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             }
             let listScript = """
             (function(){var a=[];document.querySelectorAll(\(jsString(cfg.image))).forEach(function(e,i){
-              var s=e.getAttribute('data-src')||e.getAttribute('data-original')||e.getAttribute('data-lazy-src')||e.getAttribute('src')||'';
+              var s=e.getAttribute('data-src')||e.getAttribute('data-original')||e.getAttribute('data-lazy-src')||e.getAttribute('fn-src')||e.getAttribute('src')||'';
               if(!s) return;
               var idx=e.getAttribute('data-index');
               if(idx===null||idx==='') idx=String(i);
@@ -304,9 +305,10 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                 progress = ((Double(ci) + Double(done) / Double(max(1, jobs.count))) / Double(sorted.count)) * 0.5
                 status = "[\(ci + 1)/\(sorted.count)] \(chapterName) · \(done)/\(jobs.count)"
             }
-            // 这一章的图下完，把网页容器清空：不清的话 29 章下来的图片会被 WebKit 一路缓存，
+            // 这一章的图下完，把网页容器整个拆掉重建：不清的话 29 章下来的图片会被 WebKit 一路缓存，
             // 收尾时内存爆掉就是「第 29 章完成瞬间闪退、什么都没有」
-            await blankWeb()
+            await recycleWeb()
+            say("  内存占用：\(Self.memText())")
         }
 
         say("图片下载完成：成功 \(okCount)，失败 \(badCount)")
@@ -410,6 +412,27 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         return w
     }
 
+    /// 每章读完把网页容器整个拆掉重建：光清空内容不够，WebKit 内部还攥着这章的图和缓存，
+    /// 一章约一百多张图攒十几章，进程内存就被顶到系统强杀（表现就是「突然闪退」）。
+    private func recycleWeb() async {
+        teardownWeb()
+        _ = ensureWeb()
+        try? await Task.sleep(nanoseconds: 300_000_000)
+    }
+
+    /// 当前进程内存占用，写进日志好判断是不是内存被顶爆
+    nonisolated static func memText() -> String {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return "?" }
+        return "\(Int(Double(info.phys_footprint) / 1024 / 1024))MB"
+    }
+
     /// 每章读完把网页内容清空，别让 WebKit 一直攒图片
     private func blankWeb() async {
         guard let web else { return }
@@ -510,9 +533,12 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         guard let web = ensureWeb() else { throw CrawlError.message("网页容器创建失败") }
         let token = UUID()
         timeoutToken = token
+        // 关键：把 <img> 里的 src 改名成 fn-src，网页容器就不会真去下载/渲染这 100 多张图。
+        // 之前每章灌进 113 张原图，WebKit 全解码进内存，十几章就被系统因内存爆掉直接杀进程（闪退）。
+        let safe = Self.stripImageSrc(html)
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
             waiter = c
-            web.loadHTMLString(html, baseURL: base)
+            web.loadHTMLString(safe, baseURL: base)
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 12_000_000_000)
                 guard self.timeoutToken == token, let w = self.waiter else { return }
@@ -523,8 +549,33 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         try? await Task.sleep(nanoseconds: 500_000_000)
     }
 
-    nonisolated static func fetchHTML(_ url: URL) async throws -> String {
-        var lastErr: Error?
+    /// 把 <img> 标签里的 src / srcset 改名成 fn-src / fn-srcset：
+    /// 网页容器就不会去拉这些图（省内存、省流量、也省一遍重复下载），
+    /// 而定位脚本把 fn-src 当作 src 的备选，照样能读出图片地址。
+    nonisolated static func stripImageSrc(_ html: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: "<img[^>]*>", options: [.caseInsensitive]) else { return html }
+        let ns = html as NSString
+        var out = ""
+        out.reserveCapacity(html.count)
+        var last = 0
+        re.enumerateMatches(in: html, options: [], range: NSRange(location: 0, length: ns.length)) { m, _, _ in
+            guard let m else { return }
+            out += ns.substring(with: NSRange(location: last, length: m.range.location - last))
+            var tag = ns.substring(with: m.range)
+            for attr in ["src", "srcset"] {
+                for sep in [" ", "\t", "\n", "\r"] {
+                    tag = tag.replacingOccurrences(of: "\(sep)\(attr)=", with: "\(sep)fn-\(attr)=")
+                    tag = tag.replacingOccurrences(of: "\(sep)\(attr) =", with: "\(sep)fn-\(attr)=")
+                }
+            }
+            out += tag
+            last = m.range.location + m.range.length
+        }
+        if last < ns.length { out += ns.substring(from: last) }
+        return out
+    }
+
+    nonisolated static func fetchHTML(_ url: URL) async throws -> String {        var lastErr: Error?
         for (cand, session) in candidateRequests(url) {
             do {
                 var req = URLRequest(url: cand)
@@ -1268,6 +1319,9 @@ let fnTrustSession: URLSession = {
     let c = URLSessionConfiguration.default
     c.timeoutIntervalForRequest = 30
     c.timeoutIntervalForResource = 60
+    // 不缓存：几千张图存进 URLCache 会一路攒内存和磁盘，中途被系统强杀
+    c.urlCache = nil
+    c.requestCachePolicy = .reloadIgnoringLocalCacheData
     return URLSession(configuration: c, delegate: FnTrustDelegate(), delegateQueue: nil)
 }()
 
