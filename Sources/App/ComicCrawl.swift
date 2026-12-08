@@ -99,7 +99,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: ComicCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v208 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v210 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("run 开始")
         say(cfg.directHTML ? "打开详情页…（直接 HTML 直读）" : "打开详情页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -928,12 +928,20 @@ enum FnZipStore {
         try fh.write(contentsOf: end)
     }
 
+    /// ZIP 里的 DOS 时间戳：所有分量先夹到合法区间，再做位运算。
+    /// （旧版直接 UInt16(位运算结果)，Calendar 给出的分量只要偏出范围，UInt16 转换就会触发 Swift 运行时陷阱、进程当场崩）
     private static func dosStamp(_ d: Date) -> (time: UInt16, date: UInt16) {
-        let c = Calendar(identifier: .gregorian).dateComponents(in: TimeZone.current, from: d)
-        let y = max(1980, (c.year ?? 2026) - 1980)
-        let mo = c.month ?? 1, da = c.day ?? 1, h = c.hour ?? 0, mi = c.minute ?? 0, s = c.second ?? 0
-        let time = UInt16((h << 11) | (mi << 5) | (s >> 1))
-        let date = UInt16((y << 9) | (mo << 5) | da)
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone.current
+        let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: d)
+        let yr = min(127, max(0, (c.year ?? 2026) - 1980))
+        let mo = min(12, max(1, c.month ?? 1))
+        let da = min(31, max(1, c.day ?? 1))
+        let hh = min(23, max(0, c.hour ?? 0))
+        let mm = min(59, max(0, c.minute ?? 0))
+        let ss = min(59, max(0, c.second ?? 0))
+        let time = UInt16(truncatingIfNeeded: (hh << 11) | (mm << 5) | (ss >> 1))
+        let date = UInt16(truncatingIfNeeded: (yr << 9) | (mo << 5) | da)
         return (time, date)
     }
 }
@@ -959,7 +967,9 @@ final class FnZipWriter {
 
     private init(fh: FileHandle) {
         self.fh = fh
-        self.dos = FnZipWriter.dosStamp(Date())
+        let stamp = FnZipWriter.dosStamp(Date())
+        self.dos = stamp
+        FnCrashTrace.step("create 4b: 时间戳 \(stamp.time)/\(stamp.date)")
     }
 
     var count: Int { entries.count }
@@ -1167,12 +1177,20 @@ final class FnZipWriter {
         return c ^ 0xFFFFFFFF
     }
 
+    /// ZIP 里的 DOS 时间戳：所有分量先夹到合法区间，再做位运算。
+    /// （旧版直接 UInt16(位运算结果)，Calendar 给出的分量只要偏出范围，UInt16 转换就会触发 Swift 运行时陷阱、进程当场崩）
     private static func dosStamp(_ d: Date) -> (time: UInt16, date: UInt16) {
-        let c = Calendar(identifier: .gregorian).dateComponents(in: TimeZone.current, from: d)
-        let y = max(1980, (c.year ?? 2026) - 1980)
-        let mo = c.month ?? 1, da = c.day ?? 1, h = c.hour ?? 0, mi = c.minute ?? 0, s = c.second ?? 0
-        let time = UInt16((h << 11) | (mi << 5) | (s >> 1))
-        let date = UInt16((y << 9) | (mo << 5) | da)
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone.current
+        let c = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: d)
+        let yr = min(127, max(0, (c.year ?? 2026) - 1980))
+        let mo = min(12, max(1, c.month ?? 1))
+        let da = min(31, max(1, c.day ?? 1))
+        let hh = min(23, max(0, c.hour ?? 0))
+        let mm = min(59, max(0, c.minute ?? 0))
+        let ss = min(59, max(0, c.second ?? 0))
+        let time = UInt16(truncatingIfNeeded: (hh << 11) | (mm << 5) | (ss >> 1))
+        let date = UInt16(truncatingIfNeeded: (yr << 9) | (mo << 5) | da)
         return (time, date)
     }
 }
@@ -1679,4 +1697,5 @@ enum FnCrashTrace {
         lock.unlock()
     }
 }
+
 
