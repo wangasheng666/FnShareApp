@@ -311,7 +311,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                     say("  章节页打不开：\(error.localizedDescription)")
                     break
                 }
-            var imgs = await listImages()
+            var imgs = await listImages(cfg.image)
             if imgs.isEmpty {
                 if pageNo == 1 {
                     say("  这章没抓到图片：检查「图片区块」定位代码")
@@ -321,7 +321,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                 say("  第 \(pageNo) 组没读到图，重新打开一次")
                 try? await Task.sleep(nanoseconds: 800_000_000)
                 try? await loadPage(pageURL, direct: cfg.directHTML)
-                imgs = await listImages()
+                imgs = await listImages(cfg.image)
             }
             if imgs.isEmpty {
                 say("  第 \(pageNo) 组还是没有图，当成本章结束")
@@ -791,9 +791,9 @@ final class ComicPageCrawler: NSObject, ObservableObject {
     }
 
     /// 从当前页面里把「图片区块」下的图片地址全部读出来（src / data-src / 直读改名的 fn-src 都认）
-    private func listImages() async -> [[String: Any]] {
+    private func listImages(_ imageSelector: String) async -> [[String: Any]] {
         let script = """
-        (function(){var a=[];document.querySelectorAll(\(jsString(cfg.image))).forEach(function(e,i){
+        (function(){var a=[];document.querySelectorAll(\(jsString(imageSelector))).forEach(function(e,i){
           var s=e.getAttribute('data-src')||e.getAttribute('data-original')||e.getAttribute('data-lazy-src')||e.getAttribute('fn-src')||e.getAttribute('src')||'';
           if(!s) return;
           var idx=e.getAttribute('data-index');
@@ -1863,6 +1863,7 @@ enum FnCrashTrace {
         lock.unlock()
     }
 }
+
 
 
 
