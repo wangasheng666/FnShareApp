@@ -178,19 +178,34 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                 say("封面已下载：\(coverName)")
                 if let server, !folder.isEmpty {
                     let picFolder = folder + "/图片"
+                    var coverDone = false
                     if await SMBStore.shared.ensureFolder(server: server, password: password, path: picFolder) {
                         do {
                             try await SMBStore.shared.uploadChunked(server: server, password: password,
                                                                     from: dest,
                                                                     to: picFolder + "/" + coverName,
                                                                     chunk: 512 * 1024)
+                            coverDone = true
                             say("✅ 封面已保存：图片/\(coverName)")
                             finishedNote = "封面已保存：当前目录/图片/\(coverName)"
                         } catch {
-                            say("封面存到 图片/ 失败：\(error.localizedDescription)")
+                            say("封面存到 图片/ 失败：\(errText(error))，改存当前目录")
                         }
                     } else {
-                        say("图片目录建不出来：\(picFolder)")
+                        say("图片/ 目录建不出来，封面改存当前目录")
+                    }
+                    // 兜底：图片/ 不行就直接放当前目录根下，别让封面白下
+                    if !coverDone {
+                        do {
+                            try await SMBStore.shared.uploadChunked(server: server, password: password,
+                                                                    from: dest,
+                                                                    to: folder + "/" + coverName,
+                                                                    chunk: 512 * 1024)
+                            say("✅ 封面已保存：当前目录/\(coverName)")
+                            finishedNote = "封面已保存：当前目录/\(coverName)"
+                        } catch {
+                            say("封面最终没存上：\(errText(error))")
+                        }
                     }
                 } else {
                     say("封面已在本地：\(coverName)（本次没连 NAS，收尾再一起处理）")
@@ -337,7 +352,8 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                         break
                     } catch {
                         upErr = error
-                        say("上传第 \(round) 次失败（\(error.localizedDescription)），重试…")
+                        say("上传第 \(round) 次失败（\(errText(error))），重试…")
+                        _ = await SMBStore.shared.ensureFolder(server: server, password: password, path: folder)
                         try? await Task.sleep(nanoseconds: 2_000_000_000)
                     }
                 }
@@ -438,7 +454,12 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                 do {
                     try await navigateOnce(web, url: cand)
                 } catch {
-                    say("  \(cand.scheme ?? "") 打开失败：\(error.localizedDescription)")
+                    let msg = error.localizedDescription
+                    say("  \(cand.scheme ?? "") 打开失败：\(msg)")
+                    // TLS / ATS 这类错误换一次也不会好，直接跳出重试，交给「抓 HTML 直读」
+                    if msg.contains("安全连接") || msg.contains("App Transport") || msg.contains("-999") {
+                        break
+                    }
                     continue
                 }
                 try? await Task.sleep(nanoseconds: 800_000_000)
@@ -453,7 +474,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func navigateOnce(_ web: WKWebView, url: URL) async throws {
         var req = URLRequest(url: url)
-        req.timeoutInterval = 25
+        req.timeoutInterval = 15
         req.setValue(Self.ua, forHTTPHeaderField: "User-Agent")
         req.setValue("https://\(url.host ?? "")/", forHTTPHeaderField: "Referer")
         let token = UUID()
@@ -462,7 +483,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             waiter = c
             web.load(req)
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 40_000_000_000)
+                try? await Task.sleep(nanoseconds: 18_000_000_000)
                 guard self.timeoutToken == token, let w = self.waiter else { return }
                 self.waiter = nil
                 w.resume(throwing: CrawlError.message("页面加载超时：\(url.host ?? "")"))
@@ -635,6 +656,12 @@ final class ComicPageCrawler: NSObject, ObservableObject {
            let t = try? String(contentsOf: f, encoding: .utf8) {
             try? String(t.suffix(130000)).write(to: f, atomically: true, encoding: .utf8)
         }
+    }
+
+    /// 把错误打成「描述 [domain code]」，报错时能判断是路径不存在还是权限问题
+    private func errText(_ e: Error) -> String {
+        let n = e as NSError
+        return "\(n.localizedDescription) [\(n.domain) \(n.code)]"
     }
 
     private func sanitize(_ s: String) -> String {
