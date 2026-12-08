@@ -982,6 +982,12 @@ struct ComicReaderView: View {
         spacing <= 2.01 ? 0 : CGFloat(spacing)
     }
 
+    /// 间距为 0 时，每页往上叠 1 个物理像素：下一页的顶边盖住交界处的抗锯齿灰线。
+    /// 1 像素的内容重叠肉眼看不出来，但页缝会彻底消失。
+    private var seamOverlap: CGFloat {
+        pageGap == 0 ? -1.0 / UIScreen.main.scale : 0
+    }
+
     private var reader: some View {
         GeometryReader { geo in
             ScrollViewReader { proxy in
@@ -992,6 +998,7 @@ struct ComicReaderView: View {
                                 ComicPage(model: model, index: i, dir: dir,
                                           margin: margin, compare: compareOn,
                                           screenW: geo.size.width, screenH: geo.size.height)
+                                    .padding(.top, i == 0 ? 0 : seamOverlap)
                                     .id(i)
                                     .onAppear { markVisible(i) }
                             }
@@ -1403,10 +1410,15 @@ struct ComicPage: View {
     @State private var original: UIImage?
     @State private var showOriginal = false
     @State private var loadError: String?
+    /// 图片上下纯白边的比例（0…0.03）：按图分析一次，之后按比例裁，不重新编码
+    @State private var trimTop: CGFloat = 0
+    @State private var trimBottom: CGFloat = 0
 
     private var marginPts: CGFloat { CGFloat(margin) * 120 }
-    /// 正文宽度（扣掉左右边距），对齐到物理像素，避免半像素边
+    /// 正文宽度：纵向连续模式铺满整屏（左右不留白条，页缝没有落脚的地方）；
+    /// 单页/横向模式才扣掉左右边距。对齐到物理像素，避免半像素边
     private var contentW: CGFloat {
+        if dir == .vertical { return pixelAligned(screenW) }
         let raw = max(40, screenW - marginPts * 2)
         return pixelAligned(raw)
     }
@@ -1420,29 +1432,74 @@ struct ComicPage: View {
     private var shownImage: UIImage? {
         showOriginal ? (original ?? image) : (aiImage ?? image)
     }
-    /// 页面高度：严格按「当前显示的这张图」的比例算。
-    /// 比例对上了，下面再用 scaledToFill 铺满同样比例的框，就不会出现半像素黑缝，
-    /// 也不会因为两边比例差一点被放大填满而发虚。
-    private var pageH: CGFloat {
+    /// 整图按屏宽缩放后的高度（未裁边）
+    private var fullH: CGFloat {
         if let s = shownImage, s.size.width > 4 {
             return max(40, pixelAligned(contentW * (s.size.height / s.size.width)))
         }
         return max(40, pixelAligned(contentW * model.ratio(for: index)))
+    }
+    /// 上下白边各裁多少（像素对齐）
+    private var cropTop: CGFloat { pixelAligned(fullH * min(trimTop, 0.03)) }
+    private var cropBottom: CGFloat { pixelAligned(fullH * min(trimBottom, 0.03)) }
+    /// 裁白边后这一页实际占的高度
+    private var pageH: CGFloat { max(40, fullH - cropTop - cropBottom) }
+
+    /// 扫一遍缩略图，量出图片上下各有多少「几乎整行纯白」的边，返回比例（上限 3%）。
+    /// 只裁真的白边，画面里带内容的行不会被裁掉，所以不会切到对白框。
+    nonisolated static func whiteTrimFraction(_ image: UIImage) -> (top: CGFloat, bottom: CGFloat) {
+        guard let cg = image.cgImage, cg.width > 16, cg.height > 16 else { return (0, 0) }
+        let side = 160.0
+        let k = min(1.0, side / Double(max(cg.width, cg.height)))
+        let w = max(8, Int((Double(cg.width) * k).rounded()))
+        let h = max(8, Int((Double(cg.height) * k).rounded()))
+        var buf = [UInt8](repeating: 0, count: w * h)
+        let drew: Bool = buf.withUnsafeMutableBytes { raw in
+            guard let p = raw.baseAddress,
+                  let ctx = CGContext(data: p, width: w, height: h, bitsPerComponent: 8,
+                                      bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drew else { return (0, 0) }
+        func rowIsWhite(_ y: Int) -> Bool {
+            var c = 0
+            for x in 0..<w where buf[y * w + x] >= 245 { c += 1 }
+            return Double(c) >= Double(w) * 0.985
+        }
+        var top = 0
+        while top < h / 8, rowIsWhite(top) { top += 1 }
+        var bottom = 0
+        while bottom < h / 8, rowIsWhite(h - 1 - bottom) { bottom += 1 }
+        let capH = Double(h) * 0.03
+        return (CGFloat(min(Double(top), capH)) / CGFloat(h),
+                CGFloat(min(Double(bottom), capH)) / CGFloat(h))
+    }
+
+    /// 记下这一页的白边比例（只在解码出新图时算一次）
+    private func measureTrim(_ img: UIImage) {
+        let r = ComicPage.whiteTrimFraction(img)
+        trimTop = r.top
+        trimBottom = r.bottom
     }
 
     var body: some View {
         Group {
             if image != nil {
                 if dir == .vertical {
+                    // 纵向：上边白边先裁掉，再裁下边；框只留有效内容高度。
+                    // 页与页之间靠 LazyVStack 的负 padding 叠 1 像素把缝盖住（见 reader）
                     Image(uiImage: shownImage ?? image!)
                         .resizable()
                         .interpolation(.high)
                         .scaledToFill()
-                        .frame(width: contentW, height: pageH)
+                        .frame(width: contentW, height: fullH)
+                        .offset(y: -cropTop)
+                        .frame(width: contentW, height: pageH, alignment: .top)
                         .clipped()
-                        .frame(width: pixelAligned(screenW))
-                        // 用白底兜住：万一还有 0.5 像素的缝，露出来的是白，看起来还是连着的
-                        .background(Color.white)
+                        // 黑底：万一还剩不到 1 像素的缝，露出来的是黑，白色漫画页上看不出灰线
+                        .background(Color.black)
                 } else {
                     Image(uiImage: shownImage ?? image!)
                         .resizable()
@@ -1513,7 +1570,10 @@ struct ComicPage: View {
         }
         .onAppear {
             // 缓存里有就立刻上屏，别先黑一下再跳
-            if image == nil { image = model.cache[index] }
+            if image == nil {
+                image = model.cache[index]
+                if let img = image { measureTrim(img) }
+            }
             aiImage = model.aiCache[index]
         }
         .onChange(of: model.enhancedTick) { _, _ in
@@ -1531,15 +1591,21 @@ struct ComicPage: View {
         if force {
             let img = await model.retry(index: index)
             await MainActor.run {
-                if let img { image = img; aiImage = model.aiCache[index]; loadError = nil }
-                else if image == nil { loadError = model.pageErrors[index] ?? "读取失败" }
+                if let img {
+                    image = img
+                    measureTrim(img)
+                    aiImage = model.aiCache[index]
+                    loadError = nil
+                } else if image == nil {
+                    loadError = model.pageErrors[index] ?? "读取失败"
+                }
             }
             return
         }
         guard keepOld || image == nil else { return }
         let img = await model.image(at: index)
         await MainActor.run {
-            if let img { image = img }
+            if let img { image = img; measureTrim(img) }
             else if let e = model.pageErrors[index] { loadError = e }
         }
     }
