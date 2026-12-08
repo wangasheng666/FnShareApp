@@ -66,6 +66,29 @@ struct VideoCrawlSheet: View {
 
     private let bg = Color(red: 0.06, green: 0.06, blue: 0.07)
 
+    private static let builtinPresets: [VideoCrawlPreset] = {
+        var p = VideoCrawlPreset()
+        p.name = "AcFan（ksu1）"
+        p.page = "https://ksu1.nwdfys04.work"
+        p.close = ""
+        p.cover = "img.acfan-cover-image[loading=\"eager\"]"
+        p.title = "h1"
+        p.episodes = "nav[aria-label=\"选集\"] a"
+        p.video = "video[data-watch-ssr-video=\"true\"]"
+        p.directHTML = false
+        p.adSite = "https://ksu1.nwdfys04.work"
+        p.ads = [
+            "aside[aria-label=\"赞助广告\"]",
+            "[data-ad-v17-group]",
+            "[data-ad-icon-grid]",
+            "[data-ad-v17-icon-item]",
+            "[data-group-ad-label]",
+            "[data-mascot-position]",
+            "[data-testid=\"age-gate\"]"
+        ].joined(separator: "\n")
+        return [p]
+    }()
+
     var body: some View {
         ZStack {
             bg.ignoresSafeArea()
@@ -92,6 +115,10 @@ struct VideoCrawlSheet: View {
         }
         .onAppear {
             loadPresets()
+            if presets.isEmpty {
+                presets = Self.builtinPresets
+                savePresets()
+            }
             loadAds()
             seedDefaults()
         }

@@ -136,7 +136,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: VideoCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v227 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v228 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("video run 开始")
         say("打开视频页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -195,7 +195,8 @@ final class VideoPageCrawler: NSObject, ObservableObject {
         progress = 0.05
 
         // 4. 封面：固定命名 封面.jpg，跟视频同级
-        if let cs = meta.cover, !cs.isEmpty, let cu = ComicPageCrawler.absURL(cs, base: url) {
+        if let cs = meta.cover, !cs.isEmpty,
+           let cu = ComicPageCrawler.absURL(Self.realImageURL(cs), base: url) {
             say("下载封面…")
             var raw: Data?
             do {
@@ -276,13 +277,18 @@ final class VideoPageCrawler: NSObject, ObservableObject {
                     }
                     say("  分片已下齐，开始转 mp4…")
                     FnCrashTrace.step("第 \(i + 1) 集: 分片下齐, 导出")
-                    try await Self.exportMP4(localPL, to: outURL) { p in
+                    try await Self.exportMP4(localPL, to: outURL, onProgress: { p in
                         Task { @MainActor in
                             let baseP = 0.05 + 0.9 * (Double(i) / Double(max(1, eps.count)))
                             self.progress = baseP + 0.9 * (p / Double(max(1, eps.count)))
                             self.status = "转 mp4 \(Int(p * 100))% · \(epName)"
                         }
-                    }
+                    }, onNote: { note in
+                        Task { @MainActor in
+                            self.status = note
+                            self.say("  \(note)")
+                        }
+                    })
                     FnCrashTrace.step("第 \(i + 1) 集: 导出完成")
                 }
 
@@ -335,6 +341,22 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
     // MARK: 页面解析
 
+    /// 封面地址剥壳：Next.js 的 `/_next/image?url=…`、站点的 `/media-proxy?url=…`
+    /// 都会把真地址塞进 url 参数（有时是两重百分号编码），一层层解出来才拿到原图
+    nonisolated static func realImageURL(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for _ in 0..<4 {
+            guard s.contains("url="), s.contains("_next/image") || s.contains("media-proxy") || s.contains("%3A") || s.contains("%2F") else { break }
+            guard let r = s.range(of: "url=") else { break }
+            var v = String(s[r.upperBound...])
+            if let amp = v.firstIndex(of: "&") { v = String(v[..<amp]) }
+            guard let dec = v.removingPercentEncoding, !dec.isEmpty, dec != s,
+                  dec.hasPrefix("/") || dec.hasPrefix("http") else { break }
+            s = dec
+        }
+        return s
+    }
+
     private struct VideoMeta {
         var title = ""
         var cover: String?
@@ -348,7 +370,14 @@ final class VideoPageCrawler: NSObject, ObservableObject {
           try{var t=document.querySelector(\(jsLit(cfg.title)));if(t){o.title=(t.innerText||t.textContent||'').trim();}}catch(_){}
           if(!o.title){o.title=(document.title||'').trim();}
           try{var c=document.querySelector(\(jsLit(cfg.cover)));
-            if(c){o.cover=c.getAttribute('fn-src')||c.getAttribute('data-src')||c.getAttribute('data-original')||c.getAttribute('src')||c.currentSrc||'';}}catch(_){}
+            if(c){
+              o.cover=c.getAttribute('fn-src')||c.getAttribute('data-src')||c.getAttribute('data-original')||c.getAttribute('src')||c.currentSrc||'';
+              if(!o.cover) o.cover=c.getAttribute('poster')||'';
+            }}catch(_){}
+          // 选择器没命中、或封面元素是 <video> 时，退一步读页面里 video 的 poster
+          if(!o.cover){
+            try{var v=document.querySelector('video[poster]'); if(v){ o.cover=v.getAttribute('poster')||''; }}catch(_){}
+          }
           try{document.querySelectorAll(\(jsLit(cfg.episodes))).forEach(function(e){
               var h=e.getAttribute('href')||'';
               if(h) o.episodes.push({t:(e.innerText||e.textContent||'').trim(),h:e.href||h});
@@ -675,7 +704,10 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
         var keyData: Data?
         if let keyURI, let ku = ComicPageCrawler.absURL(keyURI, base: playlistURL) {
-            keyData = try await fetchBytes(ku, referer: referer)
+            let k = try await fetchBytes(ku, referer: referer)
+            guard k.count >= 16 else { throw VideoCrawlError.message("密钥长度不对（\(k.count) 字节）") }
+            keyData = k.prefix(16)
+            onNote("AES-128 加密：已取到密钥，逐片解密")
         }
 
         var initName: String?
@@ -695,9 +727,15 @@ final class VideoPageCrawler: NSObject, ObservableObject {
             var data = try await fetchBytes(su, referer: referer)
             if let keyData {
                 guard let dec = aes128Decrypt(data, key: keyData, iv: aesIV(keyIV, index: i)) else {
-                    throw VideoCrawlError.message("分片解密失败（第 \(i + 1) 片）")
+                    throw VideoCrawlError.message("分片解密失败（第 \(i + 1) 片）：检查密钥地址是否需要 Referer")
                 }
                 data = dec
+            }
+            if i == 0 {
+                // 验一下：MPEG-TS 每 188 字节一个 0x47 同步字节；解不开就会对不上
+                let ok = data.count > 376 && data[0] == 0x47 && data[188] == 0x47
+                let head = data.prefix(8).map { String(format: "%02x", $0) }.joined()
+                onNote("首片校验：\(ok ? "TS 正常" : "不是 TS")（\(head)）")
             }
             let name = String(format: "seg_%05d.ts", i)
             try data.write(to: work.appendingPathComponent(name))
@@ -724,22 +762,23 @@ final class VideoPageCrawler: NSObject, ObservableObject {
         return localPL
     }
 
+    /// HLS 属性解析：值可能带引号也可能不带（METHOD=AES-128 就是不带的），两种都要认
     nonisolated static func attributeText(_ line: String, name: String) -> String? {
-        let pattern = "\(name)=\"([^\"]*)\""
+        let pattern = "\\b\(name)=(?:\"([^\"]*)\"|([^,\\s]*))"
         guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
         let ns = line as NSString
-        guard let m = re.firstMatch(in: line, options: [], range: NSRange(location: 0, length: ns.length)),
-              m.numberOfRanges > 1 else { return nil }
-        return ns.substring(with: m.range(at: 1))
+        guard let m = re.firstMatch(in: line, options: [], range: NSRange(location: 0, length: ns.length)) else {
+            return nil
+        }
+        for i in 1..<m.numberOfRanges where m.range(at: i).location != NSNotFound {
+            return ns.substring(with: m.range(at: i))
+        }
+        return nil
     }
 
     nonisolated static func attributeInt(_ line: String, name: String) -> Int? {
-        let pattern = "\(name)=([0-9]+)"
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let ns = line as NSString
-        guard let m = re.firstMatch(in: line, options: [], range: NSRange(location: 0, length: ns.length)),
-              m.numberOfRanges > 1 else { return nil }
-        return Int(ns.substring(with: m.range(at: 1)))
+        guard let s = attributeText(line, name: name) else { return nil }
+        return Int(s)
     }
 
     /// HLS 的 AES-128：IV 写在 EXT-X-KEY 里就用它，没写就用分片序号（16 字节大端）
@@ -792,9 +831,23 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
     /// 本地 m3u8 → mp4。先按本地播放列表导；导不出来再把分片拼成 composition 兜底。
     nonisolated static func exportMP4(_ playlist: URL, to out: URL,
-                                      onProgress: @escaping (Double) -> Void) async throws {
+                                      onProgress: @escaping (Double) -> Void,
+                                      onNote: @escaping (String) -> Void = { _ in }) async throws {
         try? FileManager.default.removeItem(at: out)
         var errs: [String] = []
+
+        let dir = playlist.deletingLastPathComponent()
+        let tsList = (try? FileManager.default.contentsOfDirectory(at: dir,
+                                                                  includingPropertiesForKeys: nil))?
+            .filter { $0.pathExtension.lowercased() == "ts" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
+
+        // 先探一下：AVFoundation 认不认这个 .ts（认不出轨道就说明它没有 TS 解复用器）
+        if let f = tsList.first {
+            let tracks = (try? await AVURLAsset(url: f).load(.tracks)) ?? []
+            let kinds = tracks.map { $0.mediaType.rawValue }.joined(separator: ",")
+            onNote("首片可读轨道：\(tracks.count) 条\(kinds.isEmpty ? "" : "（\(kinds)）")")
+        }
 
         do {
             try await exportAsset(AVURLAsset(url: playlist), to: out, onProgress: onProgress)
@@ -804,13 +857,8 @@ final class VideoPageCrawler: NSObject, ObservableObject {
         }
 
         do {
-            let dir = playlist.deletingLastPathComponent()
-            let list = (try? FileManager.default.contentsOfDirectory(at: dir,
-                                                                     includingPropertiesForKeys: nil))?
-                .filter { $0.pathExtension.lowercased() == "ts" }
-                .sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
-            guard !list.isEmpty else { throw VideoCrawlError.message("本地没有分片文件") }
-            let comp = try await makeComposition(list)
+            guard !tsList.isEmpty else { throw VideoCrawlError.message("本地没有分片文件") }
+            let comp = try await makeComposition(tsList)
             try await exportAsset(comp, to: out, onProgress: onProgress)
             return
         } catch {
