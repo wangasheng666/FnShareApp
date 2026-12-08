@@ -6,24 +6,6 @@ import WebKit
 /// 并内置一层「净化」：去掉浮在页面上的广告层，拦掉滑动/误触时被脚本强行带去的外站跳转
 final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDelegate {
 
-    struct Tab: Identifiable {
-        let id = UUID()
-        var url: String = ""
-        var title: String = "新标签"
-
-        /// 标签上的文字：有网页标题就用标题，没有就退成网址 / 新标签
-        var label: String {
-            if !title.isEmpty { return title }
-            if !url.isEmpty { return url }
-            return "新标签"
-        }
-    }
-
-    private struct SavedTab: Codable {
-        var url: String
-        var title: String
-    }
-
     /// 网页身份：有些站只对「手机」给内容，平板上默认按桌面 UA 请求会白屏 / 403
     enum UA: String, CaseIterable {
         case iphone, ipad, desktop
@@ -46,13 +28,9 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         }
     }
 
-    private static let tabsKey = "fn.crawl.browser.tabs"
-    private static let selKey = "fn.crawl.browser.selected"
     private static let filterKey = "fn.crawl.browser.filter"
     private static let uaKey = "fn.crawl.browser.ua"
 
-    @Published var tabs: [Tab] = [Tab()]
-    @Published var selected: UUID = UUID()
     @Published var address: String = ""
     @Published var current: String = ""
     @Published var loading = false
@@ -101,110 +79,27 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         if let raw = UserDefaults.standard.object(forKey: Self.filterKey) as? Bool {
             filterEnabled = raw
         }
-        restoreTabs()
     }
 
     deinit { obs?.invalidate() }
 
-    // MARK: 标签（会存下来，下次点开还在）
-
-    private func restoreTabs() {
-        guard let d = UserDefaults.standard.data(forKey: Self.tabsKey),
-              let arr = try? JSONDecoder().decode([SavedTab].self, from: d),
-              !arr.isEmpty else {
-            selected = tabs[0].id
-            return
-        }
-        tabs = arr.map { Tab(url: $0.url, title: $0.title) }
-        let idx = UserDefaults.standard.integer(forKey: Self.selKey)
-        let i = (idx >= 0 && idx < tabs.count) ? idx : 0
-        selected = tabs[i].id
-    }
-
-    func saveTabs() {
-        let arr = tabs.map { SavedTab(url: $0.url, title: $0.title) }
-        if let d = try? JSONEncoder().encode(arr) {
-            UserDefaults.standard.set(d, forKey: Self.tabsKey)
-        }
-        let idx = tabs.firstIndex(where: { $0.id == selected }) ?? 0
-        UserDefaults.standard.set(idx, forKey: Self.selKey)
-    }
-
-    var selectedTab: Tab? {
-        tabs.first(where: { $0.id == selected })
-    }
-
-    /// 打开全屏时：优先回到上次看的那一页；没有再用面板里已有的网址
-    func openOnAppear(_ start: String) {
-        if let t = selectedTab, !t.url.isEmpty {
-            load(t.url, reuseTab: t.id)
-        } else if !start.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            load(start, reuseTab: tabs[0].id)
-        }
-    }
-
-    func addTab() {
-        let t = Tab()
-        tabs.append(t)
-        selected = t.id
-        address = ""
-        current = ""
-        note = ""
-        web.load(URLRequest(url: URL(string: "about:blank")!))
-        saveTabs()
-    }
-
-    func closeTab(_ id: UUID) {
-        guard tabs.count > 1 else { return }
-        let idx = tabs.firstIndex(where: { $0.id == id }) ?? 0
-        tabs.removeAll { $0.id == id }
-        let ni = min(idx, tabs.count - 1)
-        selected = tabs[ni].id
-        let u = tabs[ni].url
-        if u.isEmpty {
-            address = ""
-            current = ""
-            web.load(URLRequest(url: URL(string: "about:blank")!))
-        } else {
-            load(u)
-        }
-        saveTabs()
-    }
-
-    func select(_ id: UUID) {
-        guard id != selected else { return }
-        selected = id
-        saveTabs()
-        if let t = tabs.first(where: { $0.id == id }) {
-            if t.url.isEmpty {
-                address = ""
-                current = ""
-                note = ""
-                web.load(URLRequest(url: URL(string: "about:blank")!))
-            } else {
-                load(t.url)
-            }
-        }
-    }
-
     // MARK: 打开网址
 
-    /// 地址栏「打开」：当前标签是空的就填进去，否则开一个新标签（这样能留着上一个网站）
+    /// 打开全屏时：只看这个预设自己的网站，地址空着就什么都不做
+    func openOnAppear(_ start: String) {
+        let s = start.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return }
+        load(s)
+    }
+
+    /// 地址栏「打开」：永远在当前页里打开（不再开新标签，一个预设对应一个网站）
     func openFromBar() {
         let raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return }
-        if let t = selectedTab, t.url.isEmpty {
-            load(normalize(raw), reuseTab: t.id)
-        } else {
-            let s = normalize(raw)
-            let t = Tab(url: s, title: hostOf(s))
-            tabs.append(t)
-            selected = t.id
-            load(s)
-        }
+        load(raw)
     }
 
-    func load(_ raw: String, reuseTab: UUID? = nil) {
+    func load(_ raw: String) {
         let s = normalize(raw)
         guard let url = URL(string: s) else { return }
         httpRetried = false
@@ -213,16 +108,6 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         address = s
         loading = true
         selfLoadTarget = s
-        if let id = reuseTab, let i = tabs.firstIndex(where: { $0.id == id }) {
-            tabs[i].url = s
-            tabs[i].title = "加载中…"
-        } else if let i = tabs.firstIndex(where: { $0.id == selected }) {
-            if tabs[i].url.isEmpty {
-                tabs[i].url = s
-                tabs[i].title = "加载中…"
-            }
-        }
-        saveTabs()
         web.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 25))
     }
 
@@ -256,12 +141,6 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         current = u
         address = u
         canGoBack = web.canGoBack
-        if let i = tabs.firstIndex(where: { $0.id == selected }) {
-            tabs[i].url = u
-            let t = web.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            tabs[i].title = t.isEmpty ? (web.url?.host ?? "未命名") : t
-        }
-        saveTabs()
     }
 
     // MARK: 净化
@@ -287,8 +166,8 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         uaKind = k
         UserDefaults.standard.set(k.rawValue, forKey: Self.uaKey)
         web.customUserAgent = k.value
-        if let t = selectedTab, !t.url.isEmpty {
-            load(t.url, reuseTab: t.id)
+        if !current.isEmpty {
+            load(current)
         }
     }
 
@@ -613,7 +492,6 @@ struct CrawlLinkBrowser: View {
             Color(red: 0.06, green: 0.06, blue: 0.07).ignoresSafeArea()
             VStack(spacing: 0) {
                 topBar
-                tabBar
                 if m.loading {
                     ProgressView(value: max(m.progress, 0.1))
                         .tint(.green)
@@ -783,52 +661,6 @@ struct CrawlLinkBrowser: View {
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .padding(.bottom, 8)
-        .background(bar)
-    }
-
-    private var tabBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 7) {
-                ForEach(m.tabs) { t in
-                    HStack(spacing: 5) {
-                        Button {
-                            m.select(t.id)
-                        } label: {
-                            Text(t.label)
-                                .font(.system(size: 11, weight: t.id == m.selected ? .semibold : .regular))
-                                .foregroundStyle(.white.opacity(t.id == m.selected ? 1 : 0.6))
-                                .lineLimit(1)
-                                .frame(maxWidth: 120)
-                        }
-                        if t.id == m.selected && m.tabs.count > 1 {
-                            Button {
-                                m.closeTab(t.id)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(.white.opacity(0.6))
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(t.id == m.selected ? Color.white.opacity(0.16) : Color.white.opacity(0.05))
-                    .clipShape(Capsule())
-                }
-                Button {
-                    m.addTab()
-                    addrFocused = true
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .padding(.horizontal, 9).padding(.vertical, 6)
-                        .background(Color.white.opacity(0.10))
-                        .clipShape(Capsule())
-                }
-            }
-            .padding(.horizontal, 12)
-        }
-        .padding(.vertical, 7)
         .background(bar)
     }
 

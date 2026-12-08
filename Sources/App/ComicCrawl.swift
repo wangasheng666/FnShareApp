@@ -99,7 +99,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: ComicCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v223 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v224 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("run 开始")
         say(cfg.directHTML ? "打开详情页…（直接 HTML 直读）" : "打开详情页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -1404,11 +1404,15 @@ struct CrawlPreset: Codable, Identifiable, Hashable {
     var image: String = ""
     /// true = 跳过 WKWebView 导航，直接用 URLSession 抓 HTML 灌进网页容器（快，但只对服务端直出 HTML 的站有效）
     var directHTML: Bool = false
+    /// 广告定位所属的网站（「添加链接」打开的就是这个地址）
+    var adSite: String = ""
+    /// 这个网站的广告定位代码，一条一行
+    var ads: String = ""
 
     init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, page, close, cover, title, chapter, image, directHTML
+        case id, name, page, close, cover, title, chapter, image, directHTML, adSite, ads
     }
 
     init(from decoder: Decoder) throws {
@@ -1423,6 +1427,9 @@ struct CrawlPreset: Codable, Identifiable, Hashable {
         image = (try? c.decodeIfPresent(String.self, forKey: .image)) ?? ""
         // 老版本存的预设没有这个字段，解不出来就给 false，别让整组预设解码失败
         directHTML = (try? c.decodeIfPresent(Bool.self, forKey: .directHTML)) ?? false
+        // 同理：老预设没有广告定位，解不出来就留空
+        adSite = (try? c.decodeIfPresent(String.self, forKey: .adSite)) ?? ""
+        ads = (try? c.decodeIfPresent(String.self, forKey: .ads)) ?? ""
     }
 }
 
@@ -1471,6 +1478,8 @@ struct ComicCrawlSheet: View {
     /// 广告定位：每条一个 CSS 选择器，命中就屏蔽（会带进「添加链接」打开的网页）
     @State private var ads: [CrawlAdField] = []
     @AppStorage("fn.crawl.ads") private var adsRaw = ""
+    /// 这组广告定位属于哪个网站：点子「添加链接」打开的就是它
+    @AppStorage("fn.crawl.adsite") private var adSite = ""
 
     private let bg = Color(red: 0.06, green: 0.06, blue: 0.07)
 
@@ -1528,7 +1537,7 @@ struct ComicCrawlSheet: View {
         .onChange(of: adsKey) { saveAds() }
         .sheet(isPresented: $showPresets, onDismiss: { savePresets() }) { presetManager }
         .fullScreenCover(isPresented: $showBrowser) {
-            CrawlLinkBrowser(startURL: page,
+            CrawlLinkBrowser(startURL: browserStartURL,
                              adSelectors: ads.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
                                              .filter { !$0.isEmpty }) { url in
                 page = url
@@ -1602,6 +1611,10 @@ struct ComicCrawlSheet: View {
                                 .font(.system(size: 15, weight: .semibold))
                             Text(p.page)
                                 .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Text(adSummary(p))
+                                .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                             HStack(spacing: 10) {
@@ -1696,11 +1709,27 @@ struct ComicCrawlSheet: View {
         chapterSel = p.chapter
         imageSel = p.image
         directHTML = p.directHTML
+        // 每个站点的广告定位都不一样，套用预设就整组换掉（老预设没有这一块就不动）
+        adSite = p.adSite
+        if !p.ads.isEmpty {
+            adsRaw = p.ads
+            ads = p.ads.split(separator: "\n", omittingEmptySubsequences: false)
+                .map { CrawlAdField(text: String($0)) }
+        }
     }
 
     private func suggestedName() -> String {
         if let host = URL(string: page)?.host, !host.isEmpty { return host }
         return "预设 \(presets.count + 1)"
+    }
+
+    /// 预设列表里那行小字：这个预设是哪家的网站、带了几条广告定位
+    private func adSummary(_ p: CrawlPreset) -> String {
+        let n = p.ads.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }.count
+        if p.adSite.isEmpty && n == 0 { return "广告定位：-（老预设没存）" }
+        return "广告站 \(p.adSite.isEmpty ? "-" : p.adSite) · \(n) 条定位"
     }
 
     private func saveCurrentAsPreset() {
@@ -1714,6 +1743,11 @@ struct ComicCrawlSheet: View {
         p.chapter = chapterSel
         p.image = imageSel
         p.directHTML = directHTML
+        // 连广告定位一起存：每个网站的广告块都不一样，换站点要整组换
+        p.adSite = adSite
+        p.ads = ads.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                   .filter { !$0.isEmpty }
+                   .joined(separator: "\n")
         presets.append(p)
         savePresets()
     }
@@ -1795,6 +1829,7 @@ struct ComicCrawlSheet: View {
     private var adsField: some View {
         VStack(alignment: .leading, spacing: 8) {
             adsHeader
+            adSiteRow
             ForEach($ads) { $f in
                 adRow($f)
             }
@@ -1805,12 +1840,40 @@ struct ComicCrawlSheet: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
+    /// 「添加链接」打开的地址：优先用广告定位里这个网站，没填才退回漫画网页网址
+    private var browserStartURL: String {
+        let s = adSite.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? page : s
+    }
+
+    /// 这组广告定位属于哪个网站：下面的代码只用来屏蔽这个网站的广告
+    private var adSiteRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("网站网址（下面这些定位代码都属于这个网站）")
+                .font(.system(size: 11))
+                .foregroundStyle(.white.opacity(0.5))
+            TextField("", text: $adSite,
+                      prompt: Text("例如 https://www.symh14.sbs").foregroundColor(.white.opacity(0.28)))
+                .font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(.white)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .padding(10)
+                .background(Color.white.opacity(0.07))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            Text("点「添加链接」就直接打开这个网址，不需要另外输地址")
+                .font(.system(size: 10))
+                .foregroundStyle(.white.opacity(0.38))
+        }
+    }
+
     private var adsHeader: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text("广告定位（可加多条）")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.9))
-            Text("填要屏蔽那一块的定位代码，例如 .float-wrap、#adBox、div[class*=pop]。只屏蔽命中的元素，不会误伤导航条。")
+            Text("先填这个网站，再填要屏蔽那一块的定位代码，例如 .float-wrap、#adBox、div[class*=pop]。只屏蔽命中的元素，不会误伤导航条。")
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.45))
                 .fixedSize(horizontal: false, vertical: true)
