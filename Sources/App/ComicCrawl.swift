@@ -96,6 +96,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: ComicCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
+        say("v206 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         say(cfg.directHTML ? "打开详情页…（直接 HTML 直读）" : "打开详情页…")
         try await loadPage(url, direct: cfg.directHTML)
 
@@ -158,11 +159,14 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         say("共 \(sorted.count) 章")
 
         // 3. 本地只留一个「边下边写」的 zip：图片不再散落成文件，下载完直接进包
+        say("准备本地包…")
         let base = localBase(title: rawTitle)
         let zipURL = base.appendingPathComponent("\(rawTitle).zip")
+        say("包路径：\(zipURL.path)")
         let zip = try FnZipWriter.openOrCreate(at: zipURL)
+        say("包已就绪：\(zip.count) 个条目，正文 \(byteText(Int(zip.dataEnd)))")
         if zip.count > 0 {
-            say("续抓：本地已有包，已含 \(zip.count) 个条目（\(byteText(Int(zip.dataEnd)))），只补缺的")
+            say("续抓：本地已有包，只补缺的")
         }
 
         // 4. 封面：先下载，名字用（清洗过的）标题，然后立刻传到 NAS 当前目录/图片/ 并马上提示成功
@@ -179,7 +183,9 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                 if zip.contains(coverName) {
                     say("封面已在包里，跳过：\(coverName)")
                 } else if (try? zip.append(name: coverName, data: d)) == true {
-                    try? zip.seal()
+                    say("封面已写进包，正在封口…")
+                    do { try zip.seal(); say("封面封口完成") }
+                    catch { say("封面封口失败：\(errText(error))") }
                 } else {
                     say("封面写进 ZIP 失败，继续抓正文")
                 }
