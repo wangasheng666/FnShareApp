@@ -136,7 +136,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: VideoCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v230 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v231 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("video run 开始")
         say("打开视频页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -195,18 +195,41 @@ final class VideoPageCrawler: NSObject, ObservableObject {
         progress = 0.05
 
         // 4. 封面：固定命名 封面.jpg，跟视频同级
-        if let cs = meta.cover, !cs.isEmpty,
-           let rawCU = ComicPageCrawler.absURL(Self.realImageURL(cs), base: url) {
-            // 页面是 http:// 打开的时候，相对地址的 poster 会被拼成 http://，ATS 直接拒载
-            let cu = Self.secureURL(rawCU)
-            say("下载封面…（\(cu.host ?? "")）")
+        if let cs = meta.cover, !cs.isEmpty {
+            // 候选顺序：①剥壳后的原图直连 ②页面原样的同源代理地址（有些站只认自己的 media-proxy）
+            var cands: [URL] = []
+            if let u = ComicPageCrawler.absURL(Self.realImageURL(cs), base: url) {
+                cands.append(Self.secureURL(u))
+            }
+            if let u = ComicPageCrawler.absURL(cs, base: url) {
+                let s = Self.secureURL(u)
+                if !cands.contains(where: { $0.absoluteString == s.absoluteString }) { cands.append(s) }
+            }
+            let cu = cands.first ?? url
+            say("下载封面…（\(cands.map { $0.host ?? "?" }.joined(separator: " / "))）")
             var raw: Data?
-            do {
-                let d = try await ComicPageCrawler.fetchData(cu, referer: url.absoluteString)
-                if ComicPageCrawler.looksLikeImage(d) { raw = d }
-            } catch {
-                say("封面直连失败（\(error.localizedDescription)），走网页取图")
-                if let d = try? await fetchViaWeb(cu), ComicPageCrawler.looksLikeImage(d) { raw = d }
+            for cand in cands {
+                do {
+                    let d = try await ComicPageCrawler.fetchData(cand, referer: url.absoluteString)
+                    if ComicPageCrawler.looksLikeImage(d) {
+                        raw = d
+                        say("  封面来源：\(cand.absoluteString)")
+                        break
+                    }
+                    say("  封面不是图片：\(cand.absoluteString)（\(d.count) B，头 \(d.prefix(4).map { String(format: "%02x", $0) }.joined())）")
+                } catch {
+                    say("  封面直连失败：\(cand.absoluteString) → \(error.localizedDescription)")
+                }
+            }
+            if raw == nil, !cands.isEmpty {
+                say("  改在网页里取图…")
+                for cand in cands {
+                    if let d = try? await fetchViaWeb(cand), ComicPageCrawler.looksLikeImage(d) {
+                        raw = d
+                        say("  网页内取图成功：\(cand.absoluteString)")
+                        break
+                    }
+                }
             }
             if let r = raw {
                 var jpg = r
@@ -1044,4 +1067,5 @@ extension VideoPageCrawler: WKNavigationDelegate {
         finishLoad(error)
     }
 }
+
 
