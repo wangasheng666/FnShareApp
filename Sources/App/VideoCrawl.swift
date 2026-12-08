@@ -136,7 +136,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: VideoCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v228 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v229 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("video run 开始")
         say("打开视频页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -273,7 +273,10 @@ final class VideoPageCrawler: NSObject, ObservableObject {
                     say("  下载 m3u8 与分片…")
                     FnCrashTrace.step("第 \(i + 1) 集: 拉 m3u8 与分片")
                     let localPL = try await Self.downloadHLS(vu, referer: ep.1.absoluteString, work: work) { note in
-                        Task { @MainActor in self.status = note }
+                        Task { @MainActor in
+                            self.status = note
+                            self.say("  \(note)")
+                        }
                     }
                     say("  分片已下齐，开始转 mp4…")
                     FnCrashTrace.step("第 \(i + 1) 集: 分片下齐, 导出")
@@ -740,7 +743,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
             let name = String(format: "seg_%05d.ts", i)
             try data.write(to: work.appendingPathComponent(name))
             totalBytes += data.count
-            if i % 5 == 0 || i == segs.count - 1 {
+            if i % 15 == 0 || i == segs.count - 1 {
                 onNote("下载分片 \(i + 1)/\(segs.count)（\(totalBytes / 1024) KB）")
             }
         }
@@ -842,27 +845,41 @@ final class VideoPageCrawler: NSObject, ObservableObject {
             .filter { $0.pathExtension.lowercased() == "ts" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
 
-        // 先探一下：AVFoundation 认不认这个 .ts（认不出轨道就说明它没有 TS 解复用器）
+        // 先探一下：AVFoundation 认不认这个 .ts。iOS 没有 TS 解复用器，读出来是 0 条轨道，
+        // 这时别再浪费时间去试导出，直接走自己拆 TS 的路。
+        var avCanRead = true
         if let f = tsList.first {
             let tracks = (try? await AVURLAsset(url: f).load(.tracks)) ?? []
             let kinds = tracks.map { $0.mediaType.rawValue }.joined(separator: ",")
             onNote("首片可读轨道：\(tracks.count) 条\(kinds.isEmpty ? "" : "（\(kinds)）")")
+            avCanRead = !tracks.isEmpty
         }
 
-        do {
-            try await exportAsset(AVURLAsset(url: playlist), to: out, onProgress: onProgress)
-            return
-        } catch {
-            errs.append("本地 m3u8：\(error.localizedDescription)")
+        if avCanRead {
+            do {
+                try await exportAsset(AVURLAsset(url: playlist), to: out, onProgress: onProgress)
+                return
+            } catch {
+                errs.append("本地 m3u8：\(error.localizedDescription)")
+            }
+
+            do {
+                guard !tsList.isEmpty else { throw VideoCrawlError.message("本地没有分片文件") }
+                let comp = try await makeComposition(tsList)
+                try await exportAsset(comp, to: out, onProgress: onProgress)
+                return
+            } catch {
+                errs.append("分片拼接：\(error.localizedDescription)")
+            }
         }
 
+        // 自己拆 TS 再封 mp4（H.264/AAC 直通，不重编码）
         do {
             guard !tsList.isEmpty else { throw VideoCrawlError.message("本地没有分片文件") }
-            let comp = try await makeComposition(tsList)
-            try await exportAsset(comp, to: out, onProgress: onProgress)
+            try await TSMuxer.convert(segments: tsList, to: out, onProgress: onProgress, onNote: onNote)
             return
         } catch {
-            errs.append("分片拼接：\(error.localizedDescription)")
+            errs.append("自建封装：\(error.localizedDescription)")
         }
         throw VideoCrawlError.message("转 mp4 失败：\(errs.joined(separator: "；"))")
     }
