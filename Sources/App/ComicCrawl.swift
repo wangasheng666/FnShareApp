@@ -12,6 +12,7 @@ struct ComicCrawlConfig {
     var title = ""      // 标题
     var chapter = ""    // 章节列表
     var image = ""      // 章节里的图片区块
+    var directHTML = false  // 直接 HTML 直读（跳过网页导航）
 }
 
 private enum CrawlError: LocalizedError {
@@ -94,8 +95,8 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: ComicCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("打开详情页…")
-        try await loadPage(url)
+        say(cfg.directHTML ? "打开详情页…（直接 HTML 直读）" : "打开详情页…")
+        try await loadPage(url, direct: cfg.directHTML)
 
         // 1. 关弹窗（没有就跳过）
         let closeSel = cfg.close.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -225,7 +226,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             let chapterName = ch.0.isEmpty ? "第\(ci + 1)話" : ch.0
             say("[\(ci + 1)/\(sorted.count)] \(chapterName)")
             do {
-                try await loadPage(ch.1)
+                try await loadPage(ch.1, direct: cfg.directHTML)
             } catch {
                 say("  章节页打不开：\(error.localizedDescription)")
                 badCount += 1
@@ -434,7 +435,19 @@ final class ComicPageCrawler: NSObject, ObservableObject {
     /// 打开网页：先正常导航（脚本型站点最完整）；导航失败/超时就退回「直接抓 HTML 再灌进网页容器」。
     /// 很多韩漫站对 App 内的 WKWebView 导航会卡在挑战页或重定向，但它的正文 HTML 是服务端直出的，
     /// 用 URLSession 抓一份、loadHTMLString 灌进去，querySelector 一样能用。
-    private func loadPage(_ url: URL) async throws {
+    private func loadPage(_ url: URL, direct: Bool = false) async throws {
+        // 预设里开了「直接 HTML 直读」就直接抓 HTML，不再白等导航超时
+        if direct {
+            say("  直接 HTML 直读（已开启）")
+            do {
+                let html = try await Self.fetchHTML(url)
+                try await loadHTML(html, base: url)
+                say("  已用 HTML 直读方式打开")
+                return
+            } catch {
+                say("  HTML 直读没成功（\(error.localizedDescription)），改走网页导航")
+            }
+        }
         do {
             try await navigate(url)
             // 页面确实有内容才继续
@@ -862,6 +875,28 @@ struct CrawlPreset: Codable, Identifiable, Hashable {
     var title: String = ""
     var chapter: String = ""
     var image: String = ""
+    /// true = 跳过 WKWebView 导航，直接用 URLSession 抓 HTML 灌进网页容器（快，但只对服务端直出 HTML 的站有效）
+    var directHTML: Bool = false
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, page, close, cover, title, chapter, image, directHTML
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
+        name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? ""
+        page = (try? c.decodeIfPresent(String.self, forKey: .page)) ?? ""
+        close = (try? c.decodeIfPresent(String.self, forKey: .close)) ?? ""
+        cover = (try? c.decodeIfPresent(String.self, forKey: .cover)) ?? ""
+        title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        chapter = (try? c.decodeIfPresent(String.self, forKey: .chapter)) ?? ""
+        image = (try? c.decodeIfPresent(String.self, forKey: .image)) ?? ""
+        // 老版本存的预设没有这个字段，解不出来就给 false，别让整组预设解码失败
+        directHTML = (try? c.decodeIfPresent(Bool.self, forKey: .directHTML)) ?? false
+    }
 }
 
 struct ComicCrawlSheet: View {
@@ -877,6 +912,8 @@ struct ComicCrawlSheet: View {
     @AppStorage("fn.crawl.title") private var titleSel = ""
     @AppStorage("fn.crawl.chapter") private var chapterSel = ""
     @AppStorage("fn.crawl.image") private var imageSel = ""
+    @AppStorage("fn.crawl.directHTML") private var directHTML = false
+    @AppStorage("fn.crawl.directMigrated") private var directMigrated = false
     @AppStorage("fn.crawl.presets") private var presetsData = ""
 
     @State private var presets: [CrawlPreset] = []
@@ -900,6 +937,8 @@ struct ComicCrawlSheet: View {
                         field("标题", text: $titleSel, hint: "指向书名，例如 .sub_r h1")
                         field("章节列表", text: $chapterSel, hint: "每条章节的链接，例如 #mh-chapter-list-ol-0 li a")
                         field("漫画图片区块", text: $imageSel, hint: "章节页里的图片，例如 .img-wrap img")
+
+                        directHTMLRow
 
                         if crawler.running {
                             ProgressView(value: crawler.progress)
@@ -1006,10 +1045,14 @@ struct ComicCrawlSheet: View {
                                 Text(p.cover.isEmpty ? "封面 -" : "封面 \(p.cover)")
                                 Text(p.chapter.isEmpty ? "章节 -" : "章节 \(p.chapter)")
                                 Text(p.image.isEmpty ? "图片 -" : "图片 \(p.image)")
+                                Text(p.directHTML ? "直读 ON" : "直读 OFF")
                             }
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            Toggle("直接 HTML 直读", isOn: $p.directHTML)
+                                .font(.system(size: 12))
+                                .tint(Color(red: 0.18, green: 0.62, blue: 0.35))
                         }
                         .padding(.vertical, 4)
                         .swipeActions(edge: .trailing) {
@@ -1055,6 +1098,24 @@ struct ComicCrawlSheet: View {
         guard let d = presetsData.data(using: .utf8),
               let list = try? JSONDecoder().decode([CrawlPreset].self, from: d) else { return }
         presets = list
+        // 一次性迁移：老版本存的「鸟鸟漫画」预设没有这个字段，默认给打开，省得再点一次
+        if !directMigrated {
+            var changed = false
+            for i in presets.indices {
+                let host = (URL(string: presets[i].page)?.host ?? "").lowercased()
+                if host.contains("nnhm") && !presets[i].directHTML {
+                    presets[i].directHTML = true
+                    changed = true
+                }
+            }
+            if changed { savePresets() }
+            // 当前输入框如果是这个站（或还空着、预设里就是这个站），主开关也一并打开
+            let nowHost = (URL(string: page)?.host ?? "").lowercased()
+            if page.isEmpty || nowHost.contains("nnhm") {
+                if presets.contains(where: { $0.directHTML }) { directHTML = true }
+            }
+            directMigrated = true
+        }
     }
 
     private func savePresets() {
@@ -1071,6 +1132,7 @@ struct ComicCrawlSheet: View {
         titleSel = p.title
         chapterSel = p.chapter
         imageSel = p.image
+        directHTML = p.directHTML
     }
 
     private func suggestedName() -> String {
@@ -1088,6 +1150,7 @@ struct ComicCrawlSheet: View {
         p.title = titleSel
         p.chapter = chapterSel
         p.image = imageSel
+        p.directHTML = directHTML
         presets.append(p)
         savePresets()
     }
@@ -1120,6 +1183,27 @@ struct ComicCrawlSheet: View {
         .background(Color.white.opacity(0.04))
     }
 
+    /// 「直接 HTML 直读」开关：按站点存进预设，套用预设就跟着变
+    private var directHTMLRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: $directHTML) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("直接 HTML 直读（跳过网页导航）")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                    Text(directHTML ? "每一页都直接抓 HTML，不再等 https/http 超时（适合证书不全、正文直出的站）"
+                                    : "先走网页导航，加载不出来才退回 HTML 直读（最通用）")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.45))
+                }
+            }
+            .tint(Color(red: 0.18, green: 0.62, blue: 0.35))
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
     private func field(_ label: String, text: Binding<String>, hint: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(label)
@@ -1141,7 +1225,8 @@ struct ComicCrawlSheet: View {
         HStack(spacing: 12) {
             Button {
                 crawler.start(cfg: ComicCrawlConfig(page: page, close: closeSel, cover: coverSel,
-                                                    title: titleSel, chapter: chapterSel, image: imageSel),
+                                                    title: titleSel, chapter: chapterSel, image: imageSel,
+                                                    directHTML: directHTML),
                               server: server, password: password, folder: folder,
                               onFinish: {})
             } label: {
