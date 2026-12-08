@@ -99,7 +99,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: ComicCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v213 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v214 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("run 开始")
         say(cfg.directHTML ? "打开详情页…（直接 HTML 直读）" : "打开详情页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -236,11 +236,15 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                     var coverDone = false
                     // 封面不大，直接用内存字节写 SMB，不依赖本地文件句柄（FileHandle 在文件缺失时会报 POSIX 2）
                     if await SMBStore.shared.ensureFolder(server: server, password: password, path: picFolder) {
+                        say("图片/ 目录已就绪：\(picFolder)")
                         do {
                             try await SMBStore.shared.writeOverwrite(server: server, password: password,
                                                                      data: d,
                                                                      to: picFolder + "/" + coverName)
                             coverDone = true
+                            // 封面同时镜像到手机 备份/ 里：本地能秒开，也能在「文件」App 里看到
+                            _ = CoverStore.shared.save(d, share: server.share,
+                                                       path: picFolder + "/" + coverName)
                             say("✅ 封面已保存：图片/\(coverName)")
                             finishedNote = "封面已保存：当前目录/图片/\(coverName)"
                         } catch {
@@ -255,6 +259,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                             try await SMBStore.shared.writeOverwrite(server: server, password: password,
                                                                      data: d,
                                                                      to: folder + "/" + coverName)
+                            _ = CoverStore.shared.save(d, share: server.share, path: folder + "/" + coverName)
                             say("✅ 封面已保存：当前目录/\(coverName)")
                             finishedNote = "封面已保存：当前目录/\(coverName)"
                         } catch {
@@ -1756,6 +1761,7 @@ enum FnCrashTrace {
         lock.unlock()
     }
 }
+
 
 
 

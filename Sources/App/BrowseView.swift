@@ -1453,6 +1453,12 @@ struct BrowseView: View {
         do {
             let list = try await SMBStore.shared.list(server: server, password: pwd, path: currentPath)
             all = FnUtils.sorted(list, key: sortKey, ascending: ascending)
+            // 顺手把这一层的文件夹在手机备份镜像里补出来：
+            // 在 NAS（电脑端 / 别的设备）新建的空文件夹，进这一路径就能在 备份/ 里看到
+            CoverStore.shared.ensureFolder(share: server.share, path: currentPath)
+            for it in all where it.isDirectory {
+                CoverStore.shared.ensureFolder(share: server.share, path: it.path)
+            }
             // 从子文件夹退回来：先算出那个文件夹在第几页，切过去再高亮，绝不跳回第一页
             if keepFocusPage, let p = pendingFocus,
                let idx = all.firstIndex(where: { $0.path == p }) {
