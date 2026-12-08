@@ -62,6 +62,8 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
                                       injectionTime: .atDocumentStart,
                                       forMainFrameOnly: true)
         cfg.userContentController.addUserScript(userScript)
+        // 恶意广告/跳转域名在资源层直接掐断（底部广告图、下发脚本、WebSocket 通道都走这条）
+        FnAdBlock.attach(to: cfg)
         web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 780), configuration: cfg)
         super.init()
         web.navigationDelegate = self
@@ -392,6 +394,47 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         }, true);
       } catch(e){}
 
+      // 这个站的第二种劫持：在 document 上绑 touchend，判据只有「手指在屏幕底部那条带子里抬起」，
+      // 跟点到什么完全无关，隐藏元素也没用。检测到这类痕迹后，就在 window 的捕获阶段先把它截住：
+      // 只 stopPropagation（不 preventDefault），页面自己挂在 document 上的 touchend 收不到，
+      // 但正常的点击/跳转照样生效。
+      var bottomGuard = false;
+
+      function detectTrap(){
+        try {
+          if (document.getElementById('elnujhul_style_id')) { return true; }
+          var scs = document.getElementsByTagName('script');
+          for (var i = 0; i < scs.length; i++) {
+            var src = scs[i].src || '';
+            if (/1196|vlpiihp|98lkupf|wrknt51|jug6dpc|tqpii63|elnujhul/i.test(src)) { return true; }
+          }
+          var dv = document.body ? document.body.getElementsByTagName('div') : [];
+          for (var j = 0; j < dv.length && j < 400; j++) {
+            var dcs = window.getComputedStyle(dv[j]);
+            if (!dcs || dcs.position !== 'fixed') { continue; }
+            var op = parseFloat(dcs.opacity);
+            if (!isNaN(op) && op <= 0.05 && (dv[j].textContent || '').trim().length === 0) { return true; }
+          }
+        } catch(e){}
+        return false;
+      }
+
+      try {
+        window.addEventListener('touchend', function(e){
+          try {
+            if (!bottomGuard) { return; }
+            var t = (e.changedTouches && e.changedTouches.length) ? e.changedTouches[0] : null;
+            if (!t) { return; }
+            // 与站点脚本完全同一套判定：底部 204*(屏宽/620) 像素那条带子
+            var band = 204 * (window.innerWidth / 620);
+            if (t.clientY > window.innerHeight - band) {
+              e.stopPropagation();
+              window.__fnAdTapAt = Date.now();
+            }
+          } catch(err){}
+        }, true);
+      } catch(e){}
+
       var ADKEY = /(^|[-_ ])(ad|ads|adv|advert|gg|float|pop|popup|guanggao|banner|sponsor|tuiguang|mask|overlay|dialog|notice)([-_ ]|$)/i;
 
       function hide(el){
@@ -435,6 +478,23 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
           var z = parseInt(cs.zIndex, 10);
           if (!isNaN(z) && z >= 1000) { hide(el); continue; }
         }
+        // 没有类名的透明触摸陷阱（第二种劫持用 insertAdjacentHTML 塞的，选不到只能按特征认）：
+        // 只看「fixed + 几乎全透明 + 没有任何文字」，不看面积、不看命名，导航条不会中招
+        var divs = document.body ? document.body.querySelectorAll('div') : [];
+        for (var k = 0; k < divs.length; k++) {
+          var dv = divs[k];
+          if (dv.getAttribute && dv.getAttribute('data-fn-killed')) { continue; }
+          var dcs = window.getComputedStyle(dv);
+          if (!dcs || dcs.position !== 'fixed') { continue; }
+          var dop = parseFloat(dcs.opacity);
+          if (isNaN(dop) || dop > 0.05) { continue; }
+          if ((dv.textContent || '').trim().length > 0) { continue; }
+          hide(dv);
+        }
+        // 这个站还塞了一条 style 给底部硬留 100px 广告位，一起拆掉
+        var pad = document.getElementById('elnujhul_style_id');
+        if (pad && pad.parentNode) { pad.parentNode.removeChild(pad); }
+        bottomGuard = detectTrap();
         var as = document.querySelectorAll('a[target]');
         for (var j = 0; j < as.length; j++) {
           var tg = (as[j].getAttribute('target') || '').toLowerCase();
