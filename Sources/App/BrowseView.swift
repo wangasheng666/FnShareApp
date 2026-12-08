@@ -83,11 +83,9 @@ struct BrowseView: View {
     @State private var shortcutName = ""
     @State private var shortcutContent = ""
     @State private var creatingShortcut = false
-    @State private var showPrompt = false
-    @State private var promptMode: FnPromptMode = .rename
-    @State private var promptTitle = ""
-    @State private var promptPlaceholder = ""
-    @State private var promptSeed = ""
+    /// 重命名/去除的输入弹窗请求：带着「这次要改谁 + 输入框初始文字」一起送进弹窗，
+    /// 不再靠几个零散的 @State（那样第一次点开时弹窗拿到的是上一次/默认值，框里是空的）
+    @State private var promptReq: FnPromptRequest?
     @State private var removeText = ""
     /// 去除字符面板（可粘贴字符集 + 选范围）
     @State private var showStrip = false
@@ -417,13 +415,13 @@ struct BrowseView: View {
             Button("取消", role: .cancel) {}
             Button("创建") { Task { await createFolder() } }
         }
-        .sheet(isPresented: $showPrompt) {
-            FnPromptSheet(title: promptTitle,
-                          placeholder: promptPlaceholder,
-                          seed: promptSeed,
-                          multilineHint: promptMode == .remove ? "可输入要删掉的文字或符号，多个用空格隔开" : nil) { text in
-                let mode = promptMode
-                showPrompt = false
+        .sheet(item: $promptReq) { req in
+            FnPromptSheet(title: req.title,
+                          placeholder: req.placeholder,
+                          seed: req.seed,
+                          multilineHint: req.mode == .remove ? "可输入要删掉的文字或符号，多个用空格隔开" : nil) { text in
+                let mode = req.mode
+                promptReq = nil
                 Task {
                     if mode == .rename {
                         if let t = renameTarget { await renameSingle(t, to: text) }
@@ -432,8 +430,8 @@ struct BrowseView: View {
                     }
                 }
             }
-            // 每次打开都当成新弹窗：换个文件重命名时，输入框不会沿用上一次的状态
-            .id(promptTitle + "|" + promptSeed)
+            // 每个请求一个独立 id：换一张卡片重命名时一定是新弹窗，不会沿用上一次的输入状态
+            .id(req.id)
             .presentationDetents([.height(300)])
             .presentationDragIndicator(.visible)
         }
@@ -603,7 +601,6 @@ struct BrowseView: View {
         })
         items.append(FnMenuItem(title: "去除", style: .white, disabled: all.isEmpty) {
             removeText = ""
-            promptMode = .remove
             showStrip = true
         })
         items.append(FnMenuItem(title: "添加[]", style: .white, disabled: selected.isEmpty) {
@@ -875,8 +872,20 @@ struct BrowseView: View {
         // 这种时候必须「瞬间到位」再亮，否则会看见列表从顶部一路滑下来（很晃眼）
         let instant = instantFocus
         instantFocus = false
+        // 目标卡片在这一页的第一行（上面没有任何卡片）时，居中会把整页内容往下推、
+        // 卡片上方留出一片空白；这种情况改成回到顶部，再亮
+        let idxInPage = pageItems.firstIndex(where: { $0.path == p }) ?? 0
+        let noCardAbove = idxInPage < FnPad.gridColumns
         DispatchQueue.main.asyncAfter(deadline: .now() + (instant ? 0.02 : 0.10)) {
-            if instant {
+            if noCardAbove {
+                if instant {
+                    proxy.scrollTo("top", anchor: .top)
+                } else {
+                    withAnimation(.easeInOut(duration: 0.30)) {
+                        proxy.scrollTo("top", anchor: .top)
+                    }
+                }
+            } else if instant {
                 // 无动画直接落到中间：视觉上就是"退出后卡片已经在中间"
                 proxy.scrollTo(p, anchor: .center)
             } else {
@@ -885,9 +894,11 @@ struct BrowseView: View {
                 }
             }
             // 兜一层：万一系统在下一帧又把偏移拉回顶部，这里再瞬间纠一次，用户看不到位移
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
-                if let f = frames[p], (f.minY < 110 || f.maxY > UIScreen.main.bounds.height - 40) {
-                    proxy.scrollTo(p, anchor: .center)
+            if !noCardAbove {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                    if let f = frames[p], (f.minY < 110 || f.maxY > UIScreen.main.bounds.height - 40) {
+                        proxy.scrollTo(p, anchor: .center)
+                    }
                 }
             }
             // 等滚动停下来再触发显示效果
@@ -951,11 +962,10 @@ struct BrowseView: View {
                    onDelete: { deleteTarget = item },
                    onRename: {
                        renameTarget = item
-                       promptMode = .rename
-                       promptTitle = "重命名"
-                       promptPlaceholder = "新名称"
-                       promptSeed = item.name
-                       showPrompt = true
+                       promptReq = FnPromptRequest(title: "重命名",
+                                                   placeholder: "新名称",
+                                                   seed: item.name,
+                                                   mode: .rename)
                    },
                    cardWidth: cardWidth,
                    heightWidth: heightBasisWidth,
@@ -2507,6 +2517,16 @@ extension UIImage {
 // 白卡片 + 明确的深色字 + 打开就聚焦，输入过程中不会再被外层刷新打断。
 
 enum FnPromptMode { case rename, remove }
+
+/// 一次输入弹窗的完整请求（标题 / 提示 / 初始文字 / 用途），
+/// 用 sheet(item:) 传进去，保证弹窗拿到的一定是「这次点的那张卡片」的名称
+struct FnPromptRequest: Identifiable {
+    let id = UUID()
+    var title: String
+    var placeholder: String
+    var seed: String
+    var mode: FnPromptMode
+}
 
 /// 去除字符的作用范围
 enum FnStripScope: String, CaseIterable, Identifiable {
