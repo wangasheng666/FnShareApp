@@ -1627,31 +1627,42 @@ final class FnTrustDelegate: NSObject, URLSessionDelegate {
     }
 }
 
-// MARK: - 崩溃追踪（写成独立文件，闪退后也能看到卡在哪一步、崩在哪个栈帧）
+// MARK: - 崩溃追踪（独立文件 + 信号栈，闪退后也能定位到具体一步）
+
+private var fnTraceFD: Int32 = -1
+
+/// 顶层函数：信号处理器里只能调用这种不带上下文捕获的函数
+private func fnTraceWrite(_ s: String) {
+    guard fnTraceFD >= 0 else { return }
+    let d = Data(s.utf8)
+    d.withUnsafeBytes { buf in
+        if let base = buf.baseAddress, buf.count > 0 {
+            _ = write(fnTraceFD, base, buf.count)
+        }
+    }
+    _ = fsync(fnTraceFD)
+}
 
 enum FnCrashTrace {
-    private static var fd: Int32 = -1
     private static let lock = NSLock()
 
     static func install() {
-        if fd >= 0 { return }
+        if fnTraceFD >= 0 { return }
         let fm = FileManager.default
         guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         let dir = docs.appendingPathComponent("漫画爬取", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let path = dir.appendingPathComponent("崩溃追踪.txt").path
-        fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
-        if fd < 0 { return }
+        fnTraceFD = open(dir.appendingPathComponent("崩溃追踪.txt").path,
+                         O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        if fnTraceFD < 0 { return }
 
         NSSetUncaughtExceptionHandler { e in
-            let s = "【OC 异常】" + e.name.rawValue + " " + (e.reason ?? "") + "\n" +
-                Thread.callStackSymbols.joined(separator: "\n") + "\n"
-            raw(s)
+            fnTraceWrite("【OC 异常】" + e.name.rawValue + " " + (e.reason ?? "") + "\n" +
+                         Thread.callStackSymbols.joined(separator: "\n") + "\n")
         }
         for sig in [SIGILL, SIGSEGV, SIGBUS, SIGABRT, SIGTRAP, SIGFPE] {
-            signal(sig) { s in
-                let text = "【信号 \(s)】\n" + Thread.callStackSymbols.joined(separator: "\n") + "\n"
-                raw(text)
+            _ = signal(sig) { s in
+                fnTraceWrite("【信号 \(s)】\n" + Thread.callStackSymbols.joined(separator: "\n") + "\n")
                 signal(s, SIG_DFL)
                 raise(s)
             }
@@ -1659,23 +1670,13 @@ enum FnCrashTrace {
         step("追踪已启用")
     }
 
-    private static func raw(_ s: String) {
-        guard fd >= 0 else { return }
-        let d = Data(s.utf8)
-        d.withUnsafeBytes { buf in
-            if let base = buf.baseAddress, buf.count > 0 {
-                _ = write(fd, base, buf.count)
-            }
-        }
-        _ = fsync(fd)
-    }
-
     static func step(_ s: String) {
-        guard fd >= 0 else { return }
+        guard fnTraceFD >= 0 else { return }
         lock.lock()
         let df = DateFormatter()
         df.dateFormat = "HH:mm:ss.SSS"
-        raw("[\(df.string(from: Date()))] \(s)\n")
+        fnTraceWrite("[\(df.string(from: Date()))] \(s)\n")
         lock.unlock()
     }
 }
+
