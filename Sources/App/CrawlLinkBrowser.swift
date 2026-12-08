@@ -18,7 +18,8 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
     }
 
     @Published var tabs: [Tab] = [Tab()]
-    @Published var selected: UUID = UUID()    @Published var address: String = ""
+    @Published var selected: UUID = UUID()
+    @Published var address: String = ""
     @Published var current: String = ""
     @Published var loading = false
     @Published var progress: Double = 0
