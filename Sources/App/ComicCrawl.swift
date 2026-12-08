@@ -173,18 +173,20 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                 if let d = try? await fetchViaWeb(cu, web: web), isImageData(d) { coverData = d }
             }
             if let d = coverData {
-                try? d.write(to: dest, options: .atomic)
+                let wrote = (try? d.write(to: dest, options: .atomic)) != nil
+                if !wrote { say("本地封面写入失败：\(dest.path)") }
                 onDisk.append((coverName, dest))
-                say("封面已下载：\(coverName)")
+                say("封面已下载：\(coverName)（\(byteText(d.count))）")
                 if let server, !folder.isEmpty {
                     let picFolder = folder + "/图片"
+                    say("当前目录：\(folder)")
                     var coverDone = false
+                    // 封面不大，直接用内存字节写 SMB，不依赖本地文件句柄（FileHandle 在文件缺失时会报 POSIX 2）
                     if await SMBStore.shared.ensureFolder(server: server, password: password, path: picFolder) {
                         do {
-                            try await SMBStore.shared.uploadChunked(server: server, password: password,
-                                                                    from: dest,
-                                                                    to: picFolder + "/" + coverName,
-                                                                    chunk: 512 * 1024)
+                            try await SMBStore.shared.writeOverwrite(server: server, password: password,
+                                                                     data: d,
+                                                                     to: picFolder + "/" + coverName)
                             coverDone = true
                             say("✅ 封面已保存：图片/\(coverName)")
                             finishedNote = "封面已保存：当前目录/图片/\(coverName)"
@@ -197,10 +199,9 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                     // 兜底：图片/ 不行就直接放当前目录根下，别让封面白下
                     if !coverDone {
                         do {
-                            try await SMBStore.shared.uploadChunked(server: server, password: password,
-                                                                    from: dest,
-                                                                    to: folder + "/" + coverName,
-                                                                    chunk: 512 * 1024)
+                            try await SMBStore.shared.writeOverwrite(server: server, password: password,
+                                                                     data: d,
+                                                                     to: folder + "/" + coverName)
                             say("✅ 封面已保存：当前目录/\(coverName)")
                             finishedNote = "封面已保存：当前目录/\(coverName)"
                         } catch {
