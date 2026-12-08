@@ -157,16 +157,17 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         }
         say("共 \(sorted.count) 章")
 
-        // 3. 本地目录
+        // 3. 本地只留一个「边下边写」的 zip：图片不再散落成文件，下载完直接进包
         let base = localBase(title: rawTitle)
-        let imgDir = base.appendingPathComponent("图片", isDirectory: true)
-        try? FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
-        var onDisk: [(name: String, url: URL)] = []
+        let zipURL = base.appendingPathComponent("\(rawTitle).zip")
+        let zip = try FnZipWriter.openOrCreate(at: zipURL)
+        if zip.count > 0 {
+            say("续抓：本地已有包，已含 \(zip.count) 个条目（\(byteText(Int(zip.dataEnd)))），只补缺的")
+        }
 
         // 4. 封面：先下载，名字用（清洗过的）标题，然后立刻传到 NAS 当前目录/图片/ 并马上提示成功
         if let cs = meta["cover"] as? String, !cs.isEmpty, let cu = URL(string: cs) {
             let coverName = "\(rawTitle).JPEG"
-            let dest = imgDir.appendingPathComponent(coverName)
             var coverData: Data?
             do {
                 let d = try await Self.fetchData(cu, referer: url.absoluteString)
@@ -175,9 +176,13 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                 if let d = try? await fetchViaWeb(cu, web: web), isImageData(d) { coverData = d }
             }
             if let d = coverData {
-                let wrote = (try? d.write(to: dest, options: .atomic)) != nil
-                if !wrote { say("本地封面写入失败：\(dest.path)") }
-                onDisk.append((coverName, dest))
+                if zip.contains(coverName) {
+                    say("封面已在包里，跳过：\(coverName)")
+                } else if (try? zip.append(name: coverName, data: d)) == true {
+                    try? zip.seal()
+                } else {
+                    say("封面写进 ZIP 失败，继续抓正文")
+                }
                 say("封面已下载：\(coverName)（\(byteText(d.count))）")
                 if let server, !folder.isEmpty {
                     let picFolder = folder + "/图片"
@@ -211,7 +216,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                         }
                     }
                 } else {
-                    say("封面已在本地：\(coverName)（本次没连 NAS，收尾再一起处理）")
+                    say("封面已写进 ZIP：\(coverName)")
                 }
             } else {
                 say("封面下载失败，继续抓正文")
@@ -276,29 +281,28 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                     for await r in group { got.append((r.0, r.1, r.2)) }
                 }
 
-                // 落盘 + 直连失败的再走网页 fetch
+                // 直接写进 ZIP；直连失败的再走网页 fetch；包里已有的跳过（闪退后续抓）
                 for item in got {
                     if Task.isCancelled { throw CrawlError.message("已取消") }
-                    let dest = imgDir.appendingPathComponent(item.name)
-                    if FileManager.default.fileExists(atPath: dest.path) {
+                    if zip.contains(item.name) {
                         okCount += 1
-                        onDisk.append((item.name, dest))
                         continue
                     }
-                    var saved = false
-                    if let d = item.data, isImageData(d) {
-                        try? d.write(to: dest, options: .atomic)
-                        saved = true
+                    var data: Data?
+                    if let d = item.data, isImageData(d) { data = d }
+                    if data == nil, let d = try? await fetchViaWeb(item.url, web: web), isImageData(d) {
+                        data = d
                     }
-                    if !saved, let d = try? await fetchViaWeb(item.url, web: web), isImageData(d) {
-                        try? d.write(to: dest, options: .atomic)
-                        saved = true
-                    }
-                    if saved {
-                        okCount += 1
-                        onDisk.append((item.name, dest))
-                    } else {
+                    guard let d = data else {
                         badCount += 1
+                        continue
+                    }
+                    do {
+                        try zip.append(name: item.name, data: d)
+                        okCount += 1
+                    } catch {
+                        badCount += 1
+                        say("  写包失败 \(item.name)：\(error.localizedDescription)")
                     }
                 }
                 let done = min(chunk + 6, jobs.count)
@@ -308,27 +312,26 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             // 这一章的图下完，把网页容器整个拆掉重建：不清的话 29 章下来的图片会被 WebKit 一路缓存，
             // 收尾时内存爆掉就是「第 29 章完成瞬间闪退、什么都没有」
             await recycleWeb()
-            say("  内存占用：\(Self.memText())")
+            // 每章封口一次：此刻磁盘上的 zip 是能被解压软件正常打开的，被杀也只少这一章
+            try? zip.seal()
+            say("  内存占用：\(Self.memText())，包内 \(zip.count) 个条目 / \(byteText(Int(zip.dataEnd)))")
         }
 
         say("图片下载完成：成功 \(okCount)，失败 \(badCount)")
 
-        // 6. 打包（先把网页容器整个拆掉，把几百 MB 还回系统再动 ZIP）
+        // 6. 收尾封口（没有“整包打包”这一步了：图片早就在包里）
         teardownWeb()
         URLCache.shared.removeAllCachedResponses()
-        say("正在打包 ZIP…（共 \(onDisk.count) 个文件）")
         progress = 0.5
-        let zipURL = base.appendingPathComponent("\(rawTitle).zip")
-        try? FileManager.default.removeItem(at: zipURL)
-        let zipFiles = onDisk.map { $0.name }
-        let srcDir = imgDir
-        // 打包放到后台线程，别把主线程堵死（主线程长时间卡住会被系统看门狗干掉）
-        try await Task.detached(priority: .utility) {
-            try FnZipStore.write(folder: srcDir, files: zipFiles, to: zipURL)
-        }.value
+        do {
+            try zip.seal()
+        } catch {
+            throw CrawlError.message("封口失败：\(error.localizedDescription)")
+        }
+        zip.close()
         let attrs = try? FileManager.default.attributesOfItem(atPath: zipURL.path)
         let zipSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-        say("ZIP 已生成：\(rawTitle).zip（\(byteText(zipSize))）")
+        say("ZIP 已封口：\(rawTitle).zip（\(byteText(zipSize))，\(zip.count) 个条目）")
 
         // 7. 回传到 NAS 当前文件夹（手机本地不留备份）
         var uploaded = false
@@ -370,19 +373,12 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         }
 
         if uploaded {
-            // 上传成功就把临时文件全清掉，不占手机空间
+            // 上传成功就把本地这个包删掉，不占手机空间
             try? FileManager.default.removeItem(at: base)
             finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章\nZIP：\(folder)/\(rawTitle).zip\n封面：\(folder)/图片/\(rawTitle).JPEG"
         } else {
-            // 没连 NAS 或上传失败，才落地一份，避免白干
-            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("漫画爬取", isDirectory: true)
-            try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
-            let fallback = docs.appendingPathComponent("\(rawTitle).zip")
-            try? FileManager.default.removeItem(at: fallback)
-            try? FileManager.default.copyItem(at: zipURL, to: fallback)
-            try? FileManager.default.removeItem(at: base)
-            finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章\n没传上 NAS，暂存到 App 文档/漫画爬取/\(rawTitle).zip"
+            // 没连 NAS 或上传失败：包留在本地（不再复制一份），下次重跑同一条目会接着续抓
+            finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章\n没传上 NAS，包在 App 文档/漫画爬取/ComicCrawl/\(rawTitle)/\(rawTitle).zip"
         }
         progress = 1
         say(finishedNote)
@@ -752,9 +748,11 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         return Int(digits)
     }
 
-    /// 抓取过程的中间文件放系统临时目录，上传完就删，不占手机可用容量
+    /// 中间文件放 App 文档/漫画爬取/ComicCrawl/<书名>：只有正在爬的那一本，
+    /// 上传成功立刻删。放 Documents（不用 tmp）是因为 tmp 会被系统随时清掉，闪退后就续不上了。
     private func localBase(title: String) -> URL {
-        let base = FileManager.default.temporaryDirectory
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("漫画爬取", isDirectory: true)
             .appendingPathComponent("ComicCrawl", isDirectory: true)
             .appendingPathComponent(sanitize(title), isDirectory: true)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
@@ -782,7 +780,7 @@ extension ComicPageCrawler: WKNavigationDelegate {
 // MARK: - ZIP 打包（store，不压缩；边读边写，不占内存）
 
 enum FnZipStore {
-    private static let crcTable: [UInt32] = {
+    static let crcTable: [UInt32] = {
         var t = [UInt32](repeating: 0, count: 256)
         for i in 0..<256 {
             var c = UInt32(i)
@@ -901,6 +899,228 @@ enum FnZipStore {
         let time = UInt16((h << 11) | (mi << 5) | (s >> 1))
         let date = UInt16((y << 9) | (mo << 5) | da)
         return (time, date)
+    }
+}
+
+// MARK: - 边下边写的 ZIP（可追加 / 可封口 / 可续抓）
+
+/// store（不压缩）的可追加 ZIP 写入器。
+/// 图片一下完就 append 进包，不再等全部章节下完再整包打包；
+/// 每章结束 seal() 把中央目录重写一遍 —— 所以任何时刻进程被杀，磁盘上的 zip 都是能打开的完整包。
+final class FnZipWriter {
+    struct Entry {
+        let name: String
+        let crc: UInt32
+        let size: UInt32
+        let offset: UInt32
+    }
+
+    private let fh: FileHandle
+    private(set) var entries: [Entry] = []
+    /// 正文写到的位置 = 中央目录该写的起点
+    private(set) var dataEnd: UInt32 = 0
+    private let dos: (time: UInt16, date: UInt16)
+
+    private init(fh: FileHandle) {
+        self.fh = fh
+        self.dos = FnZipWriter.dosStamp(Date())
+    }
+
+    var count: Int { entries.count }
+    func contains(_ name: String) -> Bool { entries.contains { $0.name == name } }
+
+    static func create(at url: URL) throws -> FnZipWriter {
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        return FnZipWriter(fh: try FileHandle(forUpdating: url))
+    }
+
+    /// 有旧包就续上（旧包坏了就重建），没有就新建
+    static func openOrCreate(at url: URL) throws -> FnZipWriter {
+        if FileManager.default.fileExists(atPath: url.path) {
+            if let w = try? resume(at: url) { return w }
+            try? FileManager.default.removeItem(at: url)
+        }
+        return try create(at: url)
+    }
+
+    /// 从已有的包恢复：读中央目录 → 截掉旧目录和“写到一半的残渣” → 从缺口继续追加
+    static func resume(at url: URL) throws -> FnZipWriter {
+        let fh = try FileHandle(forUpdating: url)
+        let size = Int(try fh.seekToEnd())
+        let tailLen = min(size, 66_000)
+        try fh.seek(toOffset: UInt64(size - tailLen))
+        let tail = (try fh.read(upToCount: tailLen)) ?? Data()
+        guard let eocd = findEOCD(tail) else {
+            try? fh.close()
+            throw CrawlError.message("已有 zip 目录损坏")
+        }
+        let cdOffset = Int(eocd.cdOffset)
+        let cdSize = Int(eocd.cdSize)
+        try fh.seek(toOffset: UInt64(cdOffset))
+        let cd = (try fh.read(upToCount: min(cdSize, size))) ?? Data()
+        let w = FnZipWriter(fh: fh)
+        w.entries = parseCentral(cd)
+        // 目录之后的数据（旧目录、写到一半的条目）全部截掉，保证接下来写的是干净正文
+        try fh.truncate(atOffset: UInt64(w.entries.isEmpty ? 0 : cdOffset))
+        w.dataEnd = UInt32(cdOffset)
+        return w
+    }
+
+    /// 追加一个条目；同名已存在就跳过（续抓时用）
+    @discardableResult
+    func append(name: String, data: Data) throws -> Bool {
+        if contains(name) { return false }
+        guard data.count <= Int(UInt32.max) else { throw CrawlError.message("单张图超过 4GB") }
+        let nameData = Data(name.utf8)
+        let crc = FnZipWriter.crc32(data)
+        let offset = dataEnd
+
+        var local = Data()
+        local.append(u32: 0x04034b50)
+        local.append(u16: 20)            // version
+        local.append(u16: 0x0808)        // utf8 + data descriptor
+        local.append(u16: 0)             // store
+        local.append(u16: dos.time)
+        local.append(u16: dos.date)
+        local.append(u32: 0)
+        local.append(u32: 0)
+        local.append(u32: 0)
+        local.append(u16: UInt16(nameData.count))
+        local.append(u16: 0)
+        local.append(nameData)
+
+        var desc = Data()
+        desc.append(u32: 0x08074b50)
+        desc.append(u32: crc)
+        desc.append(u32: UInt32(data.count))
+        desc.append(u32: UInt32(data.count))
+
+        try fh.seek(toOffset: UInt64(offset))
+        try fh.write(contentsOf: local)
+        try fh.write(contentsOf: data)
+        try fh.write(contentsOf: desc)
+        dataEnd = offset + UInt32(local.count) + UInt32(data.count) + UInt32(desc.count)
+        entries.append(Entry(name: name, crc: crc, size: UInt32(data.count), offset: offset))
+        return true
+    }
+
+    /// 封口：把中央目录 + EOCD 重写在正文之后，此刻文件就是一个能被解压软件打开的有效 zip
+    func seal() throws {
+        var cd = Data()
+        for e in entries {
+            let nameData = Data(e.name.utf8)
+            cd.append(u32: 0x02014b50)
+            cd.append(u16: 20)           // version made by
+            cd.append(u16: 20)           // version needed
+            cd.append(u16: 0x0808)
+            cd.append(u16: 0)
+            cd.append(u16: dos.time)
+            cd.append(u16: dos.date)
+            cd.append(u32: e.crc)
+            cd.append(u32: e.size)
+            cd.append(u32: e.size)
+            cd.append(u16: UInt16(nameData.count))
+            cd.append(u16: 0)            // extra
+            cd.append(u16: 0)            // comment
+            cd.append(u16: 0)            // disk
+            cd.append(u16: 0)            // internal attr
+            cd.append(u32: 0)            // external attr
+            cd.append(u32: e.offset)
+            cd.append(nameData)
+        }
+        var end = Data()
+        end.append(u32: 0x06054b50)
+        end.append(u16: 0)
+        end.append(u16: 0)
+        end.append(u16: UInt16(min(entries.count, 65535)))
+        end.append(u16: UInt16(min(entries.count, 65535)))
+        end.append(u32: UInt32(cd.count))
+        end.append(u32: dataEnd)
+        end.append(u16: 0)
+        try fh.seek(toOffset: UInt64(dataEnd))
+        try fh.write(contentsOf: cd)
+        try fh.write(contentsOf: end)
+        // 立刻刷到磁盘：闪退/被杀时保证这一章的数据真的落地
+        try? fh.synchronize()
+    }
+
+    func close() {
+        try? seal()
+        try? fh.close()
+    }
+
+    // MARK: 解析
+
+    private static func findEOCD(_ tail: Data) -> (cdSize: UInt32, cdOffset: UInt32)? {
+        guard tail.count > 22 else { return nil }
+        var i = tail.count - 22
+        while i >= 0 {
+            if tail.u32(at: i) == 0x06054b50 {
+                let commentLen = Int(tail.u16(at: i + 20))
+                if i + 22 + commentLen <= tail.count {
+                    return (tail.u32(at: i + 12), tail.u32(at: i + 16))
+                }
+            }
+            i -= 1
+        }
+        return nil
+    }
+
+    private static func parseCentral(_ cd: Data) -> [Entry] {
+        var list: [Entry] = []
+        var i = 0
+        while i + 46 <= cd.count, cd.u32(at: i) == 0x02014b50 {
+            let crc = cd.u32(at: i + 16)
+            let size = cd.u32(at: i + 24)
+            let nameLen = Int(cd.u16(at: i + 28))
+            let extraLen = Int(cd.u16(at: i + 30))
+            let commentLen = Int(cd.u16(at: i + 32))
+            let localOffset = cd.u32(at: i + 42)
+            let nameStart = i + 46
+            guard nameStart + nameLen <= cd.count else { break }
+            let name = String(data: cd.subdata(in: nameStart..<(nameStart + nameLen)), encoding: .utf8) ?? ""
+            if !name.isEmpty {
+                list.append(Entry(name: name, crc: crc, size: size, offset: localOffset))
+            }
+            i = nameStart + nameLen + extraLen + commentLen
+        }
+        return list
+    }
+
+    private static func crc32(_ data: Data) -> UInt32 {
+        var c: UInt32 = 0xFFFFFFFF
+        data.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
+            for byte in buf {
+                c = FnZipStore.crcTable[Int((c ^ UInt32(byte)) & 0xFF)] ^ (c >> 8)
+            }
+        }
+        return c ^ 0xFFFFFFFF
+    }
+
+    private static func dosStamp(_ d: Date) -> (time: UInt16, date: UInt16) {
+        let c = Calendar(identifier: .gregorian).dateComponents(in: TimeZone.current, from: d)
+        let y = max(1980, (c.year ?? 2026) - 1980)
+        let mo = c.month ?? 1, da = c.day ?? 1, h = c.hour ?? 0, mi = c.minute ?? 0, s = c.second ?? 0
+        let time = UInt16((h << 11) | (mi << 5) | (s >> 1))
+        let date = UInt16((y << 9) | (mo << 5) | da)
+        return (time, date)
+    }
+}
+
+private extension Data {
+    func u16(at i: Int) -> UInt16 {
+        guard i >= 0, i + 2 <= count else { return 0 }
+        let a = self[index(startIndex, offsetBy: i)]
+        let b = self[index(startIndex, offsetBy: i + 1)]
+        return UInt16(a) | (UInt16(b) << 8)
+    }
+    func u32(at i: Int) -> UInt32 {
+        guard i >= 0, i + 4 <= count else { return 0 }
+        let a = self[index(startIndex, offsetBy: i)]
+        let b = self[index(startIndex, offsetBy: i + 1)]
+        let c = self[index(startIndex, offsetBy: i + 2)]
+        let d = self[index(startIndex, offsetBy: i + 3)]
+        return UInt32(a) | (UInt32(b) << 8) | (UInt32(c) << 16) | (UInt32(d) << 24)
     }
 }
 
@@ -1212,7 +1432,7 @@ struct ComicCrawlSheet: View {
                 Text("漫画爬取")
                     .font(.system(size: 19, weight: .bold))
                     .foregroundStyle(.white)
-                Text(folder.isEmpty ? "会暂存到 App 文档" : "打包 ZIP 直接存到 当前目录")
+                Text(folder.isEmpty ? "会暂存到 App 文档" : "边下边打包，直接存到 当前目录")
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.45))
             }
