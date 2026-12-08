@@ -768,22 +768,24 @@ final class VideoPageCrawler: NSObject, ObservableObject {
         guard key.count == 16, iv.count == 16, data.count > 0 else { return nil }
         var out = Data(count: data.count + 16)
         var outLen = 0
+        let inLen = data.count
+        let cap = out.count
         let status = out.withUnsafeMutableBytes { outPtr -> Int32 in
-            data.withUnsafeBytes { dataPtr in
-                key.withUnsafeBytes { keyPtr in
-                    iv.withUnsafeBytes { ivPtr in
+            data.withUnsafeBytes { dataPtr -> Int32 in
+                key.withUnsafeBytes { keyPtr -> Int32 in
+                    iv.withUnsafeBytes { ivPtr -> Int32 in
                         CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
                                 CCOptions(kCCOptionPKCS7Padding),
                                 keyPtr.baseAddress, kCCKeySizeAES128,
                                 ivPtr.baseAddress,
-                                dataPtr.baseAddress, data.count,
-                                outPtr.baseAddress, out.count, &outLen)
+                                dataPtr.baseAddress, inLen,
+                                outPtr.baseAddress, cap, &outLen)
                     }
                 }
             }
         }
         guard status == kCCSuccess, outLen > 0 else { return nil }
-        return out.prefix(outLen)
+        return Data(out.prefix(outLen))
     }
 
     // MARK: 转 mp4
