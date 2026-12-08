@@ -99,7 +99,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: ComicCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v222 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v223 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("run 开始")
         say(cfg.directHTML ? "打开详情页…（直接 HTML 直读）" : "打开详情页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -1432,6 +1432,19 @@ struct CrawlAdField: Identifiable, Equatable {
     var text: String = ""
 }
 
+enum CrawlAdDefaults {
+    /// 首次打开时预置的常用广告位（精选3D彩漫首页实测有效：悬浮按钮组、顶部横幅、
+    /// 底部广告位、友链整块，以及那层「透明度 0.01 的触摸陷阱方块」）
+    static let selectors: [String] = [
+        ".float-wrap",
+        ".ad-spot.ad-header",
+        ".ad-row .ad-item",
+        ".ad-spot.ad-footer",
+        ".fl-wrap",
+        ".elnujhul_b"
+    ]
+}
+
 struct ComicCrawlSheet: View {
     let server: ServerConfig?
     let password: String
@@ -1763,6 +1776,10 @@ struct ComicCrawlSheet: View {
 
     private func loadAds() {
         guard ads.isEmpty else { return }
+        // 第一次用（这个键还没落盘过）就预置一份常用广告位，打开「添加链接」就能直接屏蔽
+        if UserDefaults.standard.object(forKey: "fn.crawl.ads") == nil {
+            adsRaw = CrawlAdDefaults.selectors.joined(separator: "\n")
+        }
         var arr = adsRaw.split(separator: "\n", omittingEmptySubsequences: false)
             .map { CrawlAdField(text: String($0)) }
         if arr.isEmpty { arr = [CrawlAdField()] }
@@ -1826,16 +1843,40 @@ struct ComicCrawlSheet: View {
     }
 
     private var adsAddButton: some View {
-        Button {
-            ads.append(CrawlAdField())
-        } label: {
-            Label("添加一条广告定位", systemImage: "plus.circle.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.85))
-                .padding(.horizontal, 12).padding(.vertical, 7)
-                .background(Color.white.opacity(0.10))
-                .clipShape(Capsule())
+        HStack(spacing: 8) {
+            Button {
+                ads.append(CrawlAdField())
+            } label: {
+                Label("添加一条广告定位", systemImage: "plus.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(Color.white.opacity(0.10))
+                    .clipShape(Capsule())
+            }
+            Button {
+                fillDefaultAds()
+            } label: {
+                Label("填入常用广告位", systemImage: "wand.and.stars")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(Color.white.opacity(0.10))
+                    .clipShape(Capsule())
+            }
         }
+    }
+
+    /// 把常用广告位补进现有清单（已经在里面的不重复加）
+    private func fillDefaultAds() {
+        let exist = Set(ads.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) })
+        // 空行先清掉，免得白占位置
+        ads.removeAll { $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        for s in CrawlAdDefaults.selectors where !exist.contains(s) {
+            ads.append(CrawlAdField(text: s))
+        }
+        if ads.isEmpty { ads = [CrawlAdField()] }
+        saveAds()
     }
 
     /// 漫画网页网址：可以直接手输，也可以点「添加链接」用内置浏览器逛到详情页再一键提取
@@ -2012,6 +2053,7 @@ enum FnCrashTrace {
         lock.unlock()
     }
 }
+
 
 
 

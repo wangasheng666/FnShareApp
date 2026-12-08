@@ -344,24 +344,45 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
             decisionHandler(.allow); return
         }
         // 用户手指刚点过：即使跳转是脚本发起的（漫画列表 onclick 进详情页常见这么写），也算用户意图，放行
-        self.tappedRecently { tapped in
-            if tapped {
-                decisionHandler(.allow)
+        // 但「点的是广告层」例外：透明劫持方块也算点过，这类一律不放行
+        self.adTappedRecently { adTap in
+            if adTap {
+                DispatchQueue.main.async {
+                    self.note = "已拦下广告层跳转：\(newHost)"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                        if self.note.hasPrefix("已拦下广告层跳转") { self.note = "" }
+                    }
+                }
+                decisionHandler(.cancel)
                 return
             }
-            DispatchQueue.main.async {
-                self.note = "已拦下自动跳转：\(newHost)"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                    if self.note.hasPrefix("已拦下自动跳转") { self.note = "" }
+            self.tappedRecently { tapped in
+                if tapped {
+                    decisionHandler(.allow)
+                    return
                 }
+                DispatchQueue.main.async {
+                    self.note = "已拦下自动跳转：\(newHost)"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                        if self.note.hasPrefix("已拦下自动跳转") { self.note = "" }
+                    }
+                }
+                decisionHandler(.cancel)
             }
-            decisionHandler(.cancel)
         }
     }
 
-    /// 页面里 2.5 秒内有没有过点击/触摸（由注入脚本打点）
+    /// 页面里 1.5 秒内是不是刚碰过广告层（透明劫持方块、悬浮按钮组这类）
+    private func adTappedRecently(_ done: @escaping (Bool) -> Void) {
+        web.evaluateJavaScript("(function(){var t = window.__fnAdTapAt || 0; return (Date.now() - t) < 1500 ? 1 : 0;})()") { value, _ in
+            let ok = (value as? NSNumber)?.intValue ?? 0
+            done(ok == 1)
+        }
+    }
+
+    /// 页面里 1.2 秒内有没有过真正的点击（由注入脚本打点，只认 click）
     private func tappedRecently(_ done: @escaping (Bool) -> Void) {
-        web.evaluateJavaScript("(function(){var t = window.__fnTapAt || 0; return (Date.now() - t) < 2500 ? 1 : 0;})()") { value, _ in
+        web.evaluateJavaScript("(function(){var t = window.__fnTapAt || 0; return (Date.now() - t) < 1200 ? 1 : 0;})()") { value, _ in
             let ok = (value as? NSNumber)?.intValue ?? 0
             done(ok == 1)
         }
@@ -435,13 +456,61 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         };
       } catch(e){}
 
-      // 记录「刚刚手指点过」，交给原生判断这次跳转是不是用户自己点的
-      function markTap(){ window.__fnTapAt = Date.now(); }
+      // 内置兜底：这类「透明方块网格 + touchend 跳站」的劫持层不靠命名也认得出来
+      var BUILTIN_SEL = ['.elnujhul_b', 'div[class*="elnujhul"]'];
+
+      function allSels(){
+        return (window.__fnAdSel || []).concat(BUILTIN_SEL);
+      }
+
+      // 这一下是不是落在广告层上：命中选择器 / 已被我们藏掉 / 固定在屏幕上且几乎全透明的空壳
+      function adHit(el){
+        var depth = 0;
+        while (el && el.nodeType === 1 && depth < 12) {
+          try {
+            if (el.getAttribute && el.getAttribute('data-fn-killed')) { return true; }
+            var cls = (typeof el.className === 'string' ? el.className : '') || '';
+            if (cls.indexOf('elnujhul') >= 0) { return true; }
+            var sels = allSels();
+            for (var i = 0; i < sels.length; i++) {
+              var s = (sels[i] || '').trim();
+              if (!s) { continue; }
+              try { if (el.matches && el.matches(s)) { return true; } } catch(e) {}
+            }
+            var cs = window.getComputedStyle(el);
+            if (cs && cs.position === 'fixed') {
+              var op = parseFloat(cs.opacity);
+              if (!isNaN(op) && op <= 0.05 && (el.textContent || '').trim().length === 0) { return true; }
+            }
+          } catch(e) {}
+          el = el.parentElement;
+          depth++;
+        }
+        return false;
+      }
+
+      // 记录「刚刚真正点过」，交给原生判断这次跳转是不是用户自己点的。
+      // 只认 click：滑动/长按拖动也会触发 touchstart，如果按 touchstart 记时会话，
+      // 那种「手指一松就跳走」的劫持层就会被当成人自己点的，等于白拦。
+      // 点在广告层上的，单独记到 __fnAdTapAt，原生那边看到它是广告层就一律不放行。
+      function markTap(e){ 
+        try { if (adHit(e.target)) { window.__fnAdTapAt = Date.now(); return; } } catch(err){}
+        window.__fnTapAt = Date.now(); 
+      }
       try {
-        document.addEventListener('touchstart', markTap, true);
-        document.addEventListener('pointerdown', markTap, true);
-        document.addEventListener('mousedown', markTap, true);
         document.addEventListener('click', markTap, true);
+      } catch(e){}
+
+      // 手指落在透明劫持层上：直接把这次抬手吞掉，不让它把页面带到站外
+      try {
+        document.addEventListener('touchend', function(e){
+          try {
+            if (!adHit(e.target)) { return; }
+            window.__fnAdTapAt = Date.now();
+            if (e.cancelable) { e.preventDefault(); }
+            e.stopPropagation();
+          } catch(err){}
+        }, true);
       } catch(e){}
 
       var ADKEY = /(^|[-_ ])(ad|ads|adv|advert|gg|float|pop|popup|guanggao|banner|sponsor|tuiguang|mask|overlay|dialog|notice)([-_ ]|$)/i;
@@ -455,9 +524,9 @@ final class CrawlLinkBrowserModel: NSObject, ObservableObject, WKNavigationDeleg
         } catch(e){}
       }
 
-      // 用户填的定位代码：精确命中才隐藏
+      // 用户填的定位代码 + 内置兜底：精确命中才隐藏
       function hideSelectors(){
-        var sels = window.__fnAdSel || [];
+        var sels = (window.__fnAdSel || []).concat(BUILTIN_SEL);
         for (var i = 0; i < sels.length; i++) {
           var s = (sels[i] || '').trim();
           if (!s) { continue; }
