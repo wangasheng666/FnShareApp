@@ -136,7 +136,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: VideoCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v231 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v232 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("video run 开始")
         say("打开视频页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -210,7 +210,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
             var raw: Data?
             for cand in cands {
                 do {
-                    let d = try await ComicPageCrawler.fetchData(cand, referer: url.absoluteString)
+                    let d = try await Self.fetchExact(cand, referer: url.absoluteString)
                     if ComicPageCrawler.looksLikeImage(d) {
                         raw = d
                         say("  封面来源：\(cand.absoluteString)")
@@ -372,6 +372,20 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
     /// 封面地址剥壳：Next.js 的 `/_next/image?url=…`、站点的 `/media-proxy?url=…`
     /// 都会把真地址塞进 url 参数（有时是两重百分号编码），一层层解出来才拿到原图
+    /// 只请求这一个地址，不做 http/https 互换。ComicPageCrawler.fetchData 会在失败后
+    /// 自动再试一次换协议的地址，结果把真正的失败原因（403/404）盖成 ATS 报错，定位时容易被带偏。
+    nonisolated static func fetchExact(_ url: URL, referer: String) async throws -> Data {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 40
+        req.setValue(ComicPageCrawler.ua, forHTTPHeaderField: "User-Agent")
+        req.setValue(referer, forHTTPHeaderField: "Referer")
+        req.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else { throw VideoCrawlError.message("HTTP \(code)") }
+        return data
+    }
+
     /// http → https。iOS 的 ATS 不允许明文 http，页面若是以 http 打开，相对路径的
     /// poster、封面会被拼成 http://，必须升到 https 再取。
     nonisolated static func secureURL(_ u: URL) -> URL {
@@ -1067,5 +1081,6 @@ extension VideoPageCrawler: WKNavigationDelegate {
         finishLoad(error)
     }
 }
+
 
 
