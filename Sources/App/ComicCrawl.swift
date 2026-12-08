@@ -163,7 +163,17 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         let base = localBase(title: rawTitle)
         let zipURL = base.appendingPathComponent("\(rawTitle).zip")
         say("包路径：\(zipURL.path)")
-        let zip = try FnZipWriter.openOrCreate(at: zipURL)
+        var zipOpt: FnZipWriter?
+        if FileManager.default.fileExists(atPath: zipURL.path) {
+            do {
+                say("正在读已有包的目录…")
+                zipOpt = try FnZipWriter.resume(at: zipURL)
+            } catch {
+                say("旧包不能用（\(errText(error))），删掉重建，这轮从第 1 章重下")
+                try? FileManager.default.removeItem(at: zipURL)
+            }
+        }
+        let zip = try zipOpt ?? FnZipWriter.create(at: zipURL)
         say("包已就绪：\(zip.count) 个条目，正文 \(byteText(Int(zip.dataEnd)))")
         if zip.count > 0 {
             say("续抓：本地已有包，只补缺的")
@@ -953,21 +963,39 @@ final class FnZipWriter {
     static func resume(at url: URL) throws -> FnZipWriter {
         let fh = try FileHandle(forUpdating: url)
         let size = Int(try fh.seekToEnd())
+        guard size > 22 else {
+            try? fh.close()
+            throw CrawlError.message("已有 zip 是空包")
+        }
         let tailLen = min(size, 66_000)
         try fh.seek(toOffset: UInt64(size - tailLen))
         let tail = (try fh.read(upToCount: tailLen)) ?? Data()
         guard let eocd = findEOCD(tail) else {
             try? fh.close()
-            throw CrawlError.message("已有 zip 目录损坏")
+            throw CrawlError.message("已有 zip 没有有效目录（上次没封口）")
         }
         let cdOffset = Int(eocd.cdOffset)
         let cdSize = Int(eocd.cdSize)
+        // 目录必须落在文件范围内、大小合理：否则宁可当坏包重建，也不能去读几百 MB（那会直接被系统杀掉）
+        guard cdOffset > 0, cdSize > 0, cdSize <= 16 * 1024 * 1024, cdOffset + cdSize <= size else {
+            try? fh.close()
+            throw CrawlError.message("已有 zip 目录越界")
+        }
         try fh.seek(toOffset: UInt64(cdOffset))
-        let cd = (try fh.read(upToCount: min(cdSize, size))) ?? Data()
+        let cd = (try fh.read(upToCount: cdSize)) ?? Data()
+        guard cd.count == cdSize else {
+            try? fh.close()
+            throw CrawlError.message("已有 zip 目录读不全")
+        }
+        let list = parseCentral(cd)
+        guard list.count == eocd.count else {
+            try? fh.close()
+            throw CrawlError.message("已有 zip 目录解析不对（\(list.count)/\(eocd.count)）")
+        }
         let w = FnZipWriter(fh: fh)
-        w.entries = parseCentral(cd)
+        w.entries = list
         // 目录之后的数据（旧目录、写到一半的条目）全部截掉，保证接下来写的是干净正文
-        try fh.truncate(atOffset: UInt64(w.entries.isEmpty ? 0 : cdOffset))
+        try fh.truncate(atOffset: UInt64(cdOffset))
         w.dataEnd = UInt32(cdOffset)
         return w
     }
@@ -1059,14 +1087,22 @@ final class FnZipWriter {
 
     // MARK: 解析
 
-    private static func findEOCD(_ tail: Data) -> (cdSize: UInt32, cdOffset: UInt32)? {
+    private static func findEOCD(_ tail: Data) -> (cdSize: UInt32, cdOffset: UInt32, count: Int)? {
         guard tail.count > 22 else { return nil }
         var i = tail.count - 22
         while i >= 0 {
             if tail.u32(at: i) == 0x06054b50 {
                 let commentLen = Int(tail.u16(at: i + 20))
-                if i + 22 + commentLen <= tail.count {
-                    return (tail.u32(at: i + 12), tail.u32(at: i + 16))
+                let count = Int(tail.u16(at: i + 10))
+                let cdSize = tail.u32(at: i + 12)
+                let cdOffset = tail.u32(at: i + 16)
+                // 只做粗筛：单卷、有条目、目录大小合理。真假再靠"解析出来的条目数是否对得上"确认，
+                // 因为图片数据里也可能偶然出现 0x06054b50，旧代码就把它当目录去读几百 MB，被系统杀掉
+                if i + 22 + commentLen <= tail.count, count > 0,
+                   cdSize > 0, cdSize <= 16 * 1024 * 1024,
+                   tail.u16(at: i + 4) == 0, tail.u16(at: i + 6) == 0,
+                   tail.u16(at: i + 8) == UInt16(count) {
+                    return (cdSize, cdOffset, count)
                 }
             }
             i -= 1
