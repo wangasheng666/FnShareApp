@@ -99,7 +99,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: ComicCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v214 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v215 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("run 开始")
         say(cfg.directHTML ? "打开详情页…（直接 HTML 直读）" : "打开详情页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -125,7 +125,12 @@ final class ComicPageCrawler: NSObject, ObservableObject {
           if(!o.title){o.title=(document.title||'').trim();}
           try{var c=document.querySelector(\(jsString(cfg.cover)));if(c){o.cover=c.getAttribute('fn-src')||c.getAttribute('data-src')||c.getAttribute('src')||c.currentSrc||'';}}catch(_){}
           try{document.querySelectorAll(\(jsString(cfg.chapter))).forEach(function(e){
-              var h=e.getAttribute('href')||''; var t=(e.innerText||e.textContent||'').trim();
+              var h=e.getAttribute('href')||''; 
+              var t=(e.innerText||e.textContent||'').trim();
+              // 章节行里常带一个日期 span（如 10-18），去掉它，章名就不会变成「开始浏览 10-18」
+              try{var d=e.querySelector('.chapter-date, .chapter-time, .update-time');
+                  if(d&&d.textContent){t=t.replace(d.textContent,'');}}catch(_){}
+              t=t.replace(/\\s+/g,' ').trim();
               if(h) o.chapters.push({t:t,h:e.href||h});
           });}catch(_){}
           return JSON.stringify(o);
@@ -195,7 +200,8 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         // 4. 封面：先下载，名字用（清洗过的）标题，然后立刻传到 NAS 当前目录/图片/ 并马上提示成功
         // 封面统一存 JPEG（列表面板、NAS 目录、Windows 看图、飞牛相册都认）；解码失败才退回原始格式
         var coverFinalName = "\(rawTitle).jpeg"
-        if let cs = meta["cover"] as? String, !cs.isEmpty, let cu = URL(string: cs) {
+        var coverSavedPath: String?
+        if let cs = meta["cover"] as? String, !cs.isEmpty, let cu = Self.absURL(cs, base: url) {
             var coverRaw: Data?
             do {
                 FnCrashTrace.step("4 封面: 开始下载")
@@ -246,6 +252,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                             _ = CoverStore.shared.save(d, share: server.share,
                                                        path: picFolder + "/" + coverName)
                             say("✅ 封面已保存：图片/\(coverName)")
+                            coverSavedPath = "\(folder)/图片/\(coverName)"
                             finishedNote = "封面已保存：当前目录/图片/\(coverName)"
                         } catch {
                             say("封面存到 图片/ 失败：\(errText(error))，改存当前目录")
@@ -261,6 +268,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                                                                      to: folder + "/" + coverName)
                             _ = CoverStore.shared.save(d, share: server.share, path: folder + "/" + coverName)
                             say("✅ 封面已保存：当前目录/\(coverName)")
+                            coverSavedPath = "\(folder)/\(coverName)"
                             finishedNote = "封面已保存：当前目录/\(coverName)"
                         } catch {
                             say("封面最终没存上：\(errText(error))")
@@ -283,14 +291,26 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             let chapterName = ch.0.isEmpty ? "第\(ci + 1)話" : ch.0
             say("[\(ci + 1)/\(sorted.count)] \(chapterName)")
             FnCrashTrace.step("章 \(ci + 1) 开始")
-            do {
-                try await loadPage(ch.1, direct: cfg.directHTML)
-                FnCrashTrace.step("章 \(ci + 1) 页面已加载")
-            } catch {
-                say("  章节页打不开：\(error.localizedDescription)")
-                badCount += 1
-                continue
-            }
+            // 一章可能被站点拆成多组页（第1组 /read/3180.html，第2组 /read/3180-2.html…）：
+            // 每组只放 40 张，只抓第一组会少一大半，所以按「同章分组」循环，直到没有下一组
+            var pageURL = ch.1
+            let chapterPath = Self.chapterPathPrefix(ch.1)
+            var visitedPages: Set<String> = []
+            var pageNo = 1
+            var offset = 0
+            var chapterOK = false
+            while pageNo <= 60 {
+                if Task.isCancelled { throw CrawlError.message("已取消") }
+                if visitedPages.contains(pageURL.absoluteString) { break }
+                visitedPages.insert(pageURL.absoluteString)
+                if pageNo > 1 { say("  第 \(pageNo) 组：\(pageURL.path)") }
+                do {
+                    try await loadPage(pageURL, direct: cfg.directHTML)
+                    FnCrashTrace.step("章 \(ci + 1) 第\(pageNo)组 页面已加载")
+                } catch {
+                    say("  章节页打不开：\(error.localizedDescription)")
+                    break
+                }
             let listScript = """
             (function(){var a=[];document.querySelectorAll(\(jsString(cfg.image))).forEach(function(e,i){
               var s=e.getAttribute('data-src')||e.getAttribute('data-original')||e.getAttribute('data-lazy-src')||e.getAttribute('fn-src')||e.getAttribute('src')||'';
@@ -304,18 +324,23 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                 .flatMap { $0.data(using: .utf8) }
                 .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [[String: Any]] ?? []
             if imgs.isEmpty {
-                say("  这章没抓到图片：检查「图片区块」定位代码")
-                badCount += 1
-                continue
+                if pageNo == 1 {
+                    say("  这章没抓到图片：检查「图片区块」定位代码")
+                } else {
+                    say("  第 \(pageNo) 组没有图，当成本章结束")
+                }
+                break
             }
+            chapterOK = true
             totalImages += imgs.count
             say("  共 \(imgs.count) 张")
 
-            let jobs: [(URL, String)] = imgs.compactMap { it in
-                guard let s = it["s"] as? String, let u = URL(string: s) else { return nil }
-                let idx = it["i"] as? String ?? "0"
+            let jobs: [(URL, String)] = imgs.enumerated().compactMap { (i, it) in
+                guard let s = it["s"] as? String, let u = Self.absURL(s, base: pageURL) else { return nil }
+                // 多组页里 data-index 会从 1 重来，加上前面几组已抓的张数，名字才不会撞
+                let idx = Int(it["i"] as? String ?? "") ?? (i + 1)
                 // 先只给名字，扩展名等图片下回来按真实字节决定（存原格式，不再一律转 JPEG）
-                let base = "\(rawTitle)_\(cleanName(chapterName, limit: 40))_\(idx)"
+                let base = "\(rawTitle)_\(cleanName(chapterName, limit: 40))_\(offset + idx)"
                 return (u, base)
             }
 
@@ -323,7 +348,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             for chunk in stride(from: 0, to: jobs.count, by: 6) {
                 if Task.isCancelled { throw CrawlError.message("已取消") }
                 let slice = Array(jobs[chunk..<min(chunk + 6, jobs.count)])
-                let referer = ch.1.absoluteString
+                let referer = pageURL.absoluteString
                 var got: [(name: String, data: Data?, url: URL)] = []
                 await withTaskGroup(of: (String, Data?, URL).self) { group in
                     for job in slice {
@@ -367,6 +392,16 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                 status = "[\(ci + 1)/\(sorted.count)] \(chapterName) · \(done)/\(jobs.count)"
                 FnCrashTrace.step("章 \(ci + 1) 进度 \(done)/\(jobs.count)")
             }
+                // 这一组抓完：找同章的下一组页（/read/3180-2.html 这类），有就接着抓，序号继续往后排
+                offset += imgs.count
+                if let next = await nextGroupURL(from: pageURL, chapterPath: chapterPath) {
+                    pageURL = next
+                    pageNo += 1
+                    continue
+                }
+                break
+            }
+            if !chapterOK { badCount += 1 }
             FnCrashTrace.step("章 \(ci + 1) 图片下完，准备回收 WebView")
             // 这一章的图下完，把网页容器整个拆掉重建：不清的话 29 章下来的图片会被 WebKit 一路缓存，
             // 收尾时内存爆掉就是「第 29 章完成瞬间闪退、什么都没有」
@@ -434,7 +469,8 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         if uploaded {
             // 上传成功就把本地这个包删掉，不占手机空间
             try? FileManager.default.removeItem(at: base)
-            finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章\nZIP：\(folder)/\(rawTitle).zip\n封面：\(folder)/图片/\(coverFinalName)"
+            let coverLine = coverSavedPath.map { "\n封面：\($0)" } ?? "\n封面：没存上"
+            finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章\nZIP：\(folder)/\(rawTitle).zip\(coverLine)"
         } else {
             // 没连 NAS 或上传失败：包留在本地（不再复制一份），下次重跑同一条目会接着续抓
             finishedNote = "完成：\(totalImages) 张图，\(sorted.count) 章\n没传上 NAS，包在 App 文档/漫画爬取/ComicCrawl/\(rawTitle)/\(rawTitle).zip"
@@ -676,6 +712,33 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     nonisolated static let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
+    /// 把页面里的相对地址（/uploads/xx.webp、//host/xx、xx.webp）拼成绝对地址。
+    /// 这一步不能省：URL(string: "/uploads/x.webp") 出来的是「没有域名」的 URL，
+    /// 请求时会被系统翻成「未能找到使用指定主机名的服务器」，整章图片就全成了 0 张。
+    nonisolated static func absURL(_ raw: String, base: URL?) -> URL? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { return nil }
+        s = s.replacingOccurrences(of: "&amp;", with: "&")
+        if s.hasPrefix("//") {
+            return URL(string: (base?.scheme ?? "https") + ":" + s)
+        }
+        let low = s.lowercased()
+        if low.hasPrefix("http://") || low.hasPrefix("https://") { return URL(string: s) }
+        if low.hasPrefix("data:") { return nil }   // 内联占位图，别当图去下
+        guard let base else { return URL(string: s) }
+        return URL(string: s, relativeTo: base)?.absoluteURL
+    }
+
+    /// /read/3180.html → /read/3180：用来判断「这一页和下一组页是不是同一章」
+    nonisolated static func chapterPathPrefix(_ u: URL) -> String {
+        var p = u.path
+        if let dot = p.range(of: ".", options: .backwards), dot.lowerBound > p.startIndex {
+            let ext = p[dot.upperBound...].lowercased()
+            if ["html", "htm", "php", "shtml"].contains(ext) { p = String(p[..<dot.lowerBound]) }
+        }
+        return p
+    }
+
     private func runJS(_ script: String) async throws -> Any? {
         guard let web = ensureWeb() else { throw CrawlError.message("网页容器创建失败") }
         return try await web.evaluateJavaScript(script)
@@ -729,6 +792,31 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         let b64 = String(s[range.upperBound...])
         guard let d = Data(base64Encoded: b64) else { throw CrawlError.message("图片解码失败") }
         return d
+    }
+
+    /// 同一章被站点拆成多组页时，从当前页找「下一组」链接。
+    /// 只认同域名、且路径是同章前缀的（/read/3180 → /read/3180-2.html），不会误跳到下一章
+    private func nextGroupURL(from page: URL, chapterPath: String) async -> URL? {
+        let script = """
+        (function(){var out=[];
+        try{document.querySelectorAll('.img-page-numbers a, .img-page-btn-next, .img-page-nav a, .page-next').forEach(function(e){
+          var h=e.getAttribute('href')||''; if(h) out.push(e.href||h);
+        });}catch(_){}
+        return JSON.stringify(out);})()
+        """
+        guard let s = try? await runJS(script) as? String,
+              let d = s.data(using: .utf8),
+              let list = (try? JSONSerialization.jsonObject(with: d)) as? [String] else { return nil }
+        for raw in list {
+            guard let u = Self.absURL(raw, base: page) else { continue }
+            guard (u.host ?? "").lowercased() == (page.host ?? "").lowercased() else { continue }
+            let p = u.path
+            guard p != page.path, p.hasPrefix(chapterPath) else { continue }
+            // 前缀后面紧跟数字说明是另一章（3180 vs 31801），跳过
+            if let first = p.dropFirst(chapterPath.count).first, first.isNumber { continue }
+            return u
+        }
+        return nil
     }
 
     nonisolated static func looksLikeImage(_ d: Data) -> Bool {

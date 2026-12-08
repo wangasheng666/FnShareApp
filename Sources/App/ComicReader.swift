@@ -1415,10 +1415,9 @@ struct ComicPage: View {
     @State private var trimBottom: CGFloat = 0
 
     private var marginPts: CGFloat { CGFloat(margin) * 120 }
-    /// 正文宽度：纵向连续模式铺满整屏（左右不留白条，页缝没有落脚的地方）；
-    /// 单页/横向模式才扣掉左右边距。对齐到物理像素，避免半像素边
+    /// 正文宽度：纵向连续模式也要能调左右边距（滑块 -1…1）。
+    /// 正值 = 左右留黑边；负值 = 放大裁边。对齐到物理像素，避免半像素边
     private var contentW: CGFloat {
-        if dir == .vertical { return pixelAligned(screenW) }
         let raw = max(40, screenW - marginPts * 2)
         return pixelAligned(raw)
     }
@@ -1497,6 +1496,9 @@ struct ComicPage: View {
                         .frame(width: contentW, height: fullH)
                         .offset(y: -cropTop)
                         .frame(width: contentW, height: pageH, alignment: .top)
+                        .clipped()
+                        // 居中放进屏幕宽度：边距为负（放大）时左右多出来的部分被裁掉，不会把页面顶出屏幕
+                        .frame(width: screenW, height: pageH, alignment: .center)
                         .clipped()
                         // 黑底：万一还剩不到 1 像素的缝，露出来的是黑，白色漫画页上看不出灰线
                         .background(Color.black)
