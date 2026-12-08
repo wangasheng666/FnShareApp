@@ -78,14 +78,17 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         finishedNote = ""
         // 爬取期间别锁屏：一锁屏系统会把后台的下载/上传掐掉，看起来就像「闪退，什么都没存」
         UIApplication.shared.isIdleTimerDisabled = true
+        FnCrashTrace.install()
         task = Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.run(url: url, cfg: cfg, server: server, password: password,
                                    folder: folder, onFinish: onFinish)
             } catch {
+                FnCrashTrace.step("run 抛出：\(error.localizedDescription)")
                 self.say("失败：\(error.localizedDescription)")
             }
+            FnCrashTrace.step("run 结束")
             UIApplication.shared.isIdleTimerDisabled = false
             self.running = false
             self.task = nil
@@ -96,7 +99,8 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: ComicCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v206 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v208 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        FnCrashTrace.step("run 开始")
         say(cfg.directHTML ? "打开详情页…（直接 HTML 直读）" : "打开详情页…")
         try await loadPage(url, direct: cfg.directHTML)
 
@@ -160,21 +164,30 @@ final class ComicPageCrawler: NSObject, ObservableObject {
 
         // 3. 本地只留一个「边下边写」的 zip：图片不再散落成文件，下载完直接进包
         say("准备本地包…")
+        FnCrashTrace.step("3 zip: 准备本地包")
         let base = localBase(title: rawTitle)
         let zipURL = base.appendingPathComponent("\(rawTitle).zip")
         say("包路径：\(zipURL.path)")
+        FnCrashTrace.step("3 zip: 路径 \(zipURL.lastPathComponent)")
         var zipOpt: FnZipWriter?
         if FileManager.default.fileExists(atPath: zipURL.path) {
             do {
                 say("正在读已有包的目录…")
+                FnCrashTrace.step("3 zip: 读目录")
                 zipOpt = try FnZipWriter.resume(at: zipURL)
+                FnCrashTrace.step("3 zip: 读目录成功")
             } catch {
                 say("旧包不能用（\(errText(error))），删掉重建，这轮从第 1 章重下")
+                FnCrashTrace.step("3 zip: 读目录失败 \(errText(error))")
                 try? FileManager.default.removeItem(at: zipURL)
+                FnCrashTrace.step("3 zip: 已删除旧包")
             }
         }
+        FnCrashTrace.step("3 zip: 开始建包")
         let zip = try zipOpt ?? FnZipWriter.create(at: zipURL)
+        FnCrashTrace.step("3 zip: 建包完成")
         say("包已就绪：\(zip.count) 个条目，正文 \(byteText(Int(zip.dataEnd)))")
+        FnCrashTrace.step("3 zip: 包已就绪 \(zip.count)")
         if zip.count > 0 {
             say("续抓：本地已有包，只补缺的")
         }
@@ -184,9 +197,12 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             let coverName = "\(rawTitle).JPEG"
             var coverData: Data?
             do {
+                FnCrashTrace.step("4 封面: 开始下载")
                 let d = try await Self.fetchData(cu, referer: url.absoluteString)
+                FnCrashTrace.step("4 封面: 下载完 \(d.count) 字节")
                 if isImageData(d) { coverData = d }
             } catch {
+                FnCrashTrace.step("4 封面: 直连失败 \(error.localizedDescription)，走网页")
                 if let d = try? await fetchViaWeb(cu, web: web), isImageData(d) { coverData = d }
             }
             if let d = coverData {
@@ -247,8 +263,10 @@ final class ComicPageCrawler: NSObject, ObservableObject {
             if Task.isCancelled { throw CrawlError.message("已取消") }
             let chapterName = ch.0.isEmpty ? "第\(ci + 1)話" : ch.0
             say("[\(ci + 1)/\(sorted.count)] \(chapterName)")
+            FnCrashTrace.step("章 \(ci + 1) 开始")
             do {
                 try await loadPage(ch.1, direct: cfg.directHTML)
+                FnCrashTrace.step("章 \(ci + 1) 页面已加载")
             } catch {
                 say("  章节页打不开：\(error.localizedDescription)")
                 badCount += 1
@@ -324,7 +342,9 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                 let done = min(chunk + 6, jobs.count)
                 progress = ((Double(ci) + Double(done) / Double(max(1, jobs.count))) / Double(sorted.count)) * 0.5
                 status = "[\(ci + 1)/\(sorted.count)] \(chapterName) · \(done)/\(jobs.count)"
+                FnCrashTrace.step("章 \(ci + 1) 进度 \(done)/\(jobs.count)")
             }
+            FnCrashTrace.step("章 \(ci + 1) 图片下完，准备回收 WebView")
             // 这一章的图下完，把网页容器整个拆掉重建：不清的话 29 章下来的图片会被 WebKit 一路缓存，
             // 收尾时内存爆掉就是「第 29 章完成瞬间闪退、什么都没有」
             await recycleWeb()
@@ -946,8 +966,14 @@ final class FnZipWriter {
     func contains(_ name: String) -> Bool { entries.contains { $0.name == name } }
 
     static func create(at url: URL) throws -> FnZipWriter {
-        FileManager.default.createFile(atPath: url.path, contents: nil)
-        return FnZipWriter(fh: try FileHandle(forUpdating: url))
+        FnCrashTrace.step("create 1: createFile 开始")
+        let made = FileManager.default.createFile(atPath: url.path, contents: nil)
+        FnCrashTrace.step("create 2: createFile=\(made)")
+        let fh = try FileHandle(forUpdating: url)
+        FnCrashTrace.step("create 3: 句柄已打开")
+        let w = FnZipWriter(fh: fh)
+        FnCrashTrace.step("create 4: 对象已建好")
+        return w
     }
 
     /// 有旧包就续上（旧包坏了就重建），没有就新建
@@ -1598,5 +1624,58 @@ final class FnTrustDelegate: NSObject, URLSessionDelegate {
         } else {
             completionHandler(.performDefaultHandling, nil)
         }
+    }
+}
+
+// MARK: - 崩溃追踪（写成独立文件，闪退后也能看到卡在哪一步、崩在哪个栈帧）
+
+enum FnCrashTrace {
+    private static var fd: Int32 = -1
+    private static let lock = NSLock()
+
+    static func install() {
+        if fd >= 0 { return }
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let dir = docs.appendingPathComponent("漫画爬取", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let path = dir.appendingPathComponent("崩溃追踪.txt").path
+        fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        if fd < 0 { return }
+
+        NSSetUncaughtExceptionHandler { e in
+            let s = "【OC 异常】" + e.name.rawValue + " " + (e.reason ?? "") + "\n" +
+                Thread.callStackSymbols.joined(separator: "\n") + "\n"
+            raw(s)
+        }
+        for sig in [SIGILL, SIGSEGV, SIGBUS, SIGABRT, SIGTRAP, SIGFPE] {
+            signal(sig) { s in
+                let text = "【信号 \(s)】\n" + Thread.callStackSymbols.joined(separator: "\n") + "\n"
+                raw(text)
+                signal(s, SIG_DFL)
+                raise(s)
+            }
+        }
+        step("追踪已启用")
+    }
+
+    private static func raw(_ s: String) {
+        guard fd >= 0 else { return }
+        let d = Data(s.utf8)
+        d.withUnsafeBytes { buf in
+            if let base = buf.baseAddress, buf.count > 0 {
+                _ = write(fd, base, buf.count)
+            }
+        }
+        _ = fsync(fd)
+    }
+
+    static func step(_ s: String) {
+        guard fd >= 0 else { return }
+        lock.lock()
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss.SSS"
+        raw("[\(df.string(from: Date()))] \(s)\n")
+        lock.unlock()
     }
 }
