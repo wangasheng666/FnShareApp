@@ -1332,16 +1332,16 @@ struct BrowseView: View {
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(FnColor.ink)
 
-            Text("视频码流原样搬运（不解码不重编码）：4K 还是 4K，画质一点不掉\n只重排容器 + 写全索引，系统播放器能硬解、拖动秒到位\n音轨不是 AAC 的会转成 AAC 192k（画面不动）")
+            Text("视频码流原样搬运（不解码不重编码）：4K 还是 4K，画质一点不掉\n只重排容器 + 写全索引，让系统播放器能定位、拖动秒到位\n4K HEVC 10bit 这类编码在 App 的 VLC 里仍然只能软解——要真硬解选下面的第二个")
                 .font(.system(size: 11))
                 .foregroundStyle(FnColor.meta)
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 14)
 
-            Text("输出到同一文件夹，名字加「_硬解.mp4」")
-
+            Text("输出到同一文件夹：无损版加「_硬解.mp4」· 硬解版加「_硬解H264.mp4」")
                 .font(.system(size: 11))
                 .foregroundStyle(FnColor.meta)
+                .multilineTextAlignment(.center)
 
             if skipped > 0 {
                 Text("其中 \(skipped) 个是 mkv/avi 等容器，这一版先跳过")
@@ -1349,12 +1349,19 @@ struct BrowseView: View {
                     .foregroundStyle(.orange)
             }
 
-            FnButton(title: hardRunning ? "正在转换…" : "开始转换", style: .blue) {
-                startHardConvert()
+            FnButton(title: hardRunning ? "正在转换…" : "无损转封装（不改画质）", style: .blue) {
+                startHardConvert(reencode: false)
             }
-            .frame(width: 180)
+            .frame(width: 240)
             .disabled(hardRunning || usable.isEmpty)
             .opacity((hardRunning || usable.isEmpty) ? 0.5 : 1)
+
+            FnButton(title: hardRunning ? "正在转换…" : "转 H.264 8bit（真硬解·略掉画质）", style: .green) {
+                startHardConvert(reencode: true)
+            }
+            .frame(width: 270)
+            .disabled(hardRunning || usable.isEmpty)
+            .opacity((hardRunning || usable.isEmpty) ? 0.6 : 1)
 
             HStack(spacing: 10) {
                 FnLogButton(label: "运行/崩溃日志")
@@ -1365,15 +1372,16 @@ struct BrowseView: View {
 
             Spacer()
         }
-        .presentationDetents([.height(340)])
+        .presentationDetents([.height(420)])
     }
 
-    private func startHardConvert() {
+    private func startHardConvert(reencode: Bool) {
+        let modeName = reencode ? "H.264 硬解版" : "无损转封装"
         guard let server else { model.toast("还没连上共享"); return }
         guard !hardRunning else { return }
         let items = hardTargets
         guard !items.isEmpty else { model.toast("先在卡片标题上长按进入选择，选中要转换的视频"); return }
-        FnLog.log("转换", "开始：选中 \(items.count) 个视频，共享 \(server.share)")
+        FnLog.log("转换", "开始（\(modeName)）：选中 \(items.count) 个视频，共享 \(server.share)")
         showHardConvert = false
         hardRunning = true
         syncVisible = true
@@ -1408,50 +1416,88 @@ struct BrowseView: View {
                 let baseName = (it.name as NSString).deletingPathExtension
                 let tmpOut = fm.temporaryDirectory
                     .appendingPathComponent("hc_" + UUID().uuidString + "_" + baseName + ".mp4")
+
+                // 空间预检：输入 + 输出 ≈ 2 倍大小，不够就直接说清楚，别下到一半才炸
+                let need = it.size * 2 + 300 * 1024 * 1024
+                let free: Int64 = (try? fm.temporaryDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+                    .volumeAvailableCapacityForImportantUsage ?? 0
+                if need > 0, free < need {
+                    fail += 1
+                    let needGB = Double(need) / 1_073_741_824
+                    let freeGB = Double(free) / 1_073_741_824
+                    FnLog.log("转换", "跳过 \(it.name)：空间不够，需要 \(String(format: "%.1f", needGB)) GB，只剩 \(String(format: "%.1f", freeGB)) GB")
+                    await MainActor.run { self.syncLabel = "空间不够，跳过 \(it.name)" }
+                    continue
+                }
+
+                let started = Date()
                 do {
                     // 1. NAS → 本地（自己读、自己转、自己传回，不碰原文件）
                     FnLog.log("转换", "下载 \(it.name)（\(it.sizeText)）")
                     try await SMBStore.shared.downloadChunkedWithRetry(
                         server: server, password: pwd, path: it.path, to: tmpSrc,
-                        expectedSize: it.size, attempts: 2, perAttemptSeconds: 40
+                        expectedSize: it.size, attempts: 3, perAttemptSeconds: 60
                     ) { done, all in
                         let frac = all > 0 ? Double(done) / Double(all) : 0
+                        let secs = max(0.2, Date().timeIntervalSince(started))
+                        let mbs = Double(done) / 1_048_576 / secs
+                        let eta = mbs > 0.5 && all > done ? Double(all - done) / 1_048_576 / mbs : 0
                         DispatchQueue.main.async {
                             self.syncValue = base + frac * 0.45 / Double(total)
-                            self.syncLabel = "下载 \(i + 1)/\(total)：\(it.name)  \(Int(frac * 100))%"
+                            self.syncLabel = "下载 \(i + 1)/\(total)：\(it.name)  \(Int(frac * 100))% · \(String(format: "%.1f", mbs)) MB/s"
+                                + (eta > 1 ? " · 约剩 \(Int(eta / 60)):\(String(format: "%02d", Int(eta) % 60))" : "")
                         }
                     }
 
-                    // 2. 本地转封装（视频原样、音轨按需转 AAC）
-                    try await HardConvert.convert(local: tmpSrc, to: tmpOut,
-                                                  note: { s in FnLog.log("转换", "\(it.name) · \(s)") },
-                                                  progress: { p in
-                        DispatchQueue.main.async {
-                            self.syncValue = base + (0.45 + p * 0.35) / Double(total)
-                            self.syncLabel = "转封装 \(i + 1)/\(total)：\(it.name)  \(Int(p * 100))%"
-                        }
-                    })
+                    // 2. 本地转：无损直通 或 重编码成 H.264 8bit
+                    let convStart = Date()
+                    if reencode {
+                        try await HardConvert.reencodeH264(local: tmpSrc, to: tmpOut,
+                                                           note: { s in FnLog.log("转换", "\(it.name) · \(s)") },
+                                                           progress: { p in
+                            let secs = max(0.2, Date().timeIntervalSince(convStart))
+                            DispatchQueue.main.async {
+                                self.syncValue = base + (0.45 + p * 0.35) / Double(total)
+                                self.syncLabel = "重编码 H.264 \(i + 1)/\(total)：\(it.name)  \(Int(p * 100))% · 已用 \(Int(secs))s"
+                            }
+                        })
+                    } else {
+                        try await HardConvert.convert(local: tmpSrc, to: tmpOut,
+                                                      note: { s in FnLog.log("转换", "\(it.name) · \(s)") },
+                                                      progress: { p in
+                            DispatchQueue.main.async {
+                                self.syncValue = base + (0.45 + p * 0.35) / Double(total)
+                                self.syncLabel = "转封装 \(i + 1)/\(total)：\(it.name)  \(Int(p * 100))%"
+                            }
+                        })
+                    }
 
                     // 3. 传回 NAS（同目录，重名自动加序号）
-                    var outName = baseName + "_硬解.mp4"
+                    let suffix = reencode ? "_硬解H264" : "_硬解"
+                    var outName = baseName + suffix + ".mp4"
                     var outPath = FnUtils.join(FnUtils.parentPath(it.path), outName)
                     var n = 2
                     var exists = await SMBStore.shared.exists(server: server, password: pwd, path: outPath)
                     while exists && n <= 20 {
-                        outName = baseName + "_硬解\(n).mp4"
+                        outName = baseName + suffix + "\(n).mp4"
                         outPath = FnUtils.join(FnUtils.parentPath(it.path), outName)
                         exists = await SMBStore.shared.exists(server: server, password: pwd, path: outPath)
                         n += 1
                     }
+                    let upStart = Date()
                     try await SMBStore.shared.uploadChunked(server: server, password: pwd,
-                                                            from: tmpOut, to: outPath) { done, all in
+                                                            from: tmpOut, to: outPath,
+                                                            chunk: 8 * 1024 * 1024) { done, all in
                         let frac = all > 0 ? Double(done) / Double(all) : 0
+                        let secs = max(0.2, Date().timeIntervalSince(upStart))
+                        let mbs = Double(done) / 1_048_576 / secs
                         DispatchQueue.main.async {
                             self.syncValue = base + (0.80 + frac * 0.20) / Double(total)
-                            self.syncLabel = "上传 \(i + 1)/\(total)：\(outName)  \(Int(frac * 100))%"
+                            self.syncLabel = "上传 \(i + 1)/\(total)：\(outName)  \(Int(frac * 100))% · \(String(format: "%.1f", mbs)) MB/s"
                         }
                     }
-                    FnLog.log("转换", "完成 \(it.name) → \(outName)")
+                    let cost = Int(Date().timeIntervalSince(started))
+                    FnLog.log("转换", "完成 \(it.name) → \(outName) · 总耗时 \(cost / 60) 分 \(cost % 60) 秒")
                     ok += 1
                 } catch {
                     fail += 1
@@ -1464,14 +1510,14 @@ struct BrowseView: View {
 
             await MainActor.run {
                 self.syncValue = 1
-                self.syncLabel = "格式转换完成"
+                self.syncLabel = "\(modeName)完成"
                 self.syncVisible = false
                 self.hardRunning = false
                 let skipNote = skip > 0 ? "，跳过 \(skip) 个" : ""
-                self.model.toast(fail == 0 ? "转换完成：成功 \(ok)\(skipNote)"
+                self.model.toast(fail == 0 ? "\(modeName)完成：成功 \(ok)\(skipNote)"
                                           : "完成 \(ok) 个，失败 \(fail) 个\(skipNote)")
             }
-            FnLog.log("转换", "结束：成功 \(ok) 失败 \(fail) 跳过 \(skip)")
+            FnLog.log("转换", "结束（\(modeName)）：成功 \(ok) 失败 \(fail) 跳过 \(skip)")
             await load()
         }
     }

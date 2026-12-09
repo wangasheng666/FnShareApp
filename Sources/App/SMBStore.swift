@@ -362,6 +362,7 @@ actor SMBStore {
                          expectedSize: Int64 = 0,
                          chunkTimeout: Double = 8,
                          partTag: String = "",
+                         startOffset: Int64 = 0,
                          useBackupConnection: Bool = false,
                          progress: ((Int64, Int64) -> Void)? = nil) async throws {
         let c = useBackupConnection
@@ -377,17 +378,24 @@ actor SMBStore {
             if s > 0 { total = s }
         }
 
-        // 每次尝试用独立的临时文件：上一次被超时放弃的读取可能还在写它自己那个，
-        // 绝不能和这一把写同一个路径
+        // 临时文件：默认每次清空重来；给了 startOffset 就说明这是一段已经存在的「前半截」，
+        // 接着往后写（断点续传），绝不把前面的字节重下一遍
         let tmp = URL(fileURLWithPath: dest.path + ".part" + partTag)
         let fm = FileManager.default
-        try? fm.removeItem(at: tmp)
-        fm.createFile(atPath: tmp.path, contents: nil)
+        if startOffset > 0, fm.fileExists(atPath: tmp.path) {
+            // 已存在的前缀，直接接着写
+        } else {
+            try? fm.removeItem(at: tmp)
+            fm.createFile(atPath: tmp.path, contents: nil)
+        }
         let fh = try FileHandle(forWritingTo: tmp)
+        if startOffset > 0 {
+            try? fh.seek(toOffset: UInt64(startOffset))
+        }
 
         // 硬上限防死循环：知道大小就按大小，不知道最多读 1GB
         let limit: Int64 = total > 0 ? total : 1024 * 1024 * 1024
-        var offset: Int64 = 0
+        var offset: Int64 = startOffset
         do {
             while offset < limit {
                 if Task.isCancelled {
@@ -409,14 +417,15 @@ actor SMBStore {
             }
         } catch {
             try? fh.close()
-            try? fm.removeItem(at: tmp)
+            // 大文件的残片留着（下一次尝试要断点续传），小文件照旧删掉、别留垃圾
+            if total <= 8 * 1024 * 1024 { try? fm.removeItem(at: tmp) }
             throw error
         }
         try? fh.close()
 
         // 拿到真实大小却没读够，说明中途断了，不能留一张「半张图」冒充完整
         if total > 0 && offset < total {
-            try? fm.removeItem(at: tmp)
+            if total <= 8 * 1024 * 1024 { try? fm.removeItem(at: tmp) }
             throw SMBError.denied("下载不完整（\(offset)/\(total) 字节）")
         }
         if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
@@ -440,35 +449,74 @@ actor SMBStore {
         }
     }
 
-    /// 带就地重试的分块下载：一张卡住就把这条备份连接挪进隔离区（不释放），换一条新的再来。
-    /// 单次上限故意比 AMSMB2 自己的连接超时（10 秒）长一点，
-    /// 让 libsmb2 先自己超时返回错误，这样不会留下还在 poll 的僵尸线程
+    /// 带就地重试的分块下载：一块卡住就把这条连接挪进隔离区（不释放），换一条新的再来。
+    /// v244 起三处改动：
+    ///  1. 整体超时不再一刀切固定秒数：按文件大小自适应（最少给 30 秒 + 按 8MB/s 估的前置时间），
+    ///     大文件（几个 GB）不会被 40 秒硬墙砍死（这就是迪迦那个 3.59GB 报「超时（40 秒没有响应）」的原因）；
+    ///  2. 块大小默认 4MB（原来 256KB，3.59GB 要一万五千多次 SMB 往返）；
+    ///  3. 重试时把上一把的残片直接改名接上，从断点继续传，不再从头下一遍。
     func downloadChunkedWithRetry(server: ServerConfig, password: String, path: String, to dest: URL,
-                                  expectedSize: Int64 = 0, attempts: Int = 2,
+                                  expectedSize: Int64 = 0, attempts: Int = 3,
                                   perAttemptSeconds: Double = 15,
-                                  chunkTimeout: Double = 6,
+                                  chunkTimeout: Double = 20,
+                                  chunk: Int = 4 * 1024 * 1024,
                                   progress: ((Int64, Int64) -> Void)? = nil) async throws {
         var lastError: Error = SMBError.denied("下载失败")
         let tries = max(1, attempts)
-        // 单块超时必须短于整体超时，否则整轮只会被外层一刀切掉，
-        // 底层那次读还挂在 poll 上，成了僵尸
-        let blockTimeout = chunkTimeout > 0 ? chunkTimeout : max(1.2, perAttemptSeconds * 0.6)
+        let fm = FileManager.default
+
+        // 先问一次真实大小，用来算超时预算和判断残片是不是「还差一截」
+        var total: Int64 = max(0, expectedSize)
+        if let c = try? await backupClient(server, password: password),
+           let attrs = try? await c.attributesOfItem(atPath: path) {
+            if let v = attrs[.fileSizeKey] as? NSNumber, v.int64Value > 0 { total = v.int64Value }
+            else if let v = attrs[.fileSizeKey] as? Int, v > 0 { total = Int64(v) }
+        }
+
+        // 超时预算：至少给 30 秒，再按 8MB/s 的保守估算加上「按大小该花的时间」
+        let autoBudget: Double = total > 0
+            ? 30 + Double(total) / Double(8 * 1024 * 1024)
+            : 120
+        let budget = max(perAttemptSeconds, autoBudget)
+        let blockTimeout = chunkTimeout > 0 ? chunkTimeout : 20
+
         for i in 0..<tries {
             if Task.isCancelled { throw CancellationError() }
+            var start: Int64 = 0
             if i > 0 {
                 // 上一把没正常结束：把这条连接关进隔离区（只搬引用，绝不析构），下次新建
                 quarantineBackupConnection(server)
                 try? await Task.sleep(nanoseconds: 500_000_000)
+                // 把上一把留下的残片改成这一把的文件名（同盘改名，瞬间完成），从断点续传
+                let prev = dest.path + ".part_try\(i - 1)"
+                if let attrs = try? fm.attributesOfItem(atPath: prev),
+                   let sz = attrs[.size] as? NSNumber, sz.int64Value > 0 {
+                    let have = sz.int64Value
+                    let keep = total > 0 ? min(have, total) : have
+                    if total <= 0 || keep < total {
+                        let newPath = dest.path + ".part_try\(i)"
+                        try? fm.removeItem(atPath: newPath)
+                        do {
+                            try fm.moveItem(atPath: prev, toPath: newPath)
+                            start = keep
+                            FnLog.log("下载", "断点续传：已有 \(keep / 1024 / 1024) MB，从第 \(keep) 字节接着下")
+                        } catch {
+                            // 改名失败就当没有残片，从头下
+                        }
+                    }
+                }
             }
             do {
-                try await fnWithTimeout(seconds: perAttemptSeconds) {
+                try await fnWithTimeout(seconds: budget) {
                     try await self.downloadChunked(server: server, password: password, path: path,
-                                                   to: dest, expectedSize: expectedSize,
+                                                   to: dest, chunk: chunk, expectedSize: total,
                                                    chunkTimeout: blockTimeout,
                                                    partTag: "_try\(i)",
+                                                   startOffset: start,
                                                    useBackupConnection: true,
                                                    progress: progress)
                 }
+                try? fm.removeItem(atPath: dest.path + ".part_try\(i - 1)")
                 return
             } catch {
                 lastError = error
