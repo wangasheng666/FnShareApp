@@ -76,7 +76,7 @@ enum MP4Writer {
         fh.write(ftyp)
         // 预留 moov 的位置：这样数据只写一遍，不用落临时文件再拷一次；
         // 尾部用 free 盒子把没用到的预留空间填平（盒子序列保持合法）。
-        let reserve = 512 * 1024
+        let reserve = 2 * 1024 * 1024
         let mdatHeaderPos = ftyp.count + reserve
         let dataStart = mdatHeaderPos + 8
         fh.write(zeros(reserve + 8))
@@ -159,22 +159,31 @@ enum MP4Writer {
                             width: Int(dims.width), height: Int(dims.height),
                             audioRate: audioRate, audioChannels: audioChannels,
                             audioObjectType: audioObjectType, srIdx: srIdx)
-        guard moov.count + 16 <= reserve else {
-            throw MP4WriteError.message("moov 太大（\(moov.count / 1024) KB），放不进预留区")
-        }
-        // 回填到 ftyp 后面：moov 在前 = fast-start，播放器不用扫到文件尾就能开播
-        try fh.seek(toOffset: UInt64(ftyp.count))
-        fh.write(moov)
-        let pad = reserve - moov.count
-        if pad >= 8 {
-            var freeBox = be32(pad)
-            freeBox.append(tag("free"))
-            freeBox.append(zeros(pad - 8))
-            fh.write(freeBox)
+        if moov.count + 16 <= reserve {
+            // 回填到 ftyp 后面：moov 在前 = fast-start，播放器不用扫到文件尾就能开播
+            try fh.seek(toOffset: UInt64(ftyp.count))
+            fh.write(moov)
+            let pad = reserve - moov.count
+            if pad >= 8 {
+                var freeBox = be32(pad)
+                freeBox.append(tag("free"))
+                freeBox.append(zeros(pad - 8))
+                fh.write(freeBox)
+            } else {
+                fh.write(zeros(pad))
+            }
+            _ = try fh.seekToEnd()
         } else {
-            fh.write(zeros(pad))
+            // 超长视频（样本表极大）预留区放不下：预留区整个填 free，moov 照旧追加到尾部
+            try fh.seek(toOffset: UInt64(ftyp.count))
+            var freeBox = be32(reserve)
+            freeBox.append(tag("free"))
+            freeBox.append(zeros(reserve - 8))
+            fh.write(freeBox)
+            _ = try fh.seekToEnd()
+            fh.write(moov)
+            onNote("moov 超出预留区（\(moov.count / 1024) KB），本集 moov 放在文件尾（非 fast-start）")
         }
-        _ = try fh.seekToEnd()
         try? fh.synchronize()
 
         let attrs = (try? FileManager.default.attributesOfItem(atPath: out.path)) ?? [:]
