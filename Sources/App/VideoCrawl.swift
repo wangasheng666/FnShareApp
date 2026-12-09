@@ -136,7 +136,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: VideoCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v236 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v237 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("video run 开始")
         say("打开视频页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -778,29 +778,49 @@ final class VideoPageCrawler: NSObject, ObservableObject {
         }
 
         var totalBytes = 0
-        for (i, seg) in segs.enumerated() {
+        // 4 路并发拉分片：单片 ~5MB、纯网络耗时，串行拉 49 片就是 49 个往返。
+        // 并发后仍按 k 顺序落盘，文件名 / 顺序 / 解密索引都不变。
+        let batchSize = 4
+        var i = 0
+        while i < segs.count {
             if Task.isCancelled { throw VideoCrawlError.message("已取消") }
-            guard let su = ComicPageCrawler.absURL(seg.1, base: playlistURL) else {
-                throw VideoCrawlError.message("分片地址不合法：\(seg.1)")
-            }
-            var data = try await fetchBytes(su, referer: referer)
-            if let keyData {
-                guard let dec = aes128Decrypt(data, key: keyData, iv: aesIV(keyIV, index: i)) else {
-                    throw VideoCrawlError.message("分片解密失败（第 \(i + 1) 片）：检查密钥地址是否需要 Referer")
+            let end = min(i + batchSize, segs.count)
+            let idxs = Array(i..<end)
+            var got: [(Int, Data)] = []
+            try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+                for k in idxs {
+                    let segURLText = segs[k].1
+                    group.addTask {
+                        guard let su = ComicPageCrawler.absURL(segURLText, base: playlistURL) else {
+                            throw VideoCrawlError.message("分片地址不合法：\(segURLText)")
+                        }
+                        return (k, try await Self.fetchBytes(su, referer: referer))
+                    }
                 }
-                data = dec
+                for try await r in group { got.append(r) }
             }
-            if i == 0 {
-                // 验一下：MPEG-TS 每 188 字节一个 0x47 同步字节；解不开就会对不上
-                let ok = data.count > 376 && data[0] == 0x47 && data[188] == 0x47
-                let head = data.prefix(8).map { String(format: "%02x", $0) }.joined()
-                onNote("首片校验：\(ok ? "TS 正常" : "不是 TS")（\(head)）")
+            got.sort { $0.0 < $1.0 }
+            for (k, raw) in got {
+                var data = raw
+                if let keyData {
+                    guard let dec = aes128Decrypt(data, key: keyData, iv: aesIV(keyIV, index: k)) else {
+                        throw VideoCrawlError.message("分片解密失败（第 \(k + 1) 片）：检查密钥地址是否需要 Referer")
+                    }
+                    data = dec
+                }
+                if k == 0 {
+                    // 验一下：MPEG-TS 每 188 字节一个 0x47 同步字节；解不开就会对不上
+                    let ok = data.count > 376 && data[0] == 0x47 && data[188] == 0x47
+                    let head = data.prefix(8).map { String(format: "%02x", $0) }.joined()
+                    onNote("首片校验：\(ok ? "TS 正常" : "不是 TS")（\(head)）")
+                }
+                let name = String(format: "seg_%05d.ts", k)
+                try data.write(to: work.appendingPathComponent(name))
+                totalBytes += data.count
             }
-            let name = String(format: "seg_%05d.ts", i)
-            try data.write(to: work.appendingPathComponent(name))
-            totalBytes += data.count
-            if i % 15 == 0 || i == segs.count - 1 {
-                onNote("下载分片 \(i + 1)/\(segs.count)（\(totalBytes / 1024) KB）")
+            i = end
+            if i % 15 == 0 || i >= segs.count {
+                onNote("下载分片 \(i)/\(segs.count)（\(totalBytes / 1024) KB）")
             }
         }
 
@@ -1082,6 +1102,7 @@ extension VideoPageCrawler: WKNavigationDelegate {
         finishLoad(error)
     }
 }
+
 
 
 

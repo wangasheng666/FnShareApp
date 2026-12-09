@@ -71,14 +71,16 @@ enum MP4Writer {
         }
         defer { try? fh.close() }
 
-        // ftyp + mdat 头占位
+        // ftyp + 预留区（moov 最后回填到这里） + mdat
         let ftyp = makeFtyp()
         fh.write(ftyp)
-        var pos = ftyp.count
-        let mdatHeaderPos = pos
-        fh.write(zeros(8))
-        pos += 8
-        let dataStart = pos
+        // 预留 moov 的位置：这样数据只写一遍，不用落临时文件再拷一次；
+        // 尾部用 free 盒子把没用到的预留空间填平（盒子序列保持合法）。
+        let reserve = 512 * 1024
+        let mdatHeaderPos = ftyp.count + reserve
+        let dataStart = mdatHeaderPos + 8
+        fh.write(zeros(reserve + 8))
+        var pos = dataStart
 
         var vOffsets: [Int] = [], vSizes: [Int] = [], vDurs: [Int] = [], vSync: [Bool] = []
         var aOffsets: [Int] = [], aSizes: [Int] = []
@@ -157,7 +159,22 @@ enum MP4Writer {
                             width: Int(dims.width), height: Int(dims.height),
                             audioRate: audioRate, audioChannels: audioChannels,
                             audioObjectType: audioObjectType, srIdx: srIdx)
+        guard moov.count + 16 <= reserve else {
+            throw MP4WriteError.message("moov 太大（\(moov.count / 1024) KB），放不进预留区")
+        }
+        // 回填到 ftyp 后面：moov 在前 = fast-start，播放器不用扫到文件尾就能开播
+        try fh.seek(toOffset: UInt64(ftyp.count))
         fh.write(moov)
+        let pad = reserve - moov.count
+        if pad >= 8 {
+            var freeBox = be32(pad)
+            freeBox.append(tag("free"))
+            freeBox.append(zeros(pad - 8))
+            fh.write(freeBox)
+        } else {
+            fh.write(zeros(pad))
+        }
+        _ = try fh.seekToEnd()
         try? fh.synchronize()
 
         let attrs = (try? FileManager.default.attributesOfItem(atPath: out.path)) ?? [:]
