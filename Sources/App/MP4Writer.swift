@@ -115,7 +115,7 @@ enum MP4Writer {
                 if x.dts < base { x.dts = base }
                 if let p = pending {
                     let dur = max(1, x.dts - p.dts)
-                    lastDur = dur
+                    lastDur = Int(dur)
                     writeVideo(fh: fh, pos: &pos, sample: p, dur: Int(dur),
                                offsets: &vOffsets, sizes: &vSizes, durs: &vDurs, sync: &vSync)
                     videoCount += 1
