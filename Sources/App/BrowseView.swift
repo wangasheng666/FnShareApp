@@ -511,8 +511,8 @@ struct BrowseView: View {
             // 第二行：当前路径（可横滑、每段可点）+ 右侧「…」
             HStack(spacing: 8) {
                 Text("当前路径：")
-                    .font(.system(size: 15))
-                    .foregroundStyle(FnColor.blueLight)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.black)
                     .fixedSize()
 
                 FnBreadcrumb(segs: crumbSegs, maxWidth: 205) { p in goto(p) }

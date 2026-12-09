@@ -222,8 +222,8 @@ struct HomeView: View {
             // 第二行：当前路径（可横向滑动、可点）+ 右侧「…」
             HStack(spacing: 8) {
                 Text("当前路径：")
-                    .font(.system(size: 15))
-                    .foregroundStyle(FnColor.blueLight)
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.black)
                     .fixedSize()
 
                 FnBreadcrumb(segs: [FnCrumbSeg(title: "【所有共享磁盘/目录】", path: nil)], maxWidth: 205) { _ in }
