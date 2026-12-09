@@ -8,6 +8,8 @@ struct FnShareApp: App {
     init() {
         // 白色底：与网页版一致的浅色外观
         UITableView.appearance().backgroundColor = .clear
+        // 运行日志 + 崩溃日志（Documents/日志/ 下，App 里点「日志」也能看）
+        FnLog.shared.install()
     }
 
     var body: some Scene {

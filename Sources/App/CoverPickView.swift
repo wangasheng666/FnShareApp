@@ -202,6 +202,7 @@ final class FnScrubEngine: ObservableObject {
 
     private func seekOnce(_ p: Double) {
         guard let player else { return }
+        let before = Double(player.time.intValue) / 1000.0
         player.position = Float(p)
 
         // 等时间码真的走到目标附近（1.2 秒封顶；太短会把「慢但正常」的定位误判成卡死）
@@ -228,6 +229,10 @@ final class FnScrubEngine: ObservableObject {
             usleep(900_000)
         }
         player.pause()
+        let after = Double(player.time.intValue) / 1000.0
+        let lengthSec = Double(player.media?.length.intValue ?? 0) / 1000.0
+        FnLog.log("手动", String(format: "定位 %.4f：%.2fs → %.2fs（时长 %.2fs）landed=%@",
+                                p, before, after, lengthSec, landed ? "是" : "否"))
 
         if landed {
             missCount = 0
@@ -367,6 +372,7 @@ struct CoverPickView: View {
                     .truncationMode(.middle)
             }
             Spacer(minLength: 0)
+            FnLogButton()
             Button("关闭") { dismiss() }
                 .font(.system(size: 15))
                 .foregroundStyle(FnColor.blueLight)
@@ -536,8 +542,10 @@ struct CoverPickView: View {
     private func start() {
         guard let url = FnUtils.smbURL(server: server, path: item.path, password: password) else {
             note = "路径无效"
+            FnLog.log("手动", "打开失败：路径无效 \(item.path)")
             return
         }
+        FnLog.log("手动", "打开：\(item.name) · \(item.path)")
         // 抽帧专用参数：小缓存 + 关音频 —— 定位不会因为等缓冲而卡住
         controller.openForScrub(url, autoplay: true)
         scrub.attach(controller.player, url: url)
@@ -606,53 +614,49 @@ struct CoverPickView: View {
     }
 
     /// 预览帧 = 「滑条当前位置对应的那一帧」。
-    /// v239 起走精确取帧（新开媒体用 :start-time 定位），这样卡片上看到的就是真正会被存下来的画面；
-    /// 只有精确取帧失败时才退回「截当前播放器画面」。
+    /// v240：不再另开播放器（v239 那样会和面板播放器抢硬件解码器，拖一下就卡住、还会闪退），
+    /// 直接截面板里正在显示的画面；如果截出来和上一张一模一样（说明画布没重绘），
+    /// 就再播 600ms 让它刷新后重截，最多 3 次。每一步都写日志。
     private func capturePreview() {
         let path = tmpPath
         let player = controller.player
         let sec = max(0, Double(slider) * durationSeconds)
-        guard let url = FnUtils.smbURL(server: server, path: item.path, password: password) else { return }
-        // 走串行泵：连着拖动也只开一个播放器，且只用最新一次的结果
-        FnPreviewPump.shared.request(url: url, second: sec, tmp: path) { img in
-            if let img {
-                onPreview(img)
-                return
-            }
-            // 精确取帧彻底失败时才退回「截当前播放器画面」，保证卡片不会一片空白
-            DispatchQueue.global(qos: .userInitiated).async {
-                guard fnSnapshotFrame(player, to: path), let fallback = fnWaitImage(path) else { return }
-                DispatchQueue.main.async { onPreview(fallback) }
-            }
+        let frac = Double(slider)
+        let dur = durationSeconds
+        DispatchQueue.global(qos: .userInitiated).async {
+            FnLog.log("手动", "预览：滑条 \(String(format: "%.4f", frac)) · 时长 \(String(format: "%.2f", dur))s · 目标 \(String(format: "%.2f", sec))s")
+            guard let r = fnPanelSnapshot(player, path: path, target: sec, tag: "预览") else { return }
+            DispatchQueue.main.async { onPreview(r.0) }
         }
     }
 
     private func extract() {
         guard ready, !busy else { return }
+        let total = durationSeconds
+        guard total > 0 else {
+            note = "还没读到视频时长，稍等一下再点"
+            FnLog.log("手动", "提取中止：时长读到 0")
+            return
+        }
         busy = true
         note = "正在提取画面…"
         let path = tmpPath
         let player = controller.player
         let sec = max(0, Double(slider) * durationSeconds)
-        guard let url = FnUtils.smbURL(server: server, path: item.path, password: password) else {
-            busy = false
-            note = "路径无效"
-            return
-        }
+        let frac = Double(slider)
+        FnLog.log("手动", "提取：滑条 \(String(format: "%.4f", frac)) · 目标 \(String(format: "%.2f", sec))s · 时长 \(String(format: "%.2f", durationSeconds))s · 播放器 time=\(String(format: "%.2f", Double(player.time.intValue) / 1000))s")
         DispatchQueue.global(qos: .userInitiated).async {
-            // 和预览用同一条路径：按秒精确取帧，失败再退回截当前画面
-            var img = fnGrabExactFrame(url: url, second: sec, tmp: path)
-            if img == nil, fnSnapshotFrame(player, to: path) {
-                img = fnWaitImage(path)
+            guard let r = fnPanelSnapshot(player, path: path, target: sec, tag: "提取") else {
+                DispatchQueue.main.async {
+                    busy = false
+                    note = "提取失败（日志里能看到每一步）"
+                    FnLog.log("手动", "提取失败：截图没拿到")
+                }
+                return
             }
             DispatchQueue.main.async {
-                guard let img else {
-                    busy = false
-                    note = "提取失败，请重试"
-                    return
-                }
-                onPreview(img)
-                Task { await save(img) }
+                onPreview(r.0)
+                Task { await save(r.0) }
             }
         }
     }
@@ -692,6 +696,69 @@ struct CoverPickView: View {
         note = msg
         busy = false
         onSaved(img)
+        FnLog.log("手动", "已保存：\(target) · 手机 ok · NAS \(nasOK ? "ok" : "失败")")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { dismiss() }
     }
+}
+
+// MARK: - 面板截图（v240）
+
+/// 等截图文件写出来（返回原始字节，用来判断「两次截图是否完全一样」）
+func fnWaitData(_ path: String, timeout: Double = 2.0) -> Data? {
+    let fm = FileManager.default
+    let end = Date().addingTimeInterval(timeout)
+    while Date() < end {
+        if let d = try? Data(contentsOf: URL(fileURLWithPath: path)), !d.isEmpty { return d }
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    return nil
+}
+
+/// 记住上一张截图的内容，用来判断这次截的是不是同一帧（画布没重绘时字节完全相同）
+final class FnSnapMemo {
+    static let shared = FnSnapMemo()
+    private let lock = NSLock()
+    private var last: Data?
+    func isSame(_ d: Data) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return last == d
+    }
+    func store(_ d: Data) {
+        lock.lock(); last = d; lock.unlock()
+    }
+    func clear() {
+        lock.lock(); last = nil; lock.unlock()
+    }
+}
+
+/// 截面板里当前那一帧：拿到图 → 和上一张比较 → 一样（没重绘）就播一小段再截，最多 3 次。
+/// 只碰面板自己的播放器，不另开实例，避免抢解码器导致卡顿/闪退。
+func fnPanelSnapshot(_ player: VLCMediaPlayer, path: String, target: Double,
+                     tag: String) -> (UIImage, Data)? {
+    for attempt in 1...3 {
+        let now = Double(player.time.intValue) / 1000.0
+        FnLog.log("手动", "\(tag) 第 \(attempt) 次 · 目标 \(String(format: "%.2f", target))s · 播放器 time=\(String(format: "%.2f", now))s · \(player.isPlaying ? "播放中" : "暂停")")
+        try? FileManager.default.removeItem(atPath: path)
+        guard fnSnapshotFrame(player, to: path) else {
+            FnLog.log("手动", "\(tag)：saveVideoSnapshot 调不到")
+            return nil
+        }
+        guard let data = fnWaitData(path), let img = UIImage(data: data) else {
+            FnLog.log("手动", "\(tag)：截图文件没写出来")
+            return nil
+        }
+        if attempt < 3, FnSnapMemo.shared.isSame(data) {
+            FnLog.log("手动", "\(tag)：和上一张完全相同（画面没刷新），播 600ms 后重截")
+            player.play()
+            usleep(600_000)
+            player.pause()
+            usleep(150_000)
+            continue
+        }
+        FnSnapMemo.shared.store(data)
+        let black = fnIsNearlyBlack(img)
+        FnLog.log("手动", "\(tag)：截图 \(data.count)B · \(Int(img.size.width))x\(Int(img.size.height)) · 黑帧=\(black ? "是" : "否")")
+        return (img, data)
+    }
+    return nil
 }

@@ -1349,6 +1349,14 @@ struct BrowseView: View {
             .disabled(batchRunning || pageVideos.isEmpty || !(server != nil))
             .opacity((batchRunning || pageVideos.isEmpty) ? 0.5 : 1)
 
+            HStack(spacing: 10) {
+                FnLogButton(label: "运行/崩溃日志")
+                Text("抽完点开看每集的目标秒和实际秒")
+                    .font(.system(size: 10))
+                    .foregroundStyle(FnColor.meta)
+            }
+            .padding(.top, 2)
+
             Spacer()
         }
         .presentationDetents([.height(300)])
@@ -1359,6 +1367,7 @@ struct BrowseView: View {
         let videos = pageVideos
         guard !videos.isEmpty else { model.toast("当前页没有视频"); return }
         let sec = batchSecond
+        FnLog.log("批量", "用户设定「第 \(sec) 秒」，当前页 \(videos.count) 个视频，共享 \(server.share)")
         showBatchCover = false
         batchRunning = true
         syncVisible = true

@@ -7,142 +7,11 @@ import MobileVLCKit
 /// 两份一起落：手机「文件 App → 我的 iPhone → 飞牛共享 → 备份/共享名/原目录结构/图片/」
 /// 和 NAS 同一路径的「图片/」里各一份（同名直接覆盖）。
 ///
-/// 抽帧流程**和「手动提取封面」完全一致**（同一个播放器配置、同一个定位判定、同一个快照方法），
-/// 只是把「用户拖到某一帧」换成了「固定第 N 秒」：
-///   VLCVideoView 挂到窗口上 → 打开视频 → 等时长 → 定位到目标秒 → 等时间码到位 →
-///   短播一下让画面重绘 → 暂停 → fnSnapshotFrame + fnWaitImage 取图 → 写本地备份
-/// 之前「隐藏画布 + 边写边读 + 二次重新编码」那套抽不出画面，全部失败。
-// MARK: - 精确取帧（v239）
-
-/// 为什么不用「先播放、再 seek、再截图」：
-/// 1. 暂停态 seek 之后 VLC 的画布不会重绘，`saveVideoSnapshot` 拿到的是暂停前最后渲染的旧帧
-///    （实测：目标 20s / 45s，时间码都到了目标，截出来的却是 0.5s 那张；换成 ffmpeg 生成的标准 mp4 一样）；
-/// 2. 播放中 seek 在长文件 / smb:// 上经常落空，时间码直接回到 0，而旧代码的「到位」容差是总时长的
-///    6%（4 分钟片子就是 ±15 秒），歪了也判到位 —— 批量出来的封面就落在 42 / 129 / 215 秒这种位置。
-///
-/// 现在改成：每次取帧都**新开一个媒体，用 `:start-time` 在“打开时”就定位到目标秒**，
-/// 等时间码走进目标区间、首帧真的画出来，再暂停截图。实测目标 45s 时画面正好落在 46.0s。
-/// 失败会重开重试（最多 attempts 次），都失败才交给调用方走老路子兜底。
-func fnGrabExactFrame(url: URL, second: Double, tmp: String, attempts: Int = 3) -> UIImage? {
-    // 用「目标前 0.15 秒」作为起点：打开后还会往前解几帧，正好压回目标附近
-    let start = max(0, second - 0.15)
-    for attempt in 0..<attempts {
-        if attempt > 0 { usleep(180_000) }
-
-        // 每次重开一个真正挂在窗口上的画布 + 播放器，避免上一轮的渲染线程还没退干净
-        var host: UIView?
-        var player: VLCMediaPlayer?
-        DispatchQueue.main.sync {
-            let p = VLCMediaPlayer()
-            let v = UIView()
-            v.frame = CGRect(x: -900, y: -900, width: 320, height: 180)
-            v.backgroundColor = .black
-            v.clipsToBounds = true
-            v.isUserInteractionEnabled = false
-            fnKeyWindow()?.addSubview(v)
-            p.drawable = v
-            host = v
-            player = p
-        }
-        guard let player, let host else { return nil }
-
-        let media = VLCMedia(url: url)
-        media.addOption(":network-caching=320")
-        media.addOption(":file-caching=320")
-        media.addOption(":no-audio")
-        media.addOption(":clock-jitter=0")
-        media.addOption(":clock-synchro=0")
-        media.addOption(":no-video-title-show")
-        // 关键：定位在“打开时”完成，而不是播放中途 seek
-        media.addOption(String(format: ":start-time=%.3f", start))
-        player.media = media
-        player.play()
-
-        // 等时间码走进目标区间（打开＋定位＋首帧解码，6 秒封顶）
-        var landed = false
-        let deadline = Date().addingTimeInterval(6)
-        while Date() < deadline {
-            let cur = Double(player.time.intValue)
-            if cur >= start * 1000 - 250 { landed = true; break }
-            usleep(60_000)
-        }
-        // 再多留一点时间，让这一帧真的画上去（刚解出来的首帧常是黑的）
-        usleep(landed ? 220_000 : 700_000)
-        player.pause()
-        usleep(200_000)
-
-        let frameSec = Double(player.time.intValue) / 1000.0
-        var img: UIImage?
-        if landed, abs(frameSec - second) <= 0.8,
-           fnSnapshotFrame(player, to: tmp), let got = fnWaitImage(tmp, timeout: 2.0),
-           !fnIsNearlyBlack(got) {
-            img = got
-        }
-
-        player.stop()
-        player.media = nil
-        usleep(200_000)
-        DispatchQueue.main.sync { host.removeFromSuperview() }
-        usleep(140_000)
-
-        if let img { return img }
-    }
-    return nil
-}
-
-/// 预览取帧的串行泵：精确取帧要新开一个播放器（约 1.2 秒），用户连着拖几十次不能几十个播放器一起开。
-/// 同一时刻只跑一个，跑的过程中来了新目标就只留最新的那个（旧的丢掉），结果也只在最新时才回填。
-final class FnPreviewPump {
-    static let shared = FnPreviewPump()
-    private let queue = DispatchQueue(label: "fn.cover.preview", qos: .userInitiated)
-    private let lock = NSLock()
-    private var pendingURL: URL?
-    private var pendingSecond: Double = 0
-    private var pendingTmp: String = ""
-    private var gen = 0
-    private var deliver: ((UIImage?) -> Void)?
-    private var busy = false
-
-    func request(url: URL, second: Double, tmp: String, deliver: @escaping (UIImage?) -> Void) {
-        lock.lock()
-        pendingURL = url
-        pendingSecond = second
-        pendingTmp = tmp
-        gen += 1
-        self.deliver = deliver
-        let start = !busy
-        if start { busy = true }
-        lock.unlock()
-        if start { queue.async { self.drain() } }
-    }
-
-    private func drain() {
-        while true {
-            lock.lock()
-            guard let url = pendingURL else {
-                busy = false
-                lock.unlock()
-                return
-            }
-            let sec = pendingSecond
-            let tmp = pendingTmp
-            let g = gen
-            let cb = deliver
-            pendingURL = nil
-            lock.unlock()
-
-            let img = fnGrabExactFrame(url: url, second: sec, tmp: tmp)
-
-            lock.lock()
-            let stillLatest = (g == gen)
-            lock.unlock()
-            if stillLatest, let cb {
-                DispatchQueue.main.async { cb(img) }
-            }
-        }
-    }
-}
-
+/// v240 的抽帧流程（每一步都写进「日志」）：
+///   一整个批次只建 1 个播放器 + 1 块隐藏画布（v239 每集重建好几次，最容易把 VLC 的渲染线程搞崩）
+///   每集先试「打开即定位」：新建媒体加 `:start-time=目标秒`，等时间码进目标区间、首帧画出来，暂停截图
+///   不行再试「播放中 seek」：普通打开 → 等时长 → position 定位 → 到位后播 700ms 让画面刷新 → 暂停截图
+///   截图后会把「暂停时播放器的时间码」和目标一起写进日志，差太多就重试
 final class BatchCoverExtractor {
     struct Outcome {
         var ok = 0
@@ -158,24 +27,43 @@ final class BatchCoverExtractor {
         var out = Outcome()
         let total = videos.count
         let tmp = NSTemporaryDirectory() + "fn_batch_cover.jpg"
+        FnLog.log("批量", "开始：\(total) 集 · 目标第 \(second) 秒")
+
+        // 整个批次复用同一个播放器 + 画布。
+        // prepare/teardown 里要 DispatchQueue.main.sync 建视图/摘视图，必须在后台线程发起（在主线程会自己锁死）
+        let grabber = FnFrameGrabber()
+        let ready: Bool = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                cont.resume(returning: grabber.prepare())
+            }
+        }
+        guard ready else {
+            FnLog.log("批量", "播放器/画布没建起来，整批中止")
+            out.failed = total
+            out.failedNames = videos.map { $0.name }
+            return out
+        }
+        defer {
+            DispatchQueue.global(qos: .userInitiated).async { grabber.teardown() }
+        }
 
         for (i, video) in videos.enumerated() {
-            if isCancelled() { break }
+            if isCancelled() {
+                FnLog.log("批量", "第 \(i + 1) 集前收到取消")
+                break
+            }
             progress(i, total, video.name)
-            // 抽帧必须在后台线程做（里面要 DispatchQueue.main.sync 挂画布，主线程做会死锁）
             let data: Data? = await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
                 DispatchQueue.global(qos: .userInitiated).async {
                     let d = autoreleasepool {
-                        self.grab(server: server, password: password, video: video,
-                                  second: second, tmp: tmp)
+                        self.grab(grabber: grabber, server: server, password: password,
+                                  video: video, second: second, tmp: tmp, index: i + 1)
                     }
                     cont.resume(returning: d)
                 }
             }
             var ok = false
             if let data {
-                // 4) 两份都存：手机 备份/<共享名>/<原目录>/图片/<视频同名>.jpg（秒开、文件 App 可见）
-                //    + NAS 同路径（换设备 / 电脑 / 飞牛相册都能和视频对上），同名直接覆盖
                 let dir = FnUtils.parentPath(video.path)
                 let framesDir = video.path.contains("/图片/") ? dir : FnUtils.join(dir, "图片")
                 let base = (video.name as NSString).deletingPathExtension
@@ -184,6 +72,7 @@ final class BatchCoverExtractor {
                 let nasOK = await SMBStore.shared.writeImage(server: server, password: password,
                                                              data: data, to: target)
                 if !nasOK { out.nasFailed += 1 }
+                FnLog.log("批量", "第 \(i + 1)/\(total) 集写入：\(target) · 手机 ok · NAS \(nasOK ? "ok" : "失败")")
                 ok = true
             }
             if ok {
@@ -191,38 +80,44 @@ final class BatchCoverExtractor {
             } else {
                 out.failed += 1
                 out.failedNames.append(video.name)
+                FnLog.log("批量", "第 \(i + 1)/\(total) 集失败：\(video.name)")
             }
         }
+        FnLog.log("批量", "结束：成功 \(out.ok) · 失败 \(out.failed) · NAS 失败 \(out.nasFailed)")
         return out
     }
 
-    /// 抽一个视频的某一秒，成功返回这一帧的 JPEG（存盘由调用方做，手机和 NAS 各写一份）
-    private func grab(server: ServerConfig, password: String, video: FileItem,
-                      second: Int, tmp: String) -> Data? {
+    private func grab(grabber: FnFrameGrabber, server: ServerConfig, password: String,
+                      video: FileItem, second: Int, tmp: String, index: Int) -> Data? {
         guard let url = FnUtils.smbURL(server: server, path: video.path, password: password) else {
+            FnLog.log("批量", "第 \(index) 集路径无效：\(video.path)")
             return nil
         }
         try? FileManager.default.removeItem(atPath: tmp)
-
-        // 首选：打开即定位的精确取帧（见 fnGrabExactFrame 里写的两个坑）
-        if let img = fnGrabExactFrame(url: url, second: Double(second), tmp: tmp),
-           let data = img.jpegData(compressionQuality: 0.92) {
-            return data
+        guard let img = grabber.grab(url: url, second: Double(second), tmp: tmp, label: "第\(index)集") else {
+            FnLog.log("批量", "第 \(index) 集没抽到画面：\(video.name)")
+            return nil
         }
-
-        // 兜底：老路子（打开 → 等时长 → 播放中 seek → 短播 → 暂停 → 快照），短播时间已加长
-        return grabBySeek(url: url, second: second, tmp: tmp)
+        guard let data = img.jpegData(compressionQuality: 0.92) else {
+            FnLog.log("批量", "第 \(index) 集 JPEG 编码失败")
+            return nil
+        }
+        return data
     }
+}
 
-    /// 兜底路径：精确取帧失败时才走（这次把短播从 120ms 加到 900ms，容差从 700ms 收到 400ms）
-    private func grabBySeek(url: URL, second: Int, tmp: String) -> Data? {
-        // 和手动面板一样：必须有一个真正挂在窗口上的画布视图，VLC 才会渲染、快照才有画面
-        var host: UIView?
-        var player: VLCMediaPlayer?
+// MARK: - 取帧器（一个批次共用一个播放器 + 一块隐藏画布）
+
+final class FnFrameGrabber {
+    private var player: VLCMediaPlayer?
+    private var host: UIView?
+
+    /// 建播放器和画布（在后台线程调用，内部切主线程创建视图）
+    func prepare() -> Bool {
         DispatchQueue.main.sync {
             let p = VLCMediaPlayer()
             let v = UIView()
-            v.frame = CGRect(x: -900, y: -900, width: 320, height: 180)
+            v.frame = CGRect(x: -1200, y: -1200, width: 360, height: 200)
             v.backgroundColor = .black
             v.clipsToBounds = true
             v.isUserInteractionEnabled = false
@@ -231,17 +126,54 @@ final class BatchCoverExtractor {
             host = v
             player = p
         }
-        guard let player, let host else { return nil }
-        defer {
-            // 先停再摘视图，然后留足时间让 VLC 的渲染线程退出。
-            // 原来是「立刻 remove + 只等 150ms」，连刷几十集时渲染线程还没退干净就轮到下一集，最容易闪退
-            player.stop()
-            player.media = nil
-            usleep(220_000)
-            DispatchQueue.main.sync { host.removeFromSuperview() }
-            usleep(220_000)
-        }
+        let ok = (player != nil && host != nil)
+        FnLog.log("取帧", "播放器准备 \(ok ? "ok" : "失败")")
+        return ok
+    }
 
+    func teardown() {
+        guard let player else { return }
+        player.stop()
+        player.media = nil
+        usleep(220_000)
+        DispatchQueue.main.sync {
+            host?.removeFromSuperview()
+            host = nil
+        }
+        self.player = nil
+        FnLog.log("取帧", "播放器已释放")
+    }
+
+    /// 取某一秒的画面：先「打开即定位」，失败再「播放中 seek」，最多循环 3 轮
+    func grab(url: URL, second: Double, tmp: String, label: String) -> UIImage? {
+        guard let player else {
+            FnLog.log("取帧", "\(label)：播放器为空")
+            return nil
+        }
+        for round in 1...3 {
+            FnLog.log("取帧", "\(label) 第 \(round) 轮 · 目标 \(String(format: "%.2f", second))s")
+            if round == 1, let img = openAtTime(player, url: url, second: second, tmp: tmp, label: label) {
+                FnLog.log("取帧", "\(label)：打开即定位成功")
+                return img
+            }
+            if let img = seekWhilePlaying(player, url: url, second: second, tmp: tmp, label: label) {
+                FnLog.log("取帧", "\(label)：播放中定位成功")
+                return img
+            }
+            usleep(200_000)
+        }
+        FnLog.log("取帧", "\(label)：三轮都没取到")
+        return nil
+    }
+
+    // MARK: 策略一：打开时就定位（:start-time）
+
+    private func openAtTime(_ player: VLCMediaPlayer, url: URL, second: Double,
+                            tmp: String, label: String) -> UIImage? {
+        let start = max(0, second - 0.15)
+        player.stop()
+        player.media = nil
+        usleep(120_000)
         let media = VLCMedia(url: url)
         media.addOption(":network-caching=320")
         media.addOption(":file-caching=320")
@@ -249,10 +181,54 @@ final class BatchCoverExtractor {
         media.addOption(":clock-jitter=0")
         media.addOption(":clock-synchro=0")
         media.addOption(":no-video-title-show")
+        media.addOption(String(format: ":start-time=%.3f", start))
+        player.media = media
+        player.play()
+        FnLog.log("取帧", "\(label)：新建媒体 start-time=\(String(format: "%.3f", start))")
+
+        var reached = false
+        var lastReported = -1.0
+        let deadline = Date().addingTimeInterval(7)
+        while Date() < deadline {
+            let cur = Double(player.time.intValue) / 1000.0
+            if cur != lastReported {
+                lastReported = cur
+                FnLog.log("取帧", "\(label)：等待中 time=\(String(format: "%.2f", cur))s length=\(media.length.intValue)ms")
+            }
+            if media.length.intValue > 0, cur >= start - 0.3 {
+                reached = true
+                break
+            }
+            usleep(80_000)
+        }
+        // 再给画面一点时间真的画上去
+        usleep(reached ? 250_000 : 800_000)
+        player.pause()
+        usleep(180_000)
+        let frameSec = Double(player.time.intValue) / 1000.0
+        FnLog.log("取帧", "\(label)：暂停在 \(String(format: "%.2f", frameSec))s（目标 \(String(format: "%.2f", second))s，reached=\(reached)）")
+        guard reached, abs(frameSec - second) <= 1.0 else {
+            FnLog.log("取帧", "\(label)：打开即定位没到位，差值 \(String(format: "%.2f", abs(frameSec - second)))s")
+            return nil
+        }
+        return snap(player, tmp: tmp, label: label, second: second)
+    }
+
+    // MARK: 策略二：播放中 seek
+
+    private func seekWhilePlaying(_ player: VLCMediaPlayer, url: URL, second: Double,
+                                  tmp: String, label: String) -> UIImage? {
+        player.stop()
+        player.media = nil
+        usleep(120_000)
+        let media = VLCMedia(url: url)
+        media.addOption(":network-caching=320")
+        media.addOption(":file-caching=320")
+        media.addOption(":no-audio")
+        media.addOption(":no-video-title-show")
         player.media = media
         player.play()
 
-        // 1) 等时长解析出来（最多 8 秒）
         var lengthMs = 0
         let parseDeadline = Date().addingTimeInterval(8)
         while Date() < parseDeadline {
@@ -260,43 +236,67 @@ final class BatchCoverExtractor {
             if lengthMs > 0 { break }
             usleep(120_000)
         }
-        guard lengthMs > 0 else { return nil }
-
-        // 2) 目标时间点：精确到秒；视频太短就退到结束前 0.3 秒
-        let wantMs = min(max(0, second * 1000), max(0, lengthMs - 300))
-        let pos = Float(Double(wantMs) / Double(lengthMs))
-
-        // 3) 定位 + 取帧：最多试 4 次，每次都是「定位 → 等时间码 → 短播 → 暂停 → 快照」
-        var picked: UIImage?
-        for attempt in 0..<4 {
-            if attempt > 0 { usleep(200_000) }
-            player.position = pos
-
-            let seekDeadline = Date().addingTimeInterval(2.0)
-            while Date() < seekDeadline {
-                let cur = Double(player.time.intValue)
-                if abs(cur - Double(wantMs)) < 400 { break }
-                usleep(40_000)
-            }
-
-            // 暂停态 seek 不重绘，必须真播一小段让画面换掉；90/120ms 实测不够，用 900ms
-            player.play()
-            usleep(900_000)
-            player.pause()
-            usleep(120_000)
-
-            if fnSnapshotFrame(player, to: tmp), let img = fnWaitImage(tmp, timeout: 1.5) {
-                if !fnIsNearlyBlack(img) {
-                    picked = img
-                    break
-                }
-                picked = img   // 实在都是暗场也留最后一张
-            }
+        guard lengthMs > 0 else {
+            FnLog.log("取帧", "\(label)：播放中定位失败 —— 时长解析不出来")
+            return nil
         }
+        FnLog.log("取帧", "\(label)：时长 \(lengthMs)ms，目标 \(String(format: "%.2f", second))s")
 
-        guard let img = picked,
-              let data = img.jpegData(compressionQuality: 0.92) else { return nil }
-        return data
+        // 视频太短就退到结束前 0.3 秒
+        let wantSec = min(second, max(0, Double(lengthMs) / 1000.0 - 0.3))
+        let pos = Float(wantSec / (Double(lengthMs) / 1000.0))
+        player.position = pos
+
+        var landed = false
+        let seekDeadline = Date().addingTimeInterval(2.5)
+        while Date() < seekDeadline {
+            let cur = Double(player.time.intValue) / 1000.0
+            if abs(cur - wantSec) <= 0.3 { landed = true; break }
+            usleep(50_000)
+        }
+        // 暂停态 seek 不重绘，必须真播一段让画面换掉（实测 90/120ms 不够）
+        player.play()
+        usleep(700_000)
+        player.pause()
+        usleep(150_000)
+
+        let frameSec = Double(player.time.intValue) / 1000.0
+        FnLog.log("取帧", "\(label)：播放中定位 landed=\(landed) 停在 \(String(format: "%.2f", frameSec))s")
+        guard abs(frameSec - wantSec) <= 2.0 else {
+            FnLog.log("取帧", "\(label)：播放中定位偏太多 \(String(format: "%.2f", abs(frameSec - wantSec)))s")
+            return nil
+        }
+        return snap(player, tmp: tmp, label: label, second: second)
+    }
+
+    // MARK: 截图 + 校验
+
+    private func snap(_ player: VLCMediaPlayer, tmp: String, label: String, second: Double) -> UIImage? {
+        guard fnSnapshotFrame(player, to: tmp) else {
+            FnLog.log("取帧", "\(label)：saveVideoSnapshot 调不到")
+            return nil
+        }
+        let end = Date().addingTimeInterval(2.0)
+        var bytes = 0
+        while Date() < end {
+            if let a = try? FileManager.default.attributesOfItem(atPath: tmp),
+               let s = a[.size] as? Int, s > 0 {
+                bytes = s
+                break
+            }
+            usleep(50_000)
+        }
+        guard bytes > 0, let img = UIImage(contentsOfFile: tmp) else {
+            FnLog.log("取帧", "\(label)：截图文件没写出来（这集没图）")
+            return nil
+        }
+        let black = fnIsNearlyBlack(img)
+        FnLog.log("取帧", "\(label)：截图 \(bytes)B · \(Int(img.size.width))x\(Int(img.size.height)) · 黑帧=\(black ? "是" : "否")")
+        guard !black else {
+            FnLog.log("取帧", "\(label)：截到黑帧，丢弃重试")
+            return nil
+        }
+        return img
     }
 }
 
@@ -329,4 +329,3 @@ func fnIsNearlyBlack(_ img: UIImage) -> Bool {
     }
     return bright * 200 < n * n
 }
-
