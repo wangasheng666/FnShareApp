@@ -887,6 +887,24 @@ actor SMBStore {
         return (try? await c.attributesOfItem(atPath: path)) != nil
     }
 
+    /// 写一张小图到 NAS：父目录不存在就先建好，再用「覆盖写」落下（同名图直接盖掉）。
+    /// 抽帧封面（图片/<视频同名>.jpg）会往可能还不存在的 图片/ 里写，所以单独走这一条。
+    /// 返回 false 只表示 NAS 这份没写成功，调用方自己决定是否只留手机那份。
+    @discardableResult
+    func writeImage(server: ServerConfig, password: String, data: Data, to path: String) async -> Bool {
+        let p = normalize(path)
+        let parent = (p as NSString).deletingLastPathComponent
+        if !parent.isEmpty, parent != "/" {
+            guard await ensureFolder(server: server, password: password, path: parent) else { return false }
+        }
+        do {
+            try await writeOverwrite(server: server, password: password, data: data, to: p)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     // MARK: 共享枚举（SRVSVC：直接问服务器有哪些共享，名字 100% 准确）
 
     /// 真正向 NAS 要共享列表；失败时抛出真实错误，方便界面显示原因

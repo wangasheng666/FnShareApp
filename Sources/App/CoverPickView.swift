@@ -647,9 +647,13 @@ struct CoverPickView: View {
 
         var msg = "已保存：图片/\(base).jpg"
 
-        // 只写手机本地：备份/<共享名>/<原目录>/图片/<视频同名>.jpg（父目录自动建，同名覆盖）
+        // 两份一起写：手机备份（秒开、文件 App 能翻到） + NAS（和视频同目录的 图片/，
+        // 换设备 / 飞牛相册 / 电脑上看都能跟视频对上）。NAS 失败不影响手机那份
         CoverStore.shared.save(data, share: server.share, path: target)
         ImageCache.shared.store(img, for: "cover:" + server.share + ":" + item.path)
+        let nasOK = await SMBStore.shared.writeImage(server: server, password: password,
+                                                     data: data, to: target)
+        msg += nasOK ? "（手机 + NAS）" : "（NAS 没写上，已存手机）"
 
         // 存好后扫一遍当前视频目录，把「图片」里对不上任何视频的图清掉
         note = "正在清理多余封面图…"

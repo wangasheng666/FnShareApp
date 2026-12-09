@@ -426,7 +426,7 @@ final class AppModel: ObservableObject {
         }
 
         // 再逐个比对本地备份文件：源上没有的才删。
-        // 关键例外：手动/批量提取的封面只存在手机里（不写 NAS），
+        // 关键例外：手动/批量提取的封面必须一直留着（现在手机备份和 NAS 各一份），
         // 只要「对应那一集视频还在」，这张封面就必须留着，否则一清理就把封面全删光
         let locals = CoverStore.shared.listLocalFiles(share: server.share, subPath: root)
         var removed = 0
@@ -524,3 +524,4 @@ enum Keychain {
         SecItemDelete(query as CFDictionary)
     }
 }
+

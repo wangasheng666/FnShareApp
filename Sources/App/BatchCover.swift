@@ -4,8 +4,8 @@ import MobileVLCKit
 
 /// 批量提取封面：给「当前页」的每个视频抽取同一秒的画面，
 /// 按视频原始比例和尺寸存成 <目录>/图片/<视频同名>.jpg，
-/// 落在手机「文件 App → 我的 iPhone → 飞牛共享 → 备份/共享名/原目录结构/图片/」里，
-/// 已存在同名文件直接覆盖。
+/// 两份一起落：手机「文件 App → 我的 iPhone → 飞牛共享 → 备份/共享名/原目录结构/图片/」
+/// 和 NAS 同一路径的「图片/」里各一份（同名直接覆盖）。
 ///
 /// 抽帧流程**和「手动提取封面」完全一致**（同一个播放器配置、同一个定位判定、同一个快照方法），
 /// 只是把「用户拖到某一帧」换成了「固定第 N 秒」：
@@ -16,40 +16,58 @@ final class BatchCoverExtractor {
     struct Outcome {
         var ok = 0
         var failed = 0
+        /// NAS 那份没写上的张数（手机那份一定是写成功了的）
+        var nasFailed = 0
         var failedNames: [String] = []
     }
 
     func run(server: ServerConfig, password: String, videos: [FileItem], second: Int,
              isCancelled: @escaping () -> Bool = { false },
              progress: @escaping (Int, Int, String) -> Void) async -> Outcome {
-        await withCheckedContinuation { (cont: CheckedContinuation<Outcome, Never>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                var out = Outcome()
-                let total = videos.count
-                let tmp = NSTemporaryDirectory() + "fn_batch_cover.jpg"
+        var out = Outcome()
+        let total = videos.count
+        let tmp = NSTemporaryDirectory() + "fn_batch_cover.jpg"
 
-                for (i, video) in videos.enumerated() {
-                    if isCancelled() { break }
-                    progress(i, total, video.name)
-                    let ok: Bool = autoreleasepool {
+        for (i, video) in videos.enumerated() {
+            if isCancelled() { break }
+            progress(i, total, video.name)
+            // 抽帧必须在后台线程做（里面要 DispatchQueue.main.sync 挂画布，主线程做会死锁）
+            let data: Data? = await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let d = autoreleasepool {
                         self.grab(server: server, password: password, video: video,
                                   second: second, tmp: tmp)
                     }
-                    if ok {
-                        out.ok += 1
-                    } else {
-                        out.failed += 1
-                        out.failedNames.append(video.name)
-                    }
+                    cont.resume(returning: d)
                 }
-                cont.resume(returning: out)
+            }
+            var ok = false
+            if let data {
+                // 4) 两份都存：手机 备份/<共享名>/<原目录>/图片/<视频同名>.jpg（秒开、文件 App 可见）
+                //    + NAS 同路径（换设备 / 电脑 / 飞牛相册都能和视频对上），同名直接覆盖
+                let dir = FnUtils.parentPath(video.path)
+                let framesDir = video.path.contains("/图片/") ? dir : FnUtils.join(dir, "图片")
+                let base = (video.name as NSString).deletingPathExtension
+                let target = FnUtils.join(framesDir, base + ".jpg")
+                CoverStore.shared.save(data, share: server.share, path: target)
+                let nasOK = await SMBStore.shared.writeImage(server: server, password: password,
+                                                             data: data, to: target)
+                if !nasOK { out.nasFailed += 1 }
+                ok = true
+            }
+            if ok {
+                out.ok += 1
+            } else {
+                out.failed += 1
+                out.failedNames.append(video.name)
             }
         }
+        return out
     }
 
-    /// 抽一个视频的某一秒，成功返回 true（图片已写进本地备份镜像）
+    /// 抽一个视频的某一秒，成功返回这一帧的 JPEG（存盘由调用方做，手机和 NAS 各写一份）
     private func grab(server: ServerConfig, password: String, video: FileItem,
-                      second: Int, tmp: String) -> Bool {
+                      second: Int, tmp: String) -> Data? {
         guard let url = FnUtils.smbURL(server: server, path: video.path, password: password) else {
             return false
         }
@@ -133,15 +151,8 @@ final class BatchCoverExtractor {
         }
 
         guard let img = picked,
-              let data = img.jpegData(compressionQuality: 0.92) else { return false }
-
-        // 4) 存到 备份/共享名/<原目录>/图片/<视频同名>.jpg（同名直接覆盖）
-        let dir = FnUtils.parentPath(video.path)
-        let framesDir = video.path.contains("/图片/") ? dir : FnUtils.join(dir, "图片")
-        let base = (video.name as NSString).deletingPathExtension
-        let target = FnUtils.join(framesDir, base + ".jpg")
-        CoverStore.shared.save(data, share: server.share, path: target)
-        return true
+              let data = img.jpegData(compressionQuality: 0.92) else { return nil }
+        return data
     }
 }
 
@@ -174,3 +185,4 @@ func fnIsNearlyBlack(_ img: UIImage) -> Bool {
     }
     return bright * 200 < n * n
 }
+

@@ -1430,7 +1430,8 @@ struct BrowseView: View {
                 let failedNote = out.failedNames.isEmpty ? ""
                     : "；失败：\(out.failedNames.prefix(3).joined(separator: "、"))\(out.failed > 3 ? " 等" : "")"
                 let pruneNote = scannedTotal > 0 ? "，清理 \(pruned) 张（扫 \(scannedTotal) 剩 \(leftTotal)）" : ""
-                self.model.toast("封面提取完成：成功 \(out.ok)，失败 \(out.failed)\(pruneNote)\(failedNote)")
+                let nasNote = out.nasFailed > 0 ? "；NAS 没写上 \(out.nasFailed) 张（手机里都有）" : "，手机+NAS 都存好了"
+                self.model.toast("封面提取完成：成功 \(out.ok)，失败 \(out.failed)\(nasNote)\(pruneNote)\(failedNote)")
             }
             // 新建的「图片」文件夹要出现在列表里
             await load()
