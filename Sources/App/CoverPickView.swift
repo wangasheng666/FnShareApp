@@ -221,10 +221,11 @@ final class FnScrubEngine: ObservableObject {
             usleep(20_000)
         }
 
-        // 暂停态很多片源不会重画：短播一下再停，只播这一点点，画面不会来回抖
+        // 暂停态很多片源不会重画：短播一下再停。
+        // v239：90ms 实测太短，画布还没换就暂停，截出来的还是旧帧 —— 加到 900ms（实测 20s/45s 都能换到目标帧）
         if !player.isPlaying {
             player.play()
-            usleep(90_000)
+            usleep(900_000)
         }
         player.pause()
 
@@ -604,12 +605,25 @@ struct CoverPickView: View {
         return String(format: "%02d:%02d.%03d", m, s, ms)
     }
 
+    /// 预览帧 = 「滑条当前位置对应的那一帧」。
+    /// v239 起走精确取帧（新开媒体用 :start-time 定位），这样卡片上看到的就是真正会被存下来的画面；
+    /// 只有精确取帧失败时才退回「截当前播放器画面」。
     private func capturePreview() {
         let path = tmpPath
         let player = controller.player
-        DispatchQueue.global(qos: .userInitiated).async {
-            guard fnSnapshotFrame(player, to: path), let img = fnWaitImage(path) else { return }
-            DispatchQueue.main.async { onPreview(img) }
+        let sec = max(0, Double(slider) * durationSeconds)
+        guard let url = FnUtils.smbURL(server: server, path: item.path, password: password) else { return }
+        // 走串行泵：连着拖动也只开一个播放器，且只用最新一次的结果
+        FnPreviewPump.shared.request(url: url, second: sec, tmp: path) { img in
+            if let img {
+                onPreview(img)
+                return
+            }
+            // 精确取帧彻底失败时才退回「截当前播放器画面」，保证卡片不会一片空白
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard fnSnapshotFrame(player, to: path), let fallback = fnWaitImage(path) else { return }
+                DispatchQueue.main.async { onPreview(fallback) }
+            }
         }
     }
 
@@ -619,9 +633,18 @@ struct CoverPickView: View {
         note = "正在提取画面…"
         let path = tmpPath
         let player = controller.player
+        let sec = max(0, Double(slider) * durationSeconds)
+        guard let url = FnUtils.smbURL(server: server, path: item.path, password: password) else {
+            busy = false
+            note = "路径无效"
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async {
-            let ok = fnSnapshotFrame(player, to: path)
-            let img = ok ? fnWaitImage(path) : nil
+            // 和预览用同一条路径：按秒精确取帧，失败再退回截当前画面
+            var img = fnGrabExactFrame(url: url, second: sec, tmp: path)
+            if img == nil, fnSnapshotFrame(player, to: path) {
+                img = fnWaitImage(path)
+            }
             DispatchQueue.main.async {
                 guard let img else {
                     busy = false
