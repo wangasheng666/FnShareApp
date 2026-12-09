@@ -157,6 +157,9 @@ struct BrowseView: View {
     @State private var showComicCrawl = false
     /// 视频爬取：网页视频 → mp4，存到 当前目录/<标题>/（封面固定 封面.jpg）
     @State private var showVideoCrawl = false
+    /// 格式转换：把选中的视频无损转封装成系统能硬解的 mp4（4K 还是 4K、画质不变）
+    @State private var showHardConvert = false
+    @State private var hardRunning = false
     @StateObject private var comicCrawler = ComicCoverCrawler()
 
     /// 选中后长按空白区域的「复制 / 移动 / 删除」小弹窗
@@ -331,6 +334,7 @@ struct BrowseView: View {
         .sheet(isPresented: conflictBinding) { conflictSheet }
         .sheet(isPresented: $showPageSize) { pageSizeSheet }
         .sheet(isPresented: $showBatchCover) { batchCoverSheet }
+        .sheet(isPresented: $showHardConvert) { hardConvertSheet }
         .fullScreenCover(isPresented: $showComicCover) {
             ComicCoverSheet(crawler: comicCrawler,
                             folder: currentPath,
@@ -688,6 +692,11 @@ struct BrowseView: View {
         items.append(FnMenuItem(title: "视频爬取", style: .white,
                                 disabled: server == nil || currentPath.isEmpty) {
             showVideoCrawl = true
+        })
+        // 格式转换：把选中的视频无损转封装成系统能硬解、能秒拖的 mp4（参考「能流畅硬解」的成品）
+        items.append(FnMenuItem(title: "格式转换", style: .white,
+                                disabled: server == nil || hardTargets.isEmpty || hardRunning) {
+            showHardConvert = true
         })
         // 上传封面（从相册选图当封面，写给选中的文件夹 / 当前目录的 封面.jpg）
         items.append(FnMenuItem(title: "上传封面", style: .white, disabled: false) {
@@ -1300,6 +1309,171 @@ struct BrowseView: View {
 
     private var pageVideos: [FileItem] {
         pageItems.filter { $0.isVideo }
+    }
+
+    // MARK: - 格式转换
+
+    /// 选中的视频（没有选中就空 → 菜单里的「格式转换」是灰的）
+    private var hardTargets: [FileItem] {
+        all.filter { selected.contains($0.path) && !$0.isDirectory && $0.isVideo }
+    }
+
+    private var hardConvertSheet: some View {
+        let items = hardTargets
+        let usable = items.filter { HardConvert.canHandle($0.name) }
+        let skipped = items.count - usable.count
+        return VStack(spacing: 12) {
+            Text("格式转换")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(FnColor.ink)
+                .padding(.top, 20)
+
+            Text("选中 \(items.count) 个视频，可转 \(usable.count) 个")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(FnColor.ink)
+
+            Text("视频码流原样搬运（不解码不重编码）：4K 还是 4K，画质一点不掉\n只重排容器 + 写全索引，系统播放器能硬解、拖动秒到位\n音轨不是 AAC 的会转成 AAC 192k（画面不动）")
+                .font(.system(size: 11))
+                .foregroundStyle(FnColor.meta)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 18)
+
+            Text("输出到同一文件夹，名字加「_硬解.mp4」")
+
+                .font(.system(size: 11))
+                .foregroundStyle(FnColor.meta)
+
+            if skipped > 0 {
+                Text("其中 \(skipped) 个是 mkv/avi 等容器，这一版先跳过")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+            }
+
+            FnButton(title: hardRunning ? "正在转换…" : "开始转换", style: .blue) {
+                startHardConvert()
+            }
+            .frame(width: 180)
+            .disabled(hardRunning || usable.isEmpty)
+            .opacity((hardRunning || usable.isEmpty) ? 0.5 : 1)
+
+            HStack(spacing: 10) {
+                FnLogButton(label: "运行/崩溃日志")
+                Text("转换完直接播放对比拖动")
+                    .font(.system(size: 10))
+                    .foregroundStyle(FnColor.meta)
+            }
+
+            Spacer()
+        }
+        .presentationDetents([.height(340)])
+    }
+
+    private func startHardConvert() {
+        guard let server else { model.toast("还没连上共享"); return }
+        guard !hardRunning else { return }
+        let items = hardTargets
+        guard !items.isEmpty else { model.toast("先在卡片标题上长按进入选择，选中要转换的视频"); return }
+        FnLog.log("转换", "开始：选中 \(items.count) 个视频，共享 \(server.share)")
+        showHardConvert = false
+        hardRunning = true
+        syncVisible = true
+        syncValue = 0
+        syncLabel = "准备转换…"
+
+        Task {
+            let fm = FileManager.default
+            var ok = 0, fail = 0, skip = 0
+            let total = max(1, items.count)
+
+            for (i, it) in items.enumerated() {
+                if Task.isCancelled { break }
+                let base = Double(i) / Double(total)
+
+                // 容器不支持：写日志、跳过，不假装成功
+                let ext = it.fileExtension
+                guard HardConvert.canHandle(it.name) else {
+                    skip += 1
+                    FnLog.log("转换", "跳过 \(it.name)：容器 .\(ext) 这一版不支持")
+                    await MainActor.run {
+                        self.syncValue = Double(i + 1) / Double(total)
+                        self.syncLabel = "跳过 \(it.name)（.\(ext) 暂不支持）"
+                    }
+                    continue
+                }
+
+                await MainActor.run { self.syncLabel = "转换 \(i + 1)/\(total)：\(it.name)" }
+
+                let tmpSrc = fm.temporaryDirectory
+                    .appendingPathComponent("hc_" + UUID().uuidString + "_" + FnDownload.sanitize(it.name))
+                let baseName = (it.name as NSString).deletingPathExtension
+                let tmpOut = fm.temporaryDirectory
+                    .appendingPathComponent("hc_" + UUID().uuidString + "_" + baseName + ".mp4")
+                do {
+                    // 1. NAS → 本地（自己读、自己转、自己传回，不碰原文件）
+                    FnLog.log("转换", "下载 \(it.name)（\(it.sizeText)）")
+                    try await SMBStore.shared.downloadChunkedWithRetry(
+                        server: server, password: pwd, path: it.path, to: tmpSrc,
+                        expectedSize: it.size, attempts: 2, perAttemptSeconds: 40
+                    ) { done, all in
+                        let frac = all > 0 ? Double(done) / Double(all) : 0
+                        DispatchQueue.main.async {
+                            self.syncValue = base + frac * 0.45 / Double(total)
+                            self.syncLabel = "下载 \(i + 1)/\(total)：\(it.name)  \(Int(frac * 100))%"
+                        }
+                    }
+
+                    // 2. 本地转封装（视频原样、音轨按需转 AAC）
+                    try await HardConvert.convert(local: tmpSrc, to: tmpOut,
+                                                  note: { s in FnLog.log("转换", "\(it.name) · \(s)") },
+                                                  progress: { p in
+                        DispatchQueue.main.async {
+                            self.syncValue = base + (0.45 + p * 0.35) / Double(total)
+                            self.syncLabel = "转封装 \(i + 1)/\(total)：\(it.name)  \(Int(p * 100))%"
+                        }
+                    })
+
+                    // 3. 传回 NAS（同目录，重名自动加序号）
+                    var outName = baseName + "_硬解.mp4"
+                    var outPath = FnUtils.join(FnUtils.parentPath(it.path), outName)
+                    var n = 2
+                    var exists = await SMBStore.shared.exists(server: server, password: pwd, path: outPath)
+                    while exists && n <= 20 {
+                        outName = baseName + "_硬解\(n).mp4"
+                        outPath = FnUtils.join(FnUtils.parentPath(it.path), outName)
+                        exists = await SMBStore.shared.exists(server: server, password: pwd, path: outPath)
+                        n += 1
+                    }
+                    try await SMBStore.shared.uploadChunked(server: server, password: pwd,
+                                                            from: tmpOut, to: outPath) { done, all in
+                        let frac = all > 0 ? Double(done) / Double(all) : 0
+                        DispatchQueue.main.async {
+                            self.syncValue = base + (0.80 + frac * 0.20) / Double(total)
+                            self.syncLabel = "上传 \(i + 1)/\(total)：\(outName)  \(Int(frac * 100))%"
+                        }
+                    }
+                    FnLog.log("转换", "完成 \(it.name) → \(outName)")
+                    ok += 1
+                } catch {
+                    fail += 1
+                    FnLog.log("转换", "失败 \(it.name)：\(error.localizedDescription)")
+                    model.lastError = error.localizedDescription
+                }
+                try? fm.removeItem(at: tmpSrc)
+                try? fm.removeItem(at: tmpOut)
+            }
+
+            await MainActor.run {
+                self.syncValue = 1
+                self.syncLabel = "格式转换完成"
+                self.syncVisible = false
+                self.hardRunning = false
+                let skipNote = skip > 0 ? "，跳过 \(skip) 个" : ""
+                self.model.toast(fail == 0 ? "转换完成：成功 \(ok)\(skipNote)"
+                                          : "完成 \(ok) 个，失败 \(fail) 个\(skipNote)")
+            }
+            FnLog.log("转换", "结束：成功 \(ok) 失败 \(fail) 跳过 \(skip)")
+            await load()
+        }
     }
 
     /// 当前文件夹里所有压缩包（漫画封面提取用，按名字排，和目录里看到的一致）

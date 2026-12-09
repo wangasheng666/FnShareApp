@@ -1,0 +1,225 @@
+import Foundation
+import AVFoundation
+import AudioToolbox
+import CoreMedia
+
+// MARK: - 格式转换（无损转封装：把视频塞进系统能硬解的 mp4）
+//
+// 目标跟「能流畅硬解的那个 mp4」对齐：
+//  - 视频码流原样搬运（不解码不重编码）→ 4K 还是 4K、画质一点不掉
+//  - 音轨：AAC 原样搬；AC3/EAC3/DTS/MP3 等系统硬解吃不了的，转成 AAC 192k
+//  - 容器用 AVAssetWriter 写 mp4 + shouldOptimizeForNetworkUse（moov 在头，边下边播）
+//  - 索引（stss/stco/stsc）由系统写，天然完整，拖动和截图都能命中真实关键帧
+//
+// 输入容器：mp4 / mov / m4v / 3gp 走 AVFoundation；ts / m2ts 走自家的 MP4Writer。
+// mkv / avi / webm 这类 iOS 没有解复用的容器，这一版直接报不支持，不再假装成功。
+
+enum HardConvertError: LocalizedError {
+    case message(String)
+    var errorDescription: String? {
+        if case .message(let s) = self { return s }
+        return nil
+    }
+}
+
+enum HardConvert {
+
+    /// 这一版能处理的输入容器
+    static let containers: Set<String> = ["mp4", "mov", "m4v", "3gp", "ts", "m2ts", "mts"]
+
+    /// 系统（AVPlayer / VideoToolbox）能硬解的视频编码
+    static let hardCodecs: Set<String> = ["avc1", "hvc1", "hev1"]
+
+    static func canHandle(_ name: String) -> Bool {
+        containers.contains((name as NSString).pathExtension.lowercased())
+    }
+
+    /// 参考视频那套参数：H.264/HEVC 8/10bit + AAC，mp4 容器，moov 前置
+    static func convert(local src: URL, to dest: URL,
+                        note: @escaping (String) -> Void,
+                        progress: @escaping (Double) -> Void) async throws {
+        try? FileManager.default.removeItem(at: dest)
+        let ext = src.pathExtension.lowercased()
+        if ext == "ts" || ext == "m2ts" || ext == "mts" {
+            note("源是 TS 分片，走自写封装（H.264/AAC 直通，索引写全）")
+            try await MP4Writer.write(segments: [src], to: dest, onProgress: progress, onNote: note)
+            return
+        }
+        guard containers.contains(ext) else {
+            throw HardConvertError.message("暂不支持 .\(ext)：iOS 无法解复用这个容器（这一版只做 mp4/mov/m4v/ts）")
+        }
+        try await Task.detached(priority: .userInitiated) {
+            try remux(src: src, to: dest, note: note, progress: progress)
+        }.value
+    }
+
+    // MARK: 内部
+
+    /// 在后台线程跑：读出压缩样本，原样写进新的 mp4
+    private static func remux(src: URL, to dest: URL,
+                              note: @escaping (String) -> Void,
+                              progress: @escaping (Double) -> Void) throws {
+        let asset = AVURLAsset(url: src, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        guard let v = asset.tracks(withMediaType: .video).first else {
+            throw HardConvertError.message("这个文件里没有视频轨")
+        }
+        guard let vFmt = v.formatDescriptions.first as? CMFormatDescription else {
+            throw HardConvertError.message("读不到视频编码信息")
+        }
+        let vCode = fourCC(CMFormatDescriptionGetMediaSubType(vFmt))
+        guard hardCodecs.contains(vCode) else {
+            throw HardConvertError.message("视频编码是 \(vCode)，系统硬解不了；转封装不管用，只能重编码（画质会变），没做")
+        }
+        let dur = max(0.1, CMTimeGetSeconds(asset.duration))
+        let size = v.naturalSize
+        note(String(format: "源：%d×%d · %@ · %.3f fps · %.1f 秒", Int(size.width), Int(size.height),
+                    vCode, v.nominalFrameRate, dur))
+
+        let a = asset.tracks(withMediaType: .audio).first
+        var audioNote = "没有音轨"
+        var aOut: AVAssetReaderTrackOutput?
+        var aIn: AVAssetWriterInput?
+        var aIsPassthrough = false
+        var aCode = ""
+        if let a, let aFmt = a.formatDescriptions.first as? CMFormatDescription {
+            aCode = fourCC(CMFormatDescriptionGetMediaSubType(aFmt))
+            if aCode == "aac " {
+                audioNote = "音轨 \(aCode) 原样搬"
+                aIsPassthrough = true
+            } else {
+                audioNote = "音轨 \(aCode) 系统硬解吃不了，转 AAC 192k"
+            }
+        }
+
+        let writer = try AVAssetWriter(outputURL: dest, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true      // moov 前置：打开秒开、能边下边播
+        let reader = try AVAssetReader(asset: asset)
+
+        // 视频：解复用到压缩样本，原样 append（bit-exact）
+        let vOut = AVAssetReaderTrackOutput(track: v, outputSettings: nil)
+        vOut.alwaysCopiesSampleData = false
+        reader.add(vOut)
+        let vIn = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: vFmt)
+        vIn.expectsMediaDataInRealTime = false
+        vIn.transform = v.preferredTransform        // 手机竖拍的旋转要跟着搬过去
+        guard writer.canAdd(vIn) else {
+            throw HardConvertError.message("系统不接受 \(vCode) 写进 mp4（可能不是它支持的档次）")
+        }
+        writer.add(vIn)
+
+        // 音频：AAC → 原样搬；其余 → 解成 PCM 再编成 AAC
+        if let a, let aFmt = a.formatDescriptions.first as? CMFormatDescription {
+            if aIsPassthrough {
+                let i = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: aFmt)
+                i.expectsMediaDataInRealTime = false
+                if writer.canAdd(i) {
+                    writer.add(i)
+                    let o = AVAssetReaderTrackOutput(track: a, outputSettings: nil)
+                    o.alwaysCopiesSampleData = false
+                    reader.add(o)
+                    aOut = o
+                    aIn = i
+                } else {
+                    note("AAC 音轨加不进去，输出只有画面")
+                }
+            } else {
+                let pcm: [String: Any] = [
+                    AVFormatIDKey: kAudioFormatLinearPCM,
+                    AVSampleRateKey: 44100,
+                    AVNumberOfChannelsKey: 2,
+                    AVLinearPCMBitDepthKey: 16,
+                    AVLinearPCMIsFloatKey: false,
+                    AVLinearPCMIsNonInterleaved: false
+                ]
+                let aac: [String: Any] = [
+                    AVFormatIDKey: kAudioFormatMPEG4AAC,
+                    AVSampleRateKey: 44100,
+                    AVNumberOfChannelsKey: 2,
+                    AVEncoderBitRateKey: 192000
+                ]
+                let i = AVAssetWriterInput(mediaType: .audio, outputSettings: aac, sourceFormatHint: nil)
+                i.expectsMediaDataInRealTime = false
+                if writer.canAdd(i) {
+                    writer.add(i)
+                    let o = AVAssetReaderTrackOutput(track: a, outputSettings: pcm)
+                    o.alwaysCopiesSampleData = false
+                    reader.add(o)
+                    aOut = o
+                    aIn = i
+                } else {
+                    note("音轨转 AAC 加不进去，输出只有画面")
+                }
+            }
+        }
+        note(audioNote)
+
+        guard reader.startReading() else {
+            throw HardConvertError.message("读不了源文件：\(reader.error?.localizedDescription ?? "未知")")
+        }
+        guard writer.startWriting() else {
+            throw HardConvertError.message("建不了输出：\(writer.error?.localizedDescription ?? "未知")")
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        let state = StateBox()
+        let queue = DispatchQueue(label: "fn.hardconvert.pump", attributes: .concurrent)
+        let group = DispatchGroup()
+        var pairs: [(AVAssetReaderOutput, AVAssetWriterInput)] = [(vOut, vIn)]
+        if let aOut, let aIn { pairs.append((aOut, aIn)) }
+        for (o, i) in pairs {
+            group.enter()
+            i.requestMediaDataWhenReady(on: queue) {
+                while i.isReadyForMoreMediaData {
+                    guard let sb = o.copyNextSampleBuffer() else {
+                        i.markAsFinished()
+                        group.leave()
+                        return
+                    }
+                    if !i.append(sb) {
+                        state.error = i.mediaType == .video ? "视频写入失败" : "音频写入失败"
+                        i.markAsFinished()
+                        group.leave()
+                        return
+                    }
+                    if i.mediaType == .video {
+                        let t = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb))
+                        progress(min(1, max(0, t / dur)))
+                    }
+                }
+            }
+        }
+        group.wait()
+
+        if let e = state.error {
+            reader.cancelReading()
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: dest)
+            throw HardConvertError.message("\(e)：\(writer.error?.localizedDescription ?? reader.error?.localizedDescription ?? "未知")")
+        }
+        guard writer.status == .writing else {
+            reader.cancelReading()
+            try? FileManager.default.removeItem(at: dest)
+            throw HardConvertError.message("写入中断：\(writer.error?.localizedDescription ?? "未知")")
+        }
+        let sem = DispatchSemaphore(value: 0)
+        writer.finishWriting { sem.signal() }
+        sem.wait()
+        guard writer.status == .completed else {
+            try? FileManager.default.removeItem(at: dest)
+            throw HardConvertError.message("收尾失败：\(writer.error?.localizedDescription ?? "未知")")
+        }
+        let bytes = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
+        note("写出 \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) · 视频 \(vCode) 原样 · \(audioNote)")
+        progress(1)
+    }
+
+    private static func fourCC(_ c: FourCharCode) -> String {
+        let b = [UInt8((c >> 24) & 0xFF), UInt8((c >> 16) & 0xFF),
+                 UInt8((c >> 8) & 0xFF), UInt8(c & 0xFF)]
+        return String(bytes: b, encoding: .ascii) ?? "????"
+    }
+
+    private final class StateBox {
+        var error: String?
+    }
+}
