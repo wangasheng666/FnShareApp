@@ -97,9 +97,9 @@ enum HardConvert {
         }
 
         // 1. 顶层扫 box，找 moov（这个文件 moov 在尾部，不能只读文件头）
-        let total = (try? fh.seekToEnd()) ?? 0
-        var pos: Int64 = 0
-        var moovOff: Int64 = -1
+        let total: UInt64 = (try? fh.seekToEnd()) ?? 0
+        var pos: UInt64 = 0
+        var moovOff: UInt64 = UInt64.max
         var moovSize = 0
         while pos + 8 <= total {
             try? fh.seek(toOffset: pos)
@@ -113,9 +113,9 @@ enum HardConvert {
             }
             if size < 8 { break }
             if t == "moov" { moovOff = pos; moovSize = size; break }
-            pos += Int64(size)
+            pos += UInt64(size)
         }
-        guard moovOff >= 0, moovSize > 8 else { return }
+        guard moovOff != UInt64.max, moovSize > 8 else { return }
         try? fh.seek(toOffset: moovOff)
         guard let moov = try? fh.read(upToCount: moovSize), moov.count > 8 else { return }
 
@@ -148,7 +148,7 @@ enum HardConvert {
         guard let rel = walk(moov, 8, moov.count, 0) else { return }
 
         // 3. 只改这 4 个字节
-        try? fh.seek(toOffset: UInt64(moovOff) + UInt64(rel))
+        try? fh.seek(toOffset: moovOff + UInt64(rel))
         try? fh.write(Data("hvc1".utf8))
         note("hev1 → hvc1：把 stsd 的 4 字节标签改成了 hvc1（苹果只认 hvc1，之前 -11833「无法解码」就是它）")
     }
