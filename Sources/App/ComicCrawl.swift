@@ -76,6 +76,8 @@ final class ComicPageCrawler: NSObject, ObservableObject {
         okCount = 0
         badCount = 0
         finishedNote = ""
+        // 写「_进行中」标记：万一是闪退，下次启动就不清这里的中间文件
+        FnCrawlTempClean.begin(FnCrawlTempClean.comicRoot)
         // 爬取期间别锁屏：一锁屏系统会把后台的下载/上传掐掉，看起来就像「闪退，什么都没存」
         UIApplication.shared.isIdleTimerDisabled = true
         FnCrashTrace.install()
@@ -89,6 +91,7 @@ final class ComicPageCrawler: NSObject, ObservableObject {
                 self.say("失败：\(error.localizedDescription)")
             }
             FnCrashTrace.step("run 结束")
+            FnCrawlTempClean.end(FnCrawlTempClean.comicRoot)
             UIApplication.shared.isIdleTimerDisabled = false
             self.running = false
             self.task = nil

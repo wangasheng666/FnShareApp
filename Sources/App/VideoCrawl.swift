@@ -116,6 +116,8 @@ final class VideoPageCrawler: NSObject, ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = true
         FnCrashTrace.install()
         FnCrashTrace.step("video: 开始 \(cfg.page)")
+        // 写「_进行中」标记：万一是闪退，下次启动就不清这里的中间文件
+        FnCrawlTempClean.begin(FnCrawlTempClean.videoRoot)
         task = Task { [weak self] in
             guard let self else { return }
             do {
@@ -126,6 +128,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
                 self.say("失败：\(error.localizedDescription)")
             }
             FnCrashTrace.step("video run 结束")
+            FnCrawlTempClean.end(FnCrawlTempClean.videoRoot)
             UIApplication.shared.isIdleTimerDisabled = false
             self.running = false
             self.task = nil

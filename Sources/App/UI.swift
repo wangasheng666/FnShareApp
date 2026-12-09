@@ -220,11 +220,17 @@ struct FnMoreChip: View {
 
     var body: some View {
         Button(action: action) {
-            Text("...")
-                .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(FnColor.grayText)
-                .frame(width: 52, height: 31)
-                .background(FnColor.softBg, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            // 用三个真实圆点代替 "..." 文字：文字的点贴在基线上，行框居中会让它整体偏下；
+            // 用图形由 frame 精确居中，任何字号/系统字体下都稳定在按钮正中。
+            HStack(spacing: 3.5) {
+                ForEach(0..<3, id: \.self) { _ in
+                    Circle()
+                        .fill(FnColor.grayText)
+                        .frame(width: 5, height: 5)
+                }
+            }
+            .frame(width: 52, height: 31)
+            .background(FnColor.softBg, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
         .buttonStyle(.plain)
     }
