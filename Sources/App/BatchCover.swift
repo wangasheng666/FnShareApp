@@ -69,7 +69,7 @@ final class BatchCoverExtractor {
     private func grab(server: ServerConfig, password: String, video: FileItem,
                       second: Int, tmp: String) -> Data? {
         guard let url = FnUtils.smbURL(server: server, path: video.path, password: password) else {
-            return false
+            return nil
         }
         try? FileManager.default.removeItem(atPath: tmp)
 
@@ -88,7 +88,7 @@ final class BatchCoverExtractor {
             host = v
             player = p
         }
-        guard let player, let host else { return false }
+        guard let player, let host else { return nil }
         defer {
             // 先停再摘视图，然后留足时间让 VLC 的渲染线程退出。
             // 原来是「立刻 remove + 只等 150ms」，连刷几十集时渲染线程还没退干净就轮到下一集，最容易闪退
@@ -117,7 +117,7 @@ final class BatchCoverExtractor {
             if lengthMs > 0 { break }
             usleep(120_000)
         }
-        guard lengthMs > 0 else { return false }
+        guard lengthMs > 0 else { return nil }
 
         // 2) 目标时间点：精确到秒；视频太短就退到结束前 0.3 秒
         let wantMs = min(max(0, second * 1000), max(0, lengthMs - 300))
