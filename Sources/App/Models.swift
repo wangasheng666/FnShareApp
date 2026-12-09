@@ -314,6 +314,20 @@ final class ImageCache {
 
     func image(for key: String) -> UIImage? { cache.object(forKey: key as NSString) }
 
+    // MARK: - 封面换代（下拉刷新用）
+
+    /// 封面 key 的「第几代」。下拉刷新时 +1，key 跟着变：
+    /// 新图重新去 NAS / 备份里拉一遍，旧图自然交给 NSCache 淘汰，不用整库 clear()
+    private var coverEpoch = 0
+
+    func bumpCoverEpoch() { queue.sync { coverEpoch += 1 } }
+
+    /// 统一构造封面 key，所有封面读取/写入都必须走这里，否则换代后新旧 key 对不上
+    func coverKey(share: String, path: String) -> String {
+        let e = queue.sync { coverEpoch }
+        return e == 0 ? "cover:" + share + ":" + path : "cover:" + share + ":" + path + "#" + String(e)
+    }
+
     func store(_ image: UIImage, for key: String) {
         let w = image.size.width * image.scale
         let h = image.size.height * image.scale

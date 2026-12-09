@@ -647,7 +647,7 @@ struct FnFileCard: View {
     }
 
     private func loadCover() async {
-        let key = "cover:" + server.share + ":" + item.path
+        let key = ImageCache.shared.coverKey(share: server.share, path: item.path)
         if let hit = ImageCache.shared.image(for: key) { cover = hit; loaded = true; return }
         let img: UIImage?
         if item.isDirectory {

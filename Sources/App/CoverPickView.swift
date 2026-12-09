@@ -677,7 +677,7 @@ struct CoverPickView: View {
         // 两份一起写：手机备份（秒开、文件 App 能翻到） + NAS（和视频同目录的 图片/，
         // 换设备 / 飞牛相册 / 电脑上看都能跟视频对上）。NAS 失败不影响手机那份
         CoverStore.shared.save(data, share: server.share, path: target)
-        ImageCache.shared.store(img, for: "cover:" + server.share + ":" + item.path)
+        ImageCache.shared.store(img, for: ImageCache.shared.coverKey(share: server.share, path: item.path))
         let nasOK = await SMBStore.shared.writeImage(server: server, password: password,
                                                      data: data, to: target)
         msg += nasOK ? "（手机 + NAS）" : "（NAS 没写上，已存手机）"

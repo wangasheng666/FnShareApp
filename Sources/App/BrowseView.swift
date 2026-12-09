@@ -834,7 +834,7 @@ struct BrowseView: View {
 
                     if !searchOpen { pager.padding(.bottom, 44) }
                 }
-                .refreshable { await load() }
+                .refreshable { await pullRefresh() }
                 .scrollIndicators(.hidden)
                 // 不再用 .defaultScrollAnchor(.top)：从播放器/图片退出时它会把列表拽回顶部，
                 // 再滑下来居中，来回晃一下。回顶部改由下面两个 onChange 明确控制
@@ -1700,6 +1700,30 @@ struct BrowseView: View {
             + FnPad.menuVPadding * 2
     }
 
+    /// 手动下拉刷新：和自动重载分开做，专门补上「有反馈、能立刻看到新东西」的几件事
+    /// - 防抖：正在加载时再拉直接忽略，不会叠两次目录请求
+    /// - 清掉 gateKey：强制把当前页封面重新预热一遍，别的设备刚放进来的文件也能立刻出图
+    /// - 成功给轻触感 + 一句耗时提示；失败保留原列表，明确告诉是刷新失败
+    /// - 页码与滚动位置一律保持（不跳回第一页）
+    private func pullRefresh() async {
+        guard !loading else { return }
+        let t0 = Date()
+        gateKey = ""
+        // 封面换代 + 让卡片重跑一次加载：别的设备刚换的封面能立刻看到
+        ImageCache.shared.bumpCoverEpoch()
+        coverTick += 1
+        await load()
+        let cost = String(format: "%.1f", Date().timeIntervalSince(t0))
+        if let e = err {
+            pageReady = true
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            model.toast("刷新失败：\(e)")
+        } else {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            model.toast("已刷新 · \(all.count) 项 · \(cost)s")
+        }
+    }
+
     private func load() async {
         guard let server else { return }
         loading = true
@@ -1735,7 +1759,7 @@ struct BrowseView: View {
                 gateKey = key
                 let targets = Array(pageItems.prefix(max(12, pageSize)))
                 var missing = 0
-                for it in targets where ImageCache.shared.image(for: "cover:" + server.share + ":" + it.path) == nil {
+                for it in targets where ImageCache.shared.image(for: ImageCache.shared.coverKey(share: server.share, path: it.path)) == nil {
                     missing += 1
                 }
                 if missing > max(3, targets.count / 3) {
@@ -1755,7 +1779,7 @@ struct BrowseView: View {
 
     /// 后台补封面：不阻塞界面，也不跟当前页抢连接（串行、每张都先看缓存）
     private func preloadInBackground(_ items: [FileItem]) {
-        let rest = items.filter { ImageCache.shared.image(for: "cover:" + (server?.share ?? "") + ":" + $0.path) == nil }
+        let rest = items.filter { ImageCache.shared.image(for: ImageCache.shared.coverKey(share: server?.share ?? "", path: $0.path)) == nil }
         guard !rest.isEmpty else { return }
         Task { await preloadCovers(rest) }
     }
@@ -1786,7 +1810,7 @@ struct BrowseView: View {
             await withTaskGroup(of: Void.self) { group in
                 for it in batch {
                     group.addTask {
-                        let key = "cover:" + server.share + ":" + it.path
+                        let key = ImageCache.shared.coverKey(share: server.share, path: it.path)
                         if ImageCache.shared.image(for: key) != nil { return }
                         if it.isDirectory {
                             _ = await CoverStore.shared.folderCover(server: server, password: pwd,
@@ -2438,7 +2462,7 @@ struct BrowseView: View {
             CoverStore.shared.save(jpeg, share: server.share, path: coverPath)
             // 之前记过「这个文件夹没有封面」，现在有新的了，把这条记忆清掉
             CoverStore.shared.clearLookupCaches()
-            ImageCache.shared.store(img, for: "cover:" + server.share + ":" + folder)
+            ImageCache.shared.store(img, for: ImageCache.shared.coverKey(share: server.share, path: folder))
             model.toast("封面已更新")
             await load()
         } catch { model.lastError = error.localizedDescription }
@@ -2739,7 +2763,7 @@ struct ImagePreview: View {
         Task {
             let img = await CoverStore.shared.imageCover(server: server, password: password,
                                                          imagePath: it.path,
-                                                         nameKey: "cover:" + server.share + ":" + it.path)
+                                                         nameKey: ImageCache.shared.coverKey(share: server.share, path: it.path))
             await MainActor.run { image = img }
         }
     }

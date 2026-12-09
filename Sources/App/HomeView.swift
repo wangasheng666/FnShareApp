@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct HomeView: View {
     @EnvironmentObject var model: AppModel
@@ -65,6 +66,8 @@ struct HomeView: View {
                         // 内容画到屏幕最底部，去掉底部白色区域
                         .ignoresSafeArea(edges: .bottom)
                         .safeAreaPadding(.bottom, 20)
+                        // 下拉刷新：重新取各共享根目录的修改时间（卡片上的「文件夹 2026-xx-xx」会跟着更新）
+                        .refreshable { await pullRefresh() }
                         .animation(.easeInOut(duration: 0.15), value: showFuncBar)
                         .onChange(of: topTick) { _, _ in
                             withAnimation { proxy.scrollTo("top", anchor: .top) }
@@ -172,6 +175,17 @@ struct HomeView: View {
     private func goForwardFromHome() {
         guard let r = model.homeForward.popLast() else { return }
         path.append(r)
+    }
+
+    /// 首页下拉刷新：把缓存的共享日期清空重取，卡片上的「文件夹 日期」立刻更新；
+    /// 刷完整页封面 key 换代，别的设备刚换过的封面也能重新出图。带触感与耗时提示。
+    private func pullRefresh() async {
+        let t0 = Date()
+        shareDates.removeAll()
+        await loadShareDates()
+        let cost = String(format: "%.1f", Date().timeIntervalSince(t0))
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        model.toast("已刷新 · \(model.servers.count) 个共享 · \(cost)s")
     }
 
     /// 首页卡片要显示「文件夹 2026-11-25」，向 NAS 取每个共享根目录的修改时间
