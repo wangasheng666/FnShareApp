@@ -55,6 +55,7 @@ struct VideoCrawlSheet: View {
     @AppStorage("fn.vcrawl.presets") private var presetsData = ""
 
     @State private var presets: [VideoCrawlPreset] = []
+    @State private var pasteTip = ""
     @State private var showPresets = false
     @State private var showNamePrompt = false
     @State private var draftName = ""
@@ -516,6 +517,52 @@ struct VideoCrawlSheet: View {
                     .padding(.vertical, 8)
                     .background(Color(red: 0.18, green: 0.42, blue: 0.62))
                     .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+            }
+
+            // 网址输入框下面：一键把剪贴板里的链接粘进来（第一次会弹系统的「允许粘贴」）
+            HStack(spacing: 8) {
+                Button {
+                    if let s = FnClipboard.text() {
+                        page = s
+                        pasteTip = ""
+                    } else {
+                        pasteTip = "剪贴板里没有文字链接（先复制网址）"
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("粘贴")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color.white.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+
+                if page.isEmpty {
+                    Text("先把网址复制到剪贴板，再点这里的「粘贴」")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.4))
+                } else {
+                    Button {
+                        page = ""
+                    } label: {
+                        Text("清空")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.55))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if !pasteTip.isEmpty {
+                    Text(pasteTip)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
                 }
             }
         }

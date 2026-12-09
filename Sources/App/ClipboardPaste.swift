@@ -51,6 +51,15 @@ enum FnClipboard {
         return []
     }
 
+    /// 剪贴板里的一段文字（链接之类）。注意：iOS 读剪贴板会弹一次「是否允许粘贴」，用户点允许后才有值
+    static func text() -> String? {
+        let pb = UIPasteboard.general
+        let raw = pb.string ?? pb.url?.absoluteString
+        let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let t, !t.isEmpty else { return nil }
+        return t
+    }
+
     /// 把一条剪贴板内容落成临时文件：返回 (本地文件, 文件名)。
     /// 大视频走 loadFileRepresentation（系统在磁盘上生成一份），我们只做一次磁盘拷贝，不进内存。
     static func materialize(_ entry: FnClipEntry) async -> (URL, String)? {
