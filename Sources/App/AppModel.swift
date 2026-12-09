@@ -362,6 +362,11 @@ final class AppModel: ObservableObject {
         var seen = Set<String>()
         var scanned = 0
         var failedDirs = 0
+        // 成功列举过的目录（规范化 key）—— 只有「父目录确实读到了」的本地子项，
+        // 才有资格被判定为「NAS 上已经没有了」并删掉，避免云端超时把好数据误删
+        var succeededDirs = Set<String>()
+        // 每个目录里的文件名（小写）—— 文件级比对按「同目录同名」走，比整条路径更稳
+        var remoteNamesByDir: [String: Set<String>] = [:]
 
         while !queue.isEmpty {
             if Task.isCancelled { await finishBackup(message: "已取消清理"); return }
@@ -372,6 +377,12 @@ final class AppModel: ObservableObject {
             backupDetail = FnUtils.fileName(dir)
             do {
                 let items = try await SMBStore.shared.list(server: server, password: pwd, path: dir)
+                succeededDirs.insert(Self.normPathKey(dir))
+                remoteNamesByDir[Self.normPathKey(dir)] = Set(
+                    items.filter { !$0.isDirectory }.map {
+                        $0.name.precomposedStringWithCanonicalMapping.lowercased()
+                    }
+                )
                 for it in items {
                     if it.isDirectory {
                         if Self.backupSkipDirs.contains(it.name.lowercased()) { continue }
@@ -390,10 +401,10 @@ final class AppModel: ObservableObject {
             }
         }
 
-        // 安全闸：一个目录都没读到就不动。
-        // 剩下的情况（比如这个文件夹在 NAS 上已经被清空）照常清理，
-        // 否则用户删掉整个文件夹后，本地备份永远清不掉
-        guard failedDirs == 0, scanned > 0 else {
+        // 安全闸改成「按目录」：
+        // 以前是任何一个目录读不到就整次放弃，云端偶发超时（CloudDrive）会让清理永远不生效。
+        // 现在只要求「这个文件夹本身读到了」；具体每个子项的删除还会再看它父目录是否读到。
+        guard scanned > 0, succeededDirs.contains(Self.normPathKey(root)) else {
             await finishBackup(message: "有 \(failedDirs) 个目录读不到，为防误删，本次不清理")
             return
         }
@@ -411,16 +422,19 @@ final class AppModel: ObservableObject {
             if Task.isCancelled { await finishBackup(message: "已取消清理"); return }
             if normKey(d) == rootKey { continue }
             let isPictureDir = FnUtils.fileName(d) == "图片"
+            let parent = FnUtils.parentPath(d)
+            // 0) 父目录这次没读到（云端超时 / 断连）→ 不知道 NAS 上还在不在，一律不动
+            guard succeededDirs.contains(normKey(parent)) else { continue }
             // 1) 这个目录 NAS 上还在 → 留着
             if remoteKeys.contains(normKey(d)) { continue }
             // 2) 「图片」目录：上一层在 NAS 上还在 → 留着（里面可能是只存在手机里的提取封面）
             if isPictureDir {
-                let parent = FnUtils.parentPath(d)
                 if normKey(parent) == rootKey || remoteKeys.contains(normKey(parent)) { continue }
             }
-            // 3) 其余情况：NAS 上已经没有这层了 → 连同里面所有子目录、图片整棵删掉
+            // 3) 父目录读到了、里面却没有这层 → NAS 上已经删掉了，连同子目录和图片整棵删掉
             backupLabel = "清理文件夹"
             backupDetail = FnUtils.fileName(d)
+            FnLog.log("清理备份", "删文件夹：\(d)")
             CoverStore.shared.remove(share: server.share, path: d)
             removedDirs += 1
         }
@@ -436,8 +450,19 @@ final class AppModel: ObservableObject {
             backupValue = locals.isEmpty ? 1 : Double(i) / Double(locals.count)
             backupLabel = "清理 \(i + 1) / \(locals.count)"
             backupDetail = FnUtils.fileName(p)
-            if remote.contains(p) || remoteKeys.contains(normKey(p)) { kept += 1; continue }
+            // 文件级：按「同目录同名」比对。
+            // 父目录这次读到了 → 目录里没有这个文件，就是 NAS 上已经删掉了，可以删本地备份；
+            // 父目录没读到 → 保守保留，下次再清
+            let parentKey = normKey(FnUtils.parentPath(p))
+            if let names = remoteNamesByDir[parentKey] {
+                let nameKey = FnUtils.fileName(p).precomposedStringWithCanonicalMapping.lowercased()
+                if names.contains(nameKey) { kept += 1; continue }
+            } else {
+                kept += 1
+                continue
+            }
             if Self.isCoverOfLivingVideo(localPath: p, videoBases: videoBases) { kept += 1; continue }
+            FnLog.log("清理备份", "删文件：\(p)")
             CoverStore.shared.remove(share: server.share, path: p)
             removed += 1
             if i % 20 == 19 { await Task.yield() }
@@ -447,6 +472,9 @@ final class AppModel: ObservableObject {
         backupValue = 1
         backupLabel = "清理完成"
         backupDetail = "保留 \(kept) · 删文件 \(removed) · 删文件夹 \(removedDirs)"
+        FnLog.log("清理备份",
+                  "根 \(root) · 扫 \(scanned) 个目录（成功 \(succeededDirs.count)，失败 \(failedDirs)）"
+                  + " · NAS 现存文件 \(remote.count) · 保留 \(kept) · 删文件 \(removed) · 删文件夹 \(removedDirs)")
         await finishBackup(message: "清理完成：删掉 \(removed) 个文件和 \(removedDirs) 个文件夹")
     }
 

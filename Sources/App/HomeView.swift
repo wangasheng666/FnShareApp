@@ -205,7 +205,7 @@ struct HomeView: View {
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) { showFuncBar.toggle() }
                 } label: {
-                    FnLogoTitle(height: FnPad.isPad ? 24 : 27)
+                    FnLogoTitle(height: FnPad.isPad ? 28 : 32)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
