@@ -297,11 +297,15 @@ enum MP4Writer {
         var sttsPayload = be32(runs.count)
         for r in runs { sttsPayload.append(be32(r.0)); sttsPayload.append(be32(r.1)) }
         let stts = fullBox("stts", 0, 0, sttsPayload)
-        let stsc = fullBox("stsc", 0, 0, be32(1) + be32(1) + be32(vSizes.count) + be32(1))
+        let stsc = fullBox("stsc", 0, 0, be32(1) + be32(1) + be32(1) + be32(1))
         var stsz = be32(0) + be32(vSizes.count)
         for s in vSizes { stsz.append(be32(s)) }
         let stszBox = fullBox("stsz", 0, 0, stsz)
-        let stco = fullBox("stco", 0, 0, be32(1) + be32(chunkOffset))
+        // 音视频是逐片交错写入的，不能让所有样本挤在一个 chunk 里，否则偏移从第二片起就错位，
+        // 表现为「时间在走、画面声音全无」。这里每个样本各自一个 chunk。
+        var stcoPayload = be32(vOffsets.count)
+        for o in vOffsets { stcoPayload.append(be32(o)) }
+        let stco = fullBox("stco", 0, 0, stcoPayload)
 
         var stssPayload = Data()
         let keys = vSync.enumerated().filter { $0.element }.map { $0.offset }
@@ -365,10 +369,12 @@ enum MP4Writer {
         let stsd = fullBox("stsd", 0, 0, be32(1) + box("mp4a", mp4a))
 
         let stts = fullBox("stts", 0, 0, be32(1) + be32(aSizes.count) + be32(1024))
-        let stsc = fullBox("stsc", 0, 0, be32(1) + be32(1) + be32(aSizes.count) + be32(1))
+        let stsc = fullBox("stsc", 0, 0, be32(1) + be32(1) + be32(1) + be32(1))
         var stsz = be32(0) + be32(aSizes.count)
         for s in aSizes { stsz.append(be32(s)) }
-        let stco = fullBox("stco", 0, 0, be32(1) + be32(chunkOffset))
+        var stcoPayload = be32(aOffsets.count)
+        for o in aOffsets { stcoPayload.append(be32(o)) }
+        let stco = fullBox("stco", 0, 0, stcoPayload)
 
         let stbl = box("stbl", stsd + stts + stsc + fullBox("stsz", 0, 0, stsz) + stco)
         let minf = box("minf", smhd + dinf + stbl)
