@@ -136,7 +136,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: VideoCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v245 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v246 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("video run 开始")
         say("打开视频页…")
         try await loadPage(url, direct: cfg.directHTML)

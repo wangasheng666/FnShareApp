@@ -75,12 +75,91 @@ enum HardConvert {
         }.value
     }
 
+    // MARK: hev1 → hvc1（苹果只认 hvc1）
+    //
+    // 实测：4K WEB-DL 的 HEVC 10bit 文件，stsd 里写的是 hev1（参数集允许带内），
+    // AVFoundation 打开直接报 -11833「无法解码」，我们连一帧都读不出来。
+    // 这类文件的 hvcC 里其实已经完整带了 VPS/SPS/PPS（array 32/33/34），
+    // 所以只要把 stsd 的 4 字节 fourcc 从 hev1 改成 hvc1 就能被系统接受 ——
+    // 别的字节一个不动、不解码不重封装，改的是本地临时副本（NAS 原件不碰）。
+
+    private static func fixHev1(_ url: URL, note: @escaping (String) -> Void) {
+        guard let fh = try? FileHandle(forUpdating: url) else { return }
+        defer { try? fh.close() }
+
+        func u32(_ d: Data, _ o: Int) -> Int {
+            guard o >= 0, o + 4 <= d.count else { return 0 }
+            return (Int(d[o]) << 24) | (Int(d[o + 1]) << 16) | (Int(d[o + 2]) << 8) | Int(d[o + 3])
+        }
+        func tag4(_ d: Data, _ o: Int) -> String {
+            guard o >= 0, o + 4 <= d.count else { return "" }
+            return String(data: d[o..<(o + 4)], encoding: .ascii) ?? ""
+        }
+
+        // 1. 顶层扫 box，找 moov（这个文件 moov 在尾部，不能只读文件头）
+        let total = (try? fh.seekToEnd()) ?? 0
+        var pos: Int64 = 0
+        var moovOff: Int64 = -1
+        var moovSize = 0
+        while pos + 8 <= total {
+            try? fh.seek(toOffset: pos)
+            guard let hdr = try? fh.read(upToCount: 16), hdr.count >= 8 else { break }
+            var size = u32(hdr, 0)
+            let t = tag4(hdr, 4)
+            if size == 1, hdr.count >= 16 {
+                var s: Int = 0
+                for i in 8..<16 { s = (s << 8) | Int(hdr[i]) }
+                size = s
+            }
+            if size < 8 { break }
+            if t == "moov" { moovOff = pos; moovSize = size; break }
+            pos += Int64(size)
+        }
+        guard moovOff >= 0, moovSize > 8 else { return }
+        try? fh.seek(toOffset: moovOff)
+        guard let moov = try? fh.read(upToCount: moovSize), moov.count > 8 else { return }
+
+        // 2. 在 moov 里逐层找 stsd 的样本描述 fourcc
+        func walk(_ d: Data, _ start: Int, _ end: Int, _ depth: Int) -> Int? {
+            guard depth < 8 else { return nil }
+            var o = start
+            while o + 8 <= end {
+                let sz = u32(d, o)
+                guard sz >= 8, o + sz <= end else { return nil }
+                let t = tag4(d, o + 4)
+                if t == "stsd" {
+                    var e = o + 16          // 跳过 version/flags(4) + entry_count(4)
+                    while e + 8 <= o + sz {
+                        let esz = u32(d, e)
+                        guard esz >= 8, e + esz <= o + sz else { break }
+                        let cc = tag4(d, e + 4)
+                        if cc == "hev1" || cc == "hev2" { return e + 4 }
+                        e += esz
+                    }
+                    return nil
+                }
+                if t == "trak" || t == "mdia" || t == "minf" || t == "stbl" {
+                    if let r = walk(d, o + 8, o + sz, depth + 1) { return r }
+                }
+                o += sz
+            }
+            return nil
+        }
+        guard let rel = walk(moov, 8, moov.count, 0) else { return }
+
+        // 3. 只改这 4 个字节
+        try? fh.seek(toOffset: UInt64(moovOff) + UInt64(rel))
+        try? fh.write(Data("hvc1".utf8))
+        note("hev1 → hvc1：把 stsd 的 4 字节标签改成了 hvc1（苹果只认 hvc1，之前 -11833「无法解码」就是它）")
+    }
+
     // MARK: 内部
 
     /// 在后台线程跑：读出压缩样本，原样写进新的 mp4
     private static func remux(src: URL, to dest: URL,
                               note: @escaping (String) -> Void,
                               progress: @escaping (Double) -> Void) throws {
+        fixHev1(src, note: note)
         let asset = AVURLAsset(url: src, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         guard let v = asset.tracks(withMediaType: .video).first else {
             throw HardConvertError.message("这个文件里没有视频轨")
@@ -266,6 +345,7 @@ enum HardConvert {
     private static func reencode(src: URL, to dest: URL,
                                  note: @escaping (String) -> Void,
                                  progress: @escaping (Double) -> Void) throws {
+        fixHev1(src, note: note)
         let asset = AVURLAsset(url: src, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         guard let v = asset.tracks(withMediaType: .video).first else {
             throw HardConvertError.message("这个文件里没有视频轨")
@@ -280,7 +360,7 @@ enum HardConvert {
         vOut.alwaysCopiesSampleData = false
         reader.add(vOut)
         guard reader.startReading() else {
-            let ne = reader.error as NSError?
+            let ne = reader.error.map { $0 as NSError }
             throw HardConvertError.message("读不了源文件：\(ne?.localizedDescription ?? "未知")"
                 + " [\(ne?.domain ?? "-") \(ne?.code ?? 0)] · 轨道 \(asset.tracks.count) 条"
                 + " · \(Int(v.naturalSize.width))×\(Int(v.naturalSize.height))")
