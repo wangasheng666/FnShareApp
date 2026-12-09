@@ -250,6 +250,22 @@ enum TSMuxer {
     static func convert(segments: [URL], to out: URL,
                         onProgress: @escaping (Double) -> Void,
                         onNote: @escaping (String) -> Void) async throws {
+        do {
+            try await run(segments: segments, to: out, passthrough: true,
+                          onProgress: onProgress, onNote: onNote)
+            return
+        } catch {
+            if Task.isCancelled { throw error }
+            onNote("直通封装失败：\(error)")
+            onNote("改为重编码（VideoToolbox）再试一次…")
+            try await run(segments: segments, to: out, passthrough: false,
+                          onProgress: onProgress, onNote: onNote)
+        }
+    }
+
+    static func run(segments: [URL], to out: URL, passthrough: Bool,
+                    onProgress: @escaping (Double) -> Void,
+                    onNote: @escaping (String) -> Void) async throws {
         try? FileManager.default.removeItem(at: out)
         var writer: AVAssetWriter?
         var vIn: AVAssetWriterInput?
@@ -281,12 +297,35 @@ enum TSMuxer {
                 }
                 let w = try AVAssetWriter(outputURL: out, fileType: .mp4)
                 if let vDesc {
-                    let vi = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: vDesc)
+                    var vs: [String: Any]? = nil
+                    if !passthrough {
+                        let dims = CMVideoFormatDescriptionGetDimensions(vDesc)
+                        vs = [
+                            AVVideoCodecKey: AVVideoCodecType.h264,
+                            AVVideoWidthKey: Int(dims.width),
+                            AVVideoHeightKey: Int(dims.height),
+                            AVVideoCompressionPropertiesKey: [
+                                AVVideoAverageBitRateKey: 8_000_000,
+                                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+                                AVVideoMaxKeyFrameIntervalKey: 60
+                            ]
+                        ]
+                    }
+                    let vi = AVAssetWriterInput(mediaType: .video, outputSettings: vs, sourceFormatHint: vDesc)
                     vi.expectsMediaDataInRealTime = false
                     if w.canAdd(vi) { w.add(vi); vIn = vi }
                 }
                 if let aDesc {
-                    let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: aDesc)
+                    var asettings: [String: Any]? = nil
+                    if !passthrough {
+                        asettings = [
+                            AVFormatIDKey: kAudioFormatMPEG4AAC,
+                            AVSampleRateKey: Double(max(8000, r.audioSampleRate)),
+                            AVNumberOfChannelsKey: max(1, r.audioChannels),
+                            AVEncoderBitRateKey: 128_000
+                        ]
+                    }
+                    let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: asettings, sourceFormatHint: aDesc)
                     ai.expectsMediaDataInRealTime = false
                     if w.canAdd(ai) { w.add(ai); aIn = ai }
                 }
@@ -294,17 +333,23 @@ enum TSMuxer {
                 w.startWriting()
                 w.startSession(atSourceTime: .zero)
                 writer = w
-                onNote("自建封装：H.264 轨已建，AAC \(aDesc == nil ? "无" : "已建轨")")
+                onNote("自建封装（\(passthrough ? "直通" : "重编码")）：H.264 轨已建，AAC \(aDesc == nil ? "无" : "已建轨")"
+                       + "，状态 \(w.status.rawValue)，视频忙 \(vIn?.isReadyForMoreMediaData == true ? "否" : "是")")
             }
             guard let writer else { throw TSMuxError.message("写入器没准备好") }
 
             if base < 0, let f = r.video.first { base = f.dts }
             if base < 0 { base = 0 }
 
-            for s in r.video {
+            for var s in r.video {
                 if let p = pending {
+                    // 分片段落边界偶尔回跳，时间戳必须单调，否则写入器会拒收并卡住
+                    if s.dts <= p.dts { s.dts = p.dts + 1 }
                     let dur = max(1, s.dts - p.dts)
                     lastDuration = dur
+                    if totalVideo < 3 {
+                        onNote("  试写帧 \(totalVideo + 1)：pts \(p.pts - base) dts \(p.dts - base) dur \(dur) 字节 \(p.data.count)")
+                    }
                     try await appendVideo(vIn, writer: writer, desc: vDesc!, sample: p, dur: dur, base: base)
                     totalVideo += 1
                 }
