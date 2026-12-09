@@ -262,6 +262,7 @@ enum TSMuxer {
         var totalVideo = 0
         var audioRate = 0
         var audioNext: Int64 = 0
+        let t0 = Date()
 
         for (idx, seg) in segments.enumerated() {
             if Task.isCancelled { throw TSMuxError.message("已取消") }
@@ -321,6 +322,8 @@ enum TSMuxer {
                 try await appendAudio(aIn, writer: writer, desc: aDesc, sample: s, base: base, rate: audioRate)
             }
             onProgress(Double(idx + 1) / Double(max(1, segments.count)))
+            onNote(String(format: "  封装 %d/%d：已写 %d 帧，累计 %.1f 秒",
+                          idx + 1, segments.count, totalVideo, Date().timeIntervalSince(t0)))
         }
 
         if let p = pending {
@@ -347,16 +350,33 @@ enum TSMuxer {
         onNote("封装完成：\(totalVideo) 帧视频（\(size / 1024) KB）")
     }
 
+    /// 等写入队列腾出位置。带超时：AVFoundation 偶尔会一直不给 isReadyForMoreMediaData，
+    /// 没有闸门的话循环会静默卡死，用户看到的只是「不动了」。
+    static func waitReady(_ input: AVAssetWriterInput, writer: AVAssetWriter, what: String) async throws {
+        var spins = 0
+        while !input.isReadyForMoreMediaData {
+            switch writer.status {
+            case .failed:
+                throw TSMuxError.message("\(what)写入器失败：\(writer.error?.localizedDescription ?? "未知")")
+            case .completed, .cancelled:
+                throw TSMuxError.message("\(what)写入器已结束（\(writer.status.rawValue)）")
+            default:
+                break
+            }
+            if Task.isCancelled { throw TSMuxError.message("已取消") }
+            try await Task.sleep(nanoseconds: 5_000_000)
+            spins += 1
+            if spins > 3000 {
+                throw TSMuxError.message("\(what)写入队列 15 秒没有就绪（卡住了）")
+            }
+        }
+    }
+
     static func appendVideo(_ input: AVAssetWriterInput?, writer: AVAssetWriter,
                             desc: CMVideoFormatDescription, sample: TSSample,
                             dur: Int64, base: Int64) async throws {
         guard let input else { return }
-        while !input.isReadyForMoreMediaData {
-            if writer.status == .failed {
-                throw TSMuxError.message("写入器失败：\(writer.error?.localizedDescription ?? "")")
-            }
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
+        try await waitReady(input, writer: writer, what: "视频")
         let pts = CMTime(value: sample.pts - base, timescale: 90000)
         let dts = CMTime(value: sample.dts - base, timescale: 90000)
         guard let sb = makeSample(data: sample.data, desc: desc, pts: pts, dts: dts,
@@ -372,12 +392,7 @@ enum TSMuxer {
                             desc: CMAudioFormatDescription?, sample: TSSample,
                             base: Int64, rate: Int) async throws {
         guard let input, let desc else { return }
-        while !input.isReadyForMoreMediaData {
-            if writer.status == .failed {
-                throw TSMuxError.message("写入器失败：\(writer.error?.localizedDescription ?? "")")
-            }
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
+        try await waitReady(input, writer: writer, what: "音频")
         let pts = CMTime(value: max(0, sample.pts - base), timescale: 90000)
         guard let sb = makeSample(data: sample.data, desc: desc, pts: pts, dts: pts,
                                   dur: CMTime(value: 1024, timescale: CMTimeScale(max(8000, rate)))) else {
