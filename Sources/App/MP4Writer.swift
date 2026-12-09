@@ -130,6 +130,9 @@ enum MP4Writer {
         var pos = dataStart
 
         var vSizes: [Int] = [], vDurs: [Int] = [], vSync: [Bool] = []
+        // v245：B 帧的合成偏移（pts - dts）。以前只留 dts、把 pts 丢掉，
+        // 结果一条带 3900 多帧 B 的流被写成"没有重排序"，播放器时间戳 −33/+100ms 来回跳 → 画面闪烁顿挫。
+        var vOffsets: [Int] = []
         var vChunkOffsets: [Int] = [], vChunkCounts: [Int] = []
         var aSizes: [Int] = []
         var aChunkOffsets: [Int] = [], aChunkCounts: [Int] = []
@@ -137,7 +140,7 @@ enum MP4Writer {
         var sps: Data?, pps: Data?
         var audioRate = 44100, audioChannels = 2, audioObjectType = 2, srIdx = 4
 
-        var heldVideo: [(data: Data, dts: Int64)] = []
+        var heldVideo: [(data: Data, pts: Int64, dts: Int64)] = []
         var heldAudio: [TSSample] = []
         var base: Int64 = -1
         var lastDts = Int64.min
@@ -180,6 +183,7 @@ enum MP4Writer {
                         vSizes.append(s.data.count)
                         vDurs.append(durs[vIdx])
                         vSync.append(isSyncSample(s.data))
+                        vOffsets.append(Int(s.pts - s.dts))
                         fh.write(s.data)
                         pos += s.data.count
                         cnt += 1
@@ -238,8 +242,10 @@ enum MP4Writer {
                 var x = s
                 if x.dts <= lastDts { x.dts = lastDts + 1 }
                 if x.dts < base { x.dts = base }
+                // pts 只用来算 pts−dts 偏移，不参与 dts 单调化，避免把 B 帧的顺序信息弄乱
+                if x.pts < x.dts { x.pts = x.dts }
                 lastDts = x.dts
-                heldVideo.append((data: x.data, dts: x.dts))
+                heldVideo.append((data: x.data, pts: x.pts, dts: x.dts))
             }
             for a in r.audio { heldAudio.append(a) }
 
@@ -263,7 +269,7 @@ enum MP4Writer {
         let vDesc = try TSMuxer.makeVideoDesc(sps, pps)
         let dims = CMVideoFormatDescriptionGetDimensions(vDesc)
 
-        let moov = makeMoov(vSizes: vSizes, vDurs: vDurs, vSync: vSync,
+        let moov = makeMoov(vSizes: vSizes, vDurs: vDurs, vSync: vSync, vOffsets: vOffsets,
                             vChunkOffsets: vChunkOffsets, vChunkCounts: vChunkCounts,
                             aSizes: aSizes, aChunkOffsets: aChunkOffsets, aChunkCounts: aChunkCounts,
                             sps: sps, pps: pps,
@@ -301,8 +307,11 @@ enum MP4Writer {
         let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
         guard size > 1024 else { throw MP4WriteError.message("mp4 是空的") }
         let keys = vSync.filter { $0 }.count
+        let bCount = vOffsets.filter { $0 != 0 }.count
+        let maxOff = vOffsets.max() ?? 0
         onNote("封装完成：\(videoCount) 帧视频 / \(aSizes.count) 帧音频（\(size / 1024) KB）"
-            + " · 视频 \(vChunkOffsets.count) 块 / 音频 \(aChunkOffsets.count) 块 · 关键帧 \(keys)")
+            + " · 视频 \(vChunkOffsets.count) 块 / 音频 \(aChunkOffsets.count) 块 · 关键帧 \(keys)"
+            + " · 重排序帧 \(bCount)（最大偏移 \(maxOff) tick" + (bCount > 0 ? "，已写 ctts" : "，无 ctts") + "）")
     }
 
     // MARK: 盒子
@@ -314,7 +323,7 @@ enum MP4Writer {
         return box("ftyp", p)
     }
 
-    private static func makeMoov(vSizes: [Int], vDurs: [Int], vSync: [Bool],
+    private static func makeMoov(vSizes: [Int], vDurs: [Int], vSync: [Bool], vOffsets: [Int],
                                 vChunkOffsets: [Int], vChunkCounts: [Int],
                                 aSizes: [Int], aChunkOffsets: [Int], aChunkCounts: [Int],
                                 sps: Data, pps: Data, width: Int, height: Int,
@@ -326,7 +335,7 @@ enum MP4Writer {
         func msOf(_ v: Int, _ ts: Int) -> Int { ts > 0 ? v * 1000 / ts : 0 }
         let movieDur = max(msOf(vDurTotal, vts), msOf(aDurTotal, audioRate))
 
-        var tracks = makeVideoTrak(vSizes: vSizes, vDurs: vDurs, vSync: vSync,
+        var tracks = makeVideoTrak(vSizes: vSizes, vDurs: vDurs, vSync: vSync, vOffsets: vOffsets,
                                    vChunkOffsets: vChunkOffsets, vChunkCounts: vChunkCounts,
                                    vDurTotal: vDurTotal,
                                    sps: sps, pps: pps, width: width, height: height,
@@ -355,7 +364,7 @@ enum MP4Writer {
         return box("moov", payload)
     }
 
-    private static func makeVideoTrak(vSizes: [Int], vDurs: [Int], vSync: [Bool],
+    private static func makeVideoTrak(vSizes: [Int], vDurs: [Int], vSync: [Bool], vOffsets: [Int],
                                       vChunkOffsets: [Int], vChunkCounts: [Int],
                                       vDurTotal: Int,
                                       sps: Data, pps: Data, width: Int, height: Int,
@@ -419,6 +428,33 @@ enum MP4Writer {
         for r in runs { sttsPayload.append(be32(r.0)); sttsPayload.append(be32(r.1)) }
         let stts = fullBox("stts", 0, 0, sttsPayload)
 
+        // v245：ctts —— 每帧「显示时间 − 解码时间」的偏移表。
+        // 有 B 帧的流必须写这张表，否则播放器只能按解码顺序显示，画面来回跳帧（闪烁、顿挫、seek 偏帧）。
+        // 写成 RLE（相邻相同偏移合并），没有 B 帧（偏移全 0）就整个盒子省略，文件保持最简。
+        var cttsBox = Data()
+        if vOffsets.count == vSizes.count, vOffsets.count > 0 {
+            var cRuns: [(count: Int, off: Int)] = []
+            var minOff = Int.max, maxOff = Int.min
+            for o in vOffsets {
+                if o < minOff { minOff = o }
+                if o > maxOff { maxOff = o }
+                if let last = cRuns.last, last.off == o {
+                    cRuns[cRuns.count - 1].count += 1
+                } else {
+                    cRuns.append((1, o))
+                }
+            }
+            if maxOff != minOff || maxOff != 0 {
+                let ver: UInt8 = minOff < 0 ? 1 : 0
+                var p = be32(cRuns.count)
+                for r in cRuns {
+                    p.append(be32(r.count))
+                    p.append(be32(r.off))   // ver1 时是 signed，be32 的移位写法对负数同样正确
+                }
+                cttsBox = fullBox("ctts", ver, 0, p)
+            }
+        }
+
         // chunk 表：每个 chunk 装 0.5~1 秒的样本（v241），不再是 1 帧 1 块
         let stsc = makeStsc(vChunkCounts)
         var stsz = be32(0) + be32(vSizes.count)
@@ -436,7 +472,7 @@ enum MP4Writer {
         for i in syncList { stssPayload.append(be32(i + 1)) }
         let stss = (syncList.count < vSizes.count) ? fullBox("stss", 0, 0, stssPayload) : Data()
 
-        let stbl = box("stbl", stsd + stts + stss + stsc + stszBox + stco)
+        let stbl = box("stbl", stsd + stts + cttsBox + stss + stsc + stszBox + stco)
         let minf = box("minf", vmhd + dinf + stbl)
         let mdia = box("mdia", mdhd + hdlr + minf)
         return box("trak", tkhd + mdia)

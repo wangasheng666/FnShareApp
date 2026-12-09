@@ -280,7 +280,10 @@ enum HardConvert {
         vOut.alwaysCopiesSampleData = false
         reader.add(vOut)
         guard reader.startReading() else {
-            throw HardConvertError.message("读不了源文件：\(reader.error?.localizedDescription ?? "未知")")
+            let ne = reader.error as NSError?
+            throw HardConvertError.message("读不了源文件：\(ne?.localizedDescription ?? "未知")"
+                + " [\(ne?.domain ?? "-") \(ne?.code ?? 0)] · 轨道 \(asset.tracks.count) 条"
+                + " · \(Int(v.naturalSize.width))×\(Int(v.naturalSize.height))")
         }
         guard let firstBuf = vOut.copyNextSampleBuffer(),
               let desc = CMSampleBufferGetFormatDescription(firstBuf) else {
