@@ -54,13 +54,18 @@ final class FnLog: NSObject {
     /// App 启动时调用一次：建目录 + 装崩溃捕获
     func install() {
         ensureDir()
-        log("APP", "启动 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") · iOS \(UIDevice.current.systemVersion)")
+        record("APP", "启动 \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") · iOS \(UIDevice.current.systemVersion)")
         installCrashHandlers()
     }
 
     // MARK: - 运行日志
 
-    func log(_ tag: String, _ msg: String) {
+    /// 全局快捷入口：`FnLog.log("批量", "…")`
+    static func log(_ tag: String, _ msg: String) {
+        shared.record(tag, msg)
+    }
+
+    func record(_ tag: String, _ msg: String) {
         let line = "[\(timeFormatter.string(from: Date()))][\(tag)] \(msg)"
         memLock.lock()
         mem.append(line)
