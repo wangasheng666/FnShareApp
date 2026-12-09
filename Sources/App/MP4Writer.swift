@@ -6,7 +6,15 @@ import AVFoundation
 //
 // AVAssetWriter 在真机上对手搓的 CMSampleBuffer 一直不放行（isReadyForMoreMediaData 永远 false，
 // 换成重编码又会 startWriting 直接 failed），所以干脆不用它：TS 解出的 AVCC 帧和 AAC 帧，
-// 自己按 ISO-BMFF 结构写 ftyp + mdat + moov（moov 放文件尾），播放器都能正常读。
+// 自己按 ISO-BMFF 结构写 ftyp + mdat + moov（fast-start：moov 回填在文件头）。
+//
+// v241 修正（对照一个"很流畅"的现成 mp4 逐 box 比对出来的）：
+//  1. mdat 头的类型字段以前是 0，等于没写 "mdat"，文件不是合法 mp4 → 现在写对；
+//  2. stss 以前只认"样本第一个 NAL 是 IDR"，带 SEI 的 IDR 帧全漏掉，9426 帧只记 1 个关键帧
+//     → 任何 seek 都得从第一帧解码，拖动/截图卡死；现在扫全部 NAL；
+//  3. 以前 1 帧 = 1 个 chunk、且每 5 秒才把音视频换一次位（音频块离视频块几十 MB）
+//     → SMB 上每秒几十次小读、seek 要跨几十 MB；现在按 1 秒一个桶、桶内先视频后音频，
+//     每个 chunk 装 0.5~1 秒的样本。
 
 enum MP4WriteError: LocalizedError {
     case message(String)
@@ -57,6 +65,44 @@ enum MP4Writer {
 
     private static func zeros(_ n: Int) -> Data { Data(repeating: 0, count: n) }
 
+    /// 样本里是否含 IDR（5）。必须扫完所有 NAL：带 SEI 的 IDR 帧第一个 NAL 是 6，不是 5。
+    private static func isSyncSample(_ d: Data) -> Bool {
+        return d.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+            let n = raw.count
+            var i = 0
+            while i + 4 <= n {
+                let len = (Int(raw[i]) << 24) | (Int(raw[i + 1]) << 16)
+                    | (Int(raw[i + 2]) << 8) | Int(raw[i + 3])
+                let start = i + 4
+                guard len > 0, start + len <= n else { break }
+                let t = raw[start] & 0x1F
+                if t == 5 { return true }
+                if t >= 1 && t <= 4 { return false }
+                i = start + len
+            }
+            return false
+        }
+    }
+
+    /// 把「每个 chunk 装多少样本」压成 stsc 条目表（只在不同数量处换条目）。
+    private static func makeStsc(_ counts: [Int]) -> Data {
+        var entries = Data()
+        var n = 0
+        var prev = -1
+        for (i, c) in counts.enumerated() {
+            if c != prev {
+                entries.append(be32(i + 1))
+                entries.append(be32(c))
+                entries.append(be32(1))
+                n += 1
+                prev = c
+            }
+        }
+        var payload = be32(n)
+        payload.append(entries)
+        return fullBox("stsc", 0, 0, payload)
+    }
+
     // MARK: 主流程
 
     /// 把一串解密后的 .ts 分片直接写成 mp4。
@@ -71,29 +117,102 @@ enum MP4Writer {
         }
         defer { try? fh.close() }
 
-        // ftyp + 预留区（moov 最后回填到这里） + mdat
+        // ftyp + 预留区（moov 最后回填到这里） + mdat 头
+        // 预留 moov 的位置，数据只写一遍；剩余空间用 free 盒子填平，盒子序列保持合法。
         let ftyp = makeFtyp()
         fh.write(ftyp)
-        // 预留 moov 的位置：这样数据只写一遍，不用落临时文件再拷一次；
-        // 尾部用 free 盒子把没用到的预留空间填平（盒子序列保持合法）。
         let reserve = 2 * 1024 * 1024
         let mdatHeaderPos = ftyp.count + reserve
         let dataStart = mdatHeaderPos + 8
-        fh.write(zeros(reserve + 8))
+        fh.write(zeros(reserve))
+        fh.write(be32(0))        // mdat 大小，写完后回填
+        fh.write(tag("mdat"))    // 类型必须写，否则不是一个合法的 mp4（v241 修的坑）
         var pos = dataStart
 
-        var vOffsets: [Int] = [], vSizes: [Int] = [], vDurs: [Int] = [], vSync: [Bool] = []
-        var aOffsets: [Int] = [], aSizes: [Int] = []
+        var vSizes: [Int] = [], vDurs: [Int] = [], vSync: [Bool] = []
+        var vChunkOffsets: [Int] = [], vChunkCounts: [Int] = []
+        var aSizes: [Int] = []
+        var aChunkOffsets: [Int] = [], aChunkCounts: [Int] = []
 
         var sps: Data?, pps: Data?
         var audioRate = 44100, audioChannels = 2, audioObjectType = 2, srIdx = 4
 
-        var pending: TSSample?
+        var heldVideo: [(data: Data, dts: Int64)] = []
+        var heldAudio: [TSSample] = []
         var base: Int64 = -1
-        var lastDur = 3000
         var lastDts = Int64.min
+        var lastSegDur = 3000
         var videoCount = 0
         let t0 = Date()
+
+        /// 把一个分片缓存的样本落盘：按 1 秒一个桶，桶内先写视频 chunk、再写音频 chunk。
+        /// 这样同一时刻的音视频在文件里挨得很近（几百 KB 内），SMB 上 seek 不用跨几十 MB。
+        func flush(nextFirstDts: Int64?) {
+            guard !heldVideo.isEmpty else { heldAudio.removeAll(); return }
+            var durs: [Int] = []
+            durs.reserveCapacity(heldVideo.count)
+            for i in 0..<heldVideo.count {
+                if i + 1 < heldVideo.count {
+                    durs.append(Int(max(1, heldVideo[i + 1].dts - heldVideo[i].dts)))
+                } else if let nd = nextFirstDts, nd > heldVideo[i].dts {
+                    let d = Int(max(1, nd - heldVideo[i].dts))
+                    durs.append(d)
+                    lastSegDur = d
+                } else {
+                    durs.append(lastSegDur)
+                }
+            }
+
+            let bucket: Int64 = 90000   // 1 秒
+            var vIdx = 0, aIdx = 0
+            while vIdx < heldVideo.count || aIdx < heldAudio.count {
+                let tV = vIdx < heldVideo.count ? heldVideo[vIdx].dts - base : Int64.max
+                let tA = aIdx < heldAudio.count ? heldAudio[aIdx].pts - base : Int64.max
+                let t = min(tV, tA)
+                let end = t + bucket
+
+                if vIdx < heldVideo.count {
+                    var off = pos
+                    var cnt = 0
+                    while vIdx < heldVideo.count, heldVideo[vIdx].dts - base < end {
+                        let s = heldVideo[vIdx]
+                        if cnt == 0 { off = pos }
+                        vSizes.append(s.data.count)
+                        vDurs.append(durs[vIdx])
+                        vSync.append(isSyncSample(s.data))
+                        fh.write(s.data)
+                        pos += s.data.count
+                        cnt += 1
+                        vIdx += 1
+                    }
+                    if cnt > 0 {
+                        vChunkOffsets.append(off)
+                        vChunkCounts.append(cnt)
+                        videoCount += cnt
+                    }
+                }
+
+                if aIdx < heldAudio.count {
+                    var off = pos
+                    var cnt = 0
+                    while aIdx < heldAudio.count, heldAudio[aIdx].pts - base < end {
+                        let a = heldAudio[aIdx]
+                        if cnt == 0 { off = pos }
+                        aSizes.append(a.data.count)
+                        fh.write(a.data)
+                        pos += a.data.count
+                        cnt += 1
+                        aIdx += 1
+                    }
+                    if cnt > 0 {
+                        aChunkOffsets.append(off)
+                        aChunkCounts.append(cnt)
+                    }
+                }
+            }
+            heldVideo.removeAll(keepingCapacity: true)
+            heldAudio.removeAll(keepingCapacity: true)
+        }
 
         for (idx, seg) in segments.enumerated() {
             if Task.isCancelled { throw MP4WriteError.message("已取消") }
@@ -110,34 +229,26 @@ enum MP4Writer {
                 if let i = TSDemuxer.aacRates.firstIndex(of: audioRate) { srIdx = i }
             }
             if base < 0, let f = r.video.first { base = f.dts }
+            if base < 0 { base = 0 }
+
+            // 上一片这时才能确定最后一帧的时长（用本片首帧的 dts 算），落盘后腾出内存
+            flush(nextFirstDts: r.video.first?.dts)
 
             for s in r.video {
                 var x = s
                 if x.dts <= lastDts { x.dts = lastDts + 1 }
                 if x.dts < base { x.dts = base }
-                if let p = pending {
-                    let dur = max(1, x.dts - p.dts)
-                    lastDur = Int(dur)
-                    writeVideo(fh: fh, pos: &pos, sample: p, dur: Int(dur),
-                               offsets: &vOffsets, sizes: &vSizes, durs: &vDurs, sync: &vSync)
-                    videoCount += 1
-                }
-                pending = x
                 lastDts = x.dts
+                heldVideo.append((data: x.data, dts: x.dts))
             }
-            for a in r.audio {
-                writeAudio(fh: fh, pos: &pos, sample: a, offsets: &aOffsets, sizes: &aSizes)
-            }
+            for a in r.audio { heldAudio.append(a) }
+
             onProgress(Double(idx + 1) / Double(max(1, segments.count)))
             onNote(String(format: "  封装 %d/%d：已写 %d 帧，累计 %.1f 秒",
                           idx + 1, segments.count, videoCount, Date().timeIntervalSince(t0)))
         }
+        flush(nextFirstDts: nil)
 
-        if let p = pending {
-            writeVideo(fh: fh, pos: &pos, sample: p, dur: Int(max(1, lastDur)),
-                       offsets: &vOffsets, sizes: &vSizes, durs: &vDurs, sync: &vSync)
-            videoCount += 1
-        }
         guard videoCount > 0, let sps, let pps else {
             throw MP4WriteError.message("没解出视频帧（SPS/PPS 缺失）")
         }
@@ -152,9 +263,9 @@ enum MP4Writer {
         let vDesc = try TSMuxer.makeVideoDesc(sps, pps)
         let dims = CMVideoFormatDescriptionGetDimensions(vDesc)
 
-        let moov = makeMoov(vOffsets: vOffsets, vSizes: vSizes, vDurs: vDurs, vSync: vSync,
-                            aOffsets: aOffsets, aSizes: aSizes,
-                            dataStart: dataStart,
+        let moov = makeMoov(vSizes: vSizes, vDurs: vDurs, vSync: vSync,
+                            vChunkOffsets: vChunkOffsets, vChunkCounts: vChunkCounts,
+                            aSizes: aSizes, aChunkOffsets: aChunkOffsets, aChunkCounts: aChunkCounts,
                             sps: sps, pps: pps,
                             width: Int(dims.width), height: Int(dims.height),
                             audioRate: audioRate, audioChannels: audioChannels,
@@ -189,28 +300,9 @@ enum MP4Writer {
         let attrs = (try? FileManager.default.attributesOfItem(atPath: out.path)) ?? [:]
         let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
         guard size > 1024 else { throw MP4WriteError.message("mp4 是空的") }
-        onNote("封装完成：\(videoCount) 帧视频 / \(aSizes.count) 帧音频（\(size / 1024) KB）")
-    }
-
-    private static func writeVideo(fh: FileHandle, pos: inout Int, sample: TSSample, dur: Int,
-                                   offsets: inout [Int], sizes: inout [Int],
-                                   durs: inout [Int], sync: inout [Bool]) {
-        offsets.append(pos)
-        sizes.append(sample.data.count)
-        durs.append(dur)
-        var key = false
-        if sample.data.count > 4 { key = (sample.data[4] & 0x1F) == 5 }
-        sync.append(key)
-        fh.write(sample.data)
-        pos += sample.data.count
-    }
-
-    private static func writeAudio(fh: FileHandle, pos: inout Int, sample: TSSample,
-                                   offsets: inout [Int], sizes: inout [Int]) {
-        offsets.append(pos)
-        sizes.append(sample.data.count)
-        fh.write(sample.data)
-        pos += sample.data.count
+        let keys = vSync.filter { $0 }.count
+        onNote("封装完成：\(videoCount) 帧视频 / \(aSizes.count) 帧音频（\(size / 1024) KB）"
+            + " · 视频 \(vChunkOffsets.count) 块 / 音频 \(aChunkOffsets.count) 块 · 关键帧 \(keys)")
     }
 
     // MARK: 盒子
@@ -222,8 +314,9 @@ enum MP4Writer {
         return box("ftyp", p)
     }
 
-    private static func makeMoov(vOffsets: [Int], vSizes: [Int], vDurs: [Int], vSync: [Bool],
-                                aOffsets: [Int], aSizes: [Int], dataStart: Int,
+    private static func makeMoov(vSizes: [Int], vDurs: [Int], vSync: [Bool],
+                                vChunkOffsets: [Int], vChunkCounts: [Int],
+                                aSizes: [Int], aChunkOffsets: [Int], aChunkCounts: [Int],
                                 sps: Data, pps: Data, width: Int, height: Int,
                                 audioRate: Int, audioChannels: Int,
                                 audioObjectType: Int, srIdx: Int) -> Data {
@@ -233,13 +326,14 @@ enum MP4Writer {
         func msOf(_ v: Int, _ ts: Int) -> Int { ts > 0 ? v * 1000 / ts : 0 }
         let movieDur = max(msOf(vDurTotal, vts), msOf(aDurTotal, audioRate))
 
-        var tracks = makeVideoTrak(vOffsets: vOffsets, vSizes: vSizes, vDurs: vDurs, vSync: vSync,
-                                   chunkOffset: dataStart, vDurTotal: vDurTotal,
+        var tracks = makeVideoTrak(vSizes: vSizes, vDurs: vDurs, vSync: vSync,
+                                   vChunkOffsets: vChunkOffsets, vChunkCounts: vChunkCounts,
+                                   vDurTotal: vDurTotal,
                                    sps: sps, pps: pps, width: width, height: height,
                                    movieDur: movieDur)
         if !aSizes.isEmpty {
-            let aStart = dataStart + vSizes.reduce(0, +)
-            tracks.append(makeAudioTrak(aOffsets: aOffsets, aSizes: aSizes, chunkOffset: aStart,
+            tracks.append(makeAudioTrak(aSizes: aSizes, aChunkOffsets: aChunkOffsets,
+                                        aChunkCounts: aChunkCounts,
                                         aDurTotal: aDurTotal, audioRate: audioRate,
                                         audioChannels: audioChannels,
                                         audioObjectType: audioObjectType, srIdx: srIdx))
@@ -261,8 +355,9 @@ enum MP4Writer {
         return box("moov", payload)
     }
 
-    private static func makeVideoTrak(vOffsets: [Int], vSizes: [Int], vDurs: [Int], vSync: [Bool],
-                                      chunkOffset: Int, vDurTotal: Int,
+    private static func makeVideoTrak(vSizes: [Int], vDurs: [Int], vSync: [Bool],
+                                      vChunkOffsets: [Int], vChunkCounts: [Int],
+                                      vDurTotal: Int,
                                       sps: Data, pps: Data, width: Int, height: Int,
                                       movieDur: Int) -> Data {
         let vts = 90000
@@ -323,16 +418,17 @@ enum MP4Writer {
         var sttsPayload = be32(runs.count)
         for r in runs { sttsPayload.append(be32(r.0)); sttsPayload.append(be32(r.1)) }
         let stts = fullBox("stts", 0, 0, sttsPayload)
-        let stsc = fullBox("stsc", 0, 0, be32(1) + be32(1) + be32(1) + be32(1))
+
+        // chunk 表：每个 chunk 装 0.5~1 秒的样本（v241），不再是 1 帧 1 块
+        let stsc = makeStsc(vChunkCounts)
         var stsz = be32(0) + be32(vSizes.count)
         for s in vSizes { stsz.append(be32(s)) }
         let stszBox = fullBox("stsz", 0, 0, stsz)
-        // 音视频是逐片交错写入的，不能让所有样本挤在一个 chunk 里，否则偏移从第二片起就错位，
-        // 表现为「时间在走、画面声音全无」。这里每个样本各自一个 chunk。
-        var stcoPayload = be32(vOffsets.count)
-        for o in vOffsets { stcoPayload.append(be32(o)) }
+        var stcoPayload = be32(vChunkOffsets.count)
+        for o in vChunkOffsets { stcoPayload.append(be32(o)) }
         let stco = fullBox("stco", 0, 0, stcoPayload)
 
+        // 关键帧表：所有含 IDR 的样本（v241：以前带 SEI 的 IDR 会漏，只剩 1 条）
         var stssPayload = Data()
         let keys = vSync.enumerated().filter { $0.element }.map { $0.offset }
         let syncList = keys.isEmpty ? [0] : keys
@@ -346,7 +442,7 @@ enum MP4Writer {
         return box("trak", tkhd + mdia)
     }
 
-    private static func makeAudioTrak(aOffsets: [Int], aSizes: [Int], chunkOffset: Int,
+    private static func makeAudioTrak(aSizes: [Int], aChunkOffsets: [Int], aChunkCounts: [Int],
                                       aDurTotal: Int, audioRate: Int, audioChannels: Int,
                                       audioObjectType: Int, srIdx: Int) -> Data {
         var tk = Data()
@@ -394,12 +490,13 @@ enum MP4Writer {
         mp4a.append(esds)
         let stsd = fullBox("stsd", 0, 0, be32(1) + box("mp4a", mp4a))
 
+        // 采样率做时基时，一帧 1024 采样 = 1024 tick，恒定条目本身是精确的
         let stts = fullBox("stts", 0, 0, be32(1) + be32(aSizes.count) + be32(1024))
-        let stsc = fullBox("stsc", 0, 0, be32(1) + be32(1) + be32(1) + be32(1))
+        let stsc = makeStsc(aChunkCounts)
         var stsz = be32(0) + be32(aSizes.count)
         for s in aSizes { stsz.append(be32(s)) }
-        var stcoPayload = be32(aOffsets.count)
-        for o in aOffsets { stcoPayload.append(be32(o)) }
+        var stcoPayload = be32(aChunkOffsets.count)
+        for o in aChunkOffsets { stcoPayload.append(be32(o)) }
         let stco = fullBox("stco", 0, 0, stcoPayload)
 
         let stbl = box("stbl", stsd + stts + stsc + fullBox("stsz", 0, 0, stsz) + stco)
