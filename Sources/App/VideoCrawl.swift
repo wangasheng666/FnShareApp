@@ -136,7 +136,7 @@ final class VideoPageCrawler: NSObject, ObservableObject {
 
     private func run(url: URL, cfg: VideoCrawlConfig, server: ServerConfig?, password: String,
                      folder: String, onFinish: @escaping () -> Void) async throws {
-        say("v234 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
+        say("v235 开始 · 直读 \(cfg.directHTML ? "开" : "关") · \(cfg.page)")
         FnCrashTrace.step("video run 开始")
         say("打开视频页…")
         try await loadPage(url, direct: cfg.directHTML)
@@ -929,11 +929,11 @@ final class VideoPageCrawler: NSObject, ObservableObject {
             }
         }
 
-        // 自己拆 TS 再封 mp4（H.264/AAC 直通，不重编码）
+        // 自己拆 TS、自己写 mp4 盒子（不用 AVAssetWriter：真机上它对手搓样本一直不放行）
         do {
             guard !tsList.isEmpty else { throw VideoCrawlError.message("本地没有分片文件") }
             onNote("开始自建封装：\(tsList.count) 个分片")
-            try await TSMuxer.convert(segments: tsList, to: out, onProgress: onProgress, onNote: onNote)
+            try await MP4Writer.write(segments: tsList, to: out, onProgress: onProgress, onNote: onNote)
             return
         } catch {
             errs.append("自建封装：\(error.localizedDescription)")
@@ -1082,6 +1082,7 @@ extension VideoPageCrawler: WKNavigationDelegate {
         finishLoad(error)
     }
 }
+
 
 
 
