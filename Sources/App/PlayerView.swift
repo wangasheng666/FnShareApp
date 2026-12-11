@@ -104,6 +104,9 @@ struct PlayerView: View {
     @State private var subEncoding = "自动"
     /// 硬件解码开关（个别片源硬解会画面定格，关掉改软解）
     @State private var hwDecode = true
+    /// 原画档解码方式：true=系统硬解（AVPlayer，快、省电），false=VLC 软解（全音轨/内嵌字幕）
+    /// 存进 UserDefaults，下次进来还是上次选的那个；两个模式互斥，切哪个就关掉另一个
+    @AppStorage("fn_hard_decode") private var hardDecode = false
     /// 走飞牛影视 HTTP 直出（局域网可用时更稳，MKV/H.265/多音轨都交给同一套解析）
     @State private var useFnPlay = true
     /// 当前片子的飞牛影视音轨（用于把「音轨 1/2」换成真实语言）
@@ -1205,11 +1208,22 @@ struct PlayerView: View {
     private var qualityPanel: some View {
         VStack(spacing: 0) {
             panelRow(text: "原画（文件原始画质）", active: hlsQ < 0) { chooseQuality(-1) }
+            // 原画档的解码方式：硬解 / 软解，两个按钮互斥，随时切换（同一时刻只开一个播放器）
+            if hlsQ < 0 {
+                HStack(spacing: 8) {
+                    decodeChip("硬解", on: hardDecode) { chooseDecode(hard: true) }
+                    decodeChip("软解", on: !hardDecode) { chooseDecode(hard: false) }
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
+            }
             panelRow(text: "超清 1080P", active: hlsQ == 0) { chooseQuality(0) }
             panelRow(text: "高清 720P", active: hlsQ == 1) { chooseQuality(1) }
             panelRow(text: "流畅 480P", active: hlsQ == 2) { chooseQuality(2) }
             Text(hlsQ < 0
-                 ? "当前按原文件直连播放，画面就是片源本身的清晰度"
+                 ? (hardDecode
+                    ? "硬解：系统播放器解码，快、省电；读不到多音轨和内嵌字幕，解不了的片源会自动退回软解"
+                    : "软解：VLC 解码，MP4/MKV/10bit 通吃，全部音轨和内嵌字幕可选，音画同步最稳")
                  : "当前由 NAS 实时转成 \(hlsQualityName) 推过来，手机只做 H.264 硬解；切档会从当前位置接着播")
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.45))
@@ -1228,6 +1242,37 @@ struct PlayerView: View {
     }
 
     private let qualityOptions = ["无损 原片", "超清 1080P", "高清 720P", "流畅 480P"]
+
+    /// 画质面板上的解码按钮：选中的那个高亮，两个互斥
+    private func decodeChip(_ title: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 14, weight: on ? .semibold : .regular))
+                .foregroundStyle(on ? Color.white : Color.white.opacity(0.6))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 10)
+                    .fill(on ? Color.white.opacity(0.16) : Color.white.opacity(0.05)))
+                .overlay(RoundedRectangle(cornerRadius: 10)
+                    .stroke(Color.white.opacity(on ? 0.35 : 0.12), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 手动切软解/硬解：先停掉正在用的那个播放器，再按新模式从当前位置重开
+    private func chooseDecode(hard: Bool) {
+        guard hardDecode != hard else { panel = .none; return }
+        let sec = currentAbsSec()
+        hardDecode = hard
+        panel = .none
+        controller.errorText = nil
+        FnPlayLog.shared.add(String(format: "手动切换解码 -> %@ @%.1fs",
+                                    hard ? "硬解" : "软解", sec))
+        model.toast(hard ? "已切换到硬解（系统播放器）"
+                         : "已切换到软解（VLC · 全部音轨/内嵌字幕）")
+        // 两路播放器互斥：play() 里 openSMBAV / open 都会先停掉原来那个
+        play(at: index, resume: sec)
+    }
 
     private var settingsPanel: some View {
         VStack(spacing: 0) {
@@ -1249,7 +1294,6 @@ struct PlayerView: View {
             }
             .buttonStyle(.plain)
 
-            toggleRow("系统播放器硬解", isOn: $useFnPlay)
             toggleRow("后台音频", isOn: $bgAudio)
             toggleRow("超级解码", isOn: $superDecode)
             toggleRow("硬件解码", isOn: $hwDecode)
@@ -1689,11 +1733,13 @@ struct PlayerView: View {
         if hlsQ >= 0 {
             // 转码档：先问服务端要时长和音轨，再从 resume 那一秒起边转边播
             startHLS(item: item, resume: resume, token: tok)
+        } else if hardDecode {
+            // 原画 + 硬解：系统播放器（AVPlayer）走本机代理读 SMB，快、省电；
+            // 只能解 MP4/HEVC 8bit，读不到多音轨和内嵌字幕，失败会自动落回软解
+            openViaSMBHard(item: item, resume: resume, token: tok)
         } else {
-            // 原画档一律交给 VLC 软解（smb:// 直连）：只有它能列出全部音轨和内嵌字幕，
-            // 系统硬解读不出多音轨、快进还容易音画错位；硬解只在软解彻底打不开时兜底
-            openViaSMB(item: item, resume: resume,
-                       reason: useFnPlay ? "硬解没有音轨/字幕选项，改用软解" : nil, token: tok)
+            // 原画 + 软解：smb:// 直连交给 VLC，全部音轨和内嵌字幕都在，音画同步最稳
+            openViaSMB(item: item, resume: resume, reason: nil, token: tok)
         }
         controller.setRate(rate)
         loadSubtitle(for: item)
@@ -1955,6 +2001,7 @@ struct PlayerView: View {
     /// SMB 直读 + 系统播放器（AVPlayer）硬解：不走 HTTP、不依赖飞牛影视
     private func openViaSMBHard(item: FileItem, resume: Double, token: Int? = nil) {
         let tok = token ?? controller.openToken
+        hardDecode = true
         // 这集已经验证过“系统播放器读不出音轨”，直接软解，不要再来一次无声播放
         if controller.needsSoftDecode(path: item.path) {
             openViaSMB(item: item, resume: resume, reason: "该片音轨系统播放器读不到，固定软解", token: tok)
@@ -2015,6 +2062,9 @@ struct PlayerView: View {
     /// 和 VLC app 内部做法一致。旧版「密码拼进网址」的写法已删除。
     private func openViaSMB(item: FileItem, resume: Double, reason: String?, token: Int? = nil,
                             useCache: Bool = true) {
+        // 只要走到这条路上，说明当前就是软解：把按钮状态同步成「软解」，
+        // 硬解失败自动落下来的时候用户看到的也是软解高亮，不会两边都亮
+        hardDecode = false
         let pwd = model.password(for: server)
         if useCache {
             // 原画档「缓存到手机」：后台按字节把整片顺序读到手机，浅灰＝已经落在手机的区间。
