@@ -53,6 +53,7 @@ final class KSController: NSObject, ObservableObject {
     /// 由当前片源提供「本机已缓存区间」；原画档读字节缓存，转码档读分片缓存
     var cacheRangesProvider: (() -> [ClosedRange<Double>])?
     private var cacheTicker: DispatchSourceTimer?
+    private var logTicker: DispatchSourceTimer?
 
     var isUserSeeking = false
 
@@ -112,11 +113,42 @@ final class KSController: NSObject, ObservableObject {
         }
         t.resume()
         cacheTicker = t
+        startLogTicker()
+    }
+
+    /// 播放日志：每秒记一条当前位置/状态/缓冲，卡顿和跳档时能对上时间线
+    private func startLogTicker() {
+        logTicker?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            let cur = self.timeSeconds()
+            let total = self.durationSeconds()
+            let buffered = self.bufferedValue()
+            FnPlayLog.shared.add(String(format: "tick %.2f/%.2f buf %.2f state=%@ play=%@ backend=%@ hls=%@",
+                                        cur, total, buffered, self.stateText,
+                                        self.isPlaying ? "Y" : "N",
+                                        self.backend == .av ? "av" : "vlc",
+                                        self.hlsMode ? "Y" : "N"))
+        }
+        t.resume()
+        logTicker = t
+    }
+
+    private func bufferedValue() -> Double {
+        if hlsMode { return hlsTotalSeconds > 0 ? Double(player.position) / 1000.0 : 0 }
+        if let item = avItem, let v = item.loadedTimeRanges.first?.timeRangeValue {
+            return v.start.seconds + v.duration.seconds
+        }
+        return Double(player.position) / 1000.0
     }
 
     func stopCacheTicker() {
         cacheTicker?.cancel()
         cacheTicker = nil
+        logTicker?.cancel()
+        logTicker = nil
     }
 
     private var avPlayer: AVPlayer?

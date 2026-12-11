@@ -29,6 +29,10 @@ final class FnSMBByteCache {
         var segments: [Range<Int64>] = []
         /// 顺序预读读到哪了
         var next: Int64 = 0
+        /// 当前预读起点（用户最近一次划到的时间点，秒）：只从这里往后读
+        var anchorSec: Double = 0
+        /// 原片时长，用来把「秒」换算成字节偏移
+        var durationSec: Double = 0
         var closed = false
 
         init(key: String, total: Int64, fileURL: URL,
@@ -133,9 +137,9 @@ final class FnSMBByteCache {
     }
 
     func cachedBytes(key: String) -> Int64 {
-        let v: Int64 = q.sync { () -> Int64 in
+        let v: Int64 = q.sync {
             guard let e = entries[key] else { return Int64(0) }
-            return e.segments.reduce(Int64(0)) { $0 + Int64($1.count) }
+            return e.segments.reduce(Int64(0)) { $0 + $1.count }
         }
         return v
     }
@@ -202,6 +206,25 @@ final class FnSMBByteCache {
             }
         }
         e.segments = merged.filter { $0.count > 0 }
+    }
+
+    /// 用户划到某个时间点：预读起点立刻挪到这里，从这里一路读到片尾。
+    /// 新节点前面还没缓完的空档不再补（不影响往后读的进度）；已经缓好的区间仍然保留。
+    func seekAnchor(key: String, seconds: Double, duration: Double) {
+        q.sync {
+            guard let e = entries[key] else { return }
+            if duration > 0 { e.durationSec = duration }
+            let at = Self.byteOffset(seconds: seconds, duration: e.durationSec, total: e.total)
+            e.anchorSec = max(0, seconds)
+            e.next = at
+        }
+        startPrefetchIfNeeded()
+    }
+
+    static func byteOffset(seconds: Double, duration: Double, total: Int64) -> Int64 {
+        guard duration > 0, total > 0 else { return 0 }
+        let frac = min(1.0, max(0.0, seconds / duration))
+        return Int64(Double(total) * frac)
     }
 
     // MARK: - 顺序预读（一路读到片尾，浅灰才会一直长）

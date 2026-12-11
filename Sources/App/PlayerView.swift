@@ -45,6 +45,10 @@ struct PlayerView: View {
     /// 锁屏后：整层控制条隐藏，只留一颗锁按钮；点画面再让锁按钮出现 / 消失
     @State private var lockButtonVisible = true
     @State private var panel: PlayerPanel = .none
+    /// 播放日志弹层：把整场播放的每一瞬间都记下来，方便排查卡顿 / 跳档 / 转码失败
+    @State private var showPlayLog = false
+    /// 原画档当前这条片的字节缓存 key（划动时用来重新定位预读起点）
+    @State private var smbCacheKey: String = ""
     @State private var subtitleOn = false
     /// 从文件头读出来的真实编码参数：H264 High10 · 10bit · 4:2:0 · L4.1 · 1920×1080
     @State private var decodeLine = ""
@@ -417,6 +421,7 @@ struct PlayerView: View {
         // 关键：整页忽略安全区，GeometryReader 才会量到「整块屏幕」而不是被安全区切掉一块。
         // 之前画面在横屏往左偏、竖屏往上偏，就是因为取景框被安全区挤小了、左上角又从安全区原点起算
         .ignoresSafeArea()
+        .sheet(isPresented: $showPlayLog) { PlayLogSheet() }
         // 兜底：不管从哪条路离开播放页（点 × / 被父视图替换 / 覆盖层被系统回收），
         // 都要把播放器停掉，绝不能让它攥着一个已经释放的画面视图
         .onDisappear {
@@ -1379,6 +1384,24 @@ struct PlayerView: View {
                 .padding(.horizontal, 14)
                 .padding(.bottom, 6)
 
+            Button {
+                panel = .none
+                showPlayLog = true
+            } label: {
+                HStack {
+                    Text("播放日志（可复制）")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white.opacity(0.9))
+                    Spacer()
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.white.opacity(0.7))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            .buttonStyle(.plain)
+
             if !FnMedia.shared.lastRawTail.isEmpty {
                 Text("取流JSON：" + FnMedia.shared.lastRawTail)
                     .font(.system(size: 9)).foregroundStyle(.white.opacity(0.35))
@@ -1604,6 +1627,17 @@ struct PlayerView: View {
 
     private func play(at i: Int, resume: Double = 0) {
         guard episodes.indices.contains(i) else { return }
+        FnPlayLog.shared.add(String(format: "play(i=%d, resume=%.2f) hlsQ=%d hlsMode=%@ backend=%@",
+                                    i, resume, hlsQ, controller.hlsMode ? "Y" : "N",
+                                    controller.backend == .av ? "av" : "vlc"))
+        // 划到新位置：原画档的手机缓存起点同步挪到这个点，从这里往后读到片尾
+        if !smbCacheKey.isEmpty {
+            let dur = controller.durationSeconds()
+            if dur > 0 {
+                FnSMBByteCache.shared.seekAnchor(key: smbCacheKey, seconds: resume, duration: dur)
+                FnPlayLog.shared.add(String(format: "缓存起点 -> %.1fs", resume))
+            }
+        }
         // 每换一次片源领一个新 token：老的异步回调（8 秒看门狗、AV 失败兜底）看到 token 变了就不再动播放器
         let tok = controller.beginOpen()
         // 换片时把跟手/淡入这些临时状态归位，避免上一轮的动画残留把新画面挡住
@@ -1655,22 +1689,23 @@ struct PlayerView: View {
         if hlsQ >= 0 {
             // 转码档：先问服务端要时长和音轨，再从 resume 那一秒起边转边播
             startHLS(item: item, resume: resume, token: tok)
-        } else if useFnPlay {
-            // MP4/MOV 这类苹果原生容器：直接拿 SMB 区间喂给系统播放器 → 真硬解
-            let ext = (item.name as NSString).pathExtension.lowercased()
-            if ["mp4", "m4v", "mov"].contains(ext) {
-                openViaSMBHard(item: item, resume: resume, token: tok)
-            } else {
-                openViaSMB(item: item, resume: resume, reason: nil, token: tok)
-            }
         } else {
-            openViaSMB(item: item, resume: resume, reason: nil, token: tok)
+            // 原画档一律交给 VLC 软解（smb:// 直连）：只有它能列出全部音轨和内嵌字幕，
+            // 系统硬解读不出多音轨、快进还容易音画错位；硬解只在软解彻底打不开时兜底
+            openViaSMB(item: item, resume: resume,
+                       reason: useFnPlay ? "硬解没有音轨/字幕选项，改用软解" : nil, token: tok)
         }
         controller.setRate(rate)
         loadSubtitle(for: item)
         // 提前把「下一集 / 上一集」的片头喂给 NAS：CloudDrive 会把它落到本地缓存，
         // 上下滑切集时 VLC 一打开就有数据可读，不用再等云端现拉（这是切集那几秒等待的主因）
         warmNeighbors(around: i)
+    }
+
+    /// 播放器报出来的总时长（VLC 打开后才有；用来把「秒」换算成缓存字节起点）
+    private func itemDurationGuess(_ item: FileItem) -> Double? {
+        let d = controller.durationSeconds()
+        return d > 0 ? d : nil
     }
 
     /// 给「下一集」的片头点火（读 6MB，走专用连接）。
@@ -1756,7 +1791,8 @@ struct PlayerView: View {
                 controller.fallbackHandler = { [self] err in
                     hlsFail(reason: err, at: at)
                 }
-                // 浅灰＝NAS 1T 盘上已经转好的时间段（只增不减，重开会话不丢）
+        FnPlayLog.shared.add("转码档打开 q=\(q) a=\(hlsAudioIdx) @\(String(format: "%.1f", at))s")
+        // 浅灰＝NAS 1T 盘上已经转好的时间段（只增不减，重开会话不丢）
                 let total = info.durationSeconds
                 FnHlsCache.shared.track(host: host, id: info.id, quality: q, audio: audio)
                 hlsClearHost = host
@@ -1801,6 +1837,8 @@ struct PlayerView: View {
 
     /// 转码流失败：停在这里 + 主动弹画质面板，绝不偷偷降档
     private func hlsFail(reason: String?, at sec: Double) {
+        FnPlayLog.shared.add("转码失败 @\(String(format: "%.1f", sec))s: \(reason ?? "nil")")
+        FnPlayLog.shared.add("  缓存区间=\(FnHlsCache.shared.snapshot.map { "\(Int($0.lowerBound))-\(Int($0.upperBound))" }.joined(separator: ","))")
         let msg = (reason?.isEmpty == false) ? reason! : "这条转码流没起来"
         controller.stateText = "转码失败 · 请换档"
         controller.isPlaying = false
@@ -1957,6 +1995,7 @@ struct PlayerView: View {
             // 经过本机 HTTP 中转反而会把音轨/字幕列表读丢。
             let key = FnSMBByteCache.shared.register(server: server, password: pwd,
                                                      path: item.path, size: item.size)
+            smbCacheKey = key
             controller.cacheRangesProvider = { FnSMBByteCache.shared.ranges(key: key) }
             FnLocalProxy.shared.note("SMB 直连（后台读进手机缓存，浅灰＝已缓存）")
         }
@@ -1984,8 +2023,13 @@ struct PlayerView: View {
             opts.append(":smb-domain=WORKGROUP")
         }
         controller.open(urls: urls, size: item.size, options: opts)
+        FnPlayLog.shared.add("打开 smb:// \(item.path) @ \(String(format: "%.1f", resume))s")
         probeDecodeInfo(item: item)
         let tok = token ?? controller.openToken
+        // 从上次位置接着播时，缓存起点也直接落在那一秒（不停在前面的空档）
+        if useCache, !smbCacheKey.isEmpty, let dur = itemDurationGuess(item), dur > 0, resume > 0 {
+            FnSMBByteCache.shared.seekAnchor(key: smbCacheKey, seconds: resume, duration: dur)
+        }
         if resume > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                 guard controller.openToken == tok else { return }
