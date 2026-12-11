@@ -749,6 +749,11 @@ final class KSController: NSObject, ObservableObject {
         guard hlsTotalSeconds > 0 else { return }
         position = min(1, max(0, s / hlsTotalSeconds))
         isUserSeeking = false
+        // 重开会话要 1~3 秒：这段时间把目标进度锁住，别让旧流的回调把进度条拽回原位
+        seekTargetPos = min(1, max(0, s / hlsTotalSeconds))
+        seekGuardUntil = CACurrentMediaTime() + 3.5
+        // 跳转回调还没装上（刚换集、还在 resolve）时，至少把状态文字换掉，别让用户以为没反应
+        if hlsSeekHandler == nil { stateText = "跳转中…" }
         hlsSeekHandler?(s)
     }
 

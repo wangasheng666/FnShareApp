@@ -63,6 +63,9 @@ struct PlayerView: View {
     /// 服务端给的音轨清单（转码档切国语/粤语全靠它）
     @State private var hlsAudios: [FnHLSAudio] = []
     @State private var hlsAudioIdx = 0
+    /// 用户手选的音轨序号：为空 = 还没选过，按国语优先自动挑；
+    /// 一旦用户点过某一轨就记住，跳转/换档重开流时也必须用它，不能被自动打分改回去
+    @State private var hlsAudioChoice: Int? = nil
     @State private var sound = "标准音效"
     @State private var aspect = "原始比例"
     @State private var videoScale: Double = 1.0
@@ -1571,8 +1574,16 @@ struct PlayerView: View {
         // 换片时把跟手/淡入这些临时状态归位，避免上一轮的动画残留把新画面挡住
         dragOffset = .zero
         if fadeIn < 1 { fadeIn = 1 }
+        // 真的换了一集才把「手选音轨」清掉；同集跳转/换档必须保留
+        if i != index { hlsAudioChoice = nil }
         index = i
-        seekValue = resume
+        // resume 是「秒」，进度条要的是 0~1 比例：转码档按原片时长换算，
+        // 不然 seekValue 会被写成几百倍的绝对值，滑条直接画到屏幕外（看着像没跳）
+        if hlsQ >= 0, hlsDuration > 0 {
+            seekValue = max(0, min(1, resume / hlsDuration))
+        } else {
+            seekValue = hlsQ >= 0 ? 0 : resume
+        }
         firstFrame = false
         fnAudios = []
         fnSubs = []
@@ -1580,7 +1591,9 @@ struct PlayerView: View {
         hlsDuration = 0
         hlsAudios = []
         hlsAudioIdx = 0
-        controller.exitHLS()
+        // 只有真的要离开转码档（回原画）才把 HLS 状态清掉；
+        // 同档跳转/换音轨要留着 hlsMode 和跳转回调，否则 resolve 那 1~2 秒里再拖一次进度条会被静默吞掉
+        if hlsQ < 0 { controller.exitHLS() }
         let item = episodes[i]
         // 「当前正在放的是哪一集」先挂起：等这一集真的出了第一帧才落盘（见 onChange(firstFrame)）。
         // 打不开的集不写，退出播放器后列表就不会定位到一个没看成的视频上
@@ -1690,8 +1703,9 @@ struct PlayerView: View {
                 }
                 hlsDuration = info.durationSeconds
                 hlsAudios = info.audios
-                hlsAudioIdx = Self.bestAudioIndex(info.audios)
-                let audio = hlsAudios.isEmpty ? 0 : hlsAudioIdx
+                // 有手选音轨就用它；只有从没选过才按国语优先自动挑
+                let audio = hlsAudioChoice ?? Self.bestAudioIndex(info.audios)
+                hlsAudioIdx = audio
                 guard let url = FnMediaHLS.streamURL(host: host, id: info.id,
                                                      quality: q, start: at, audio: audio) else {
                     hlsFail(reason: "这条共享没有 NAS 主机地址，转码服务连不上", at: at)
@@ -1699,6 +1713,8 @@ struct PlayerView: View {
                 }
                 // 跳到还没转出来的位置：重开会话（服务端从目标秒精确起转）
                 controller.hlsSeekHandler = { [self] sec in
+                    // 让用户看得见「在跳」，不然黑屏那几秒会以为按了没反应
+                    controller.stateText = "跳转中…"
                     play(at: idx, resume: sec)
                 }
                 // 转码流自己挂了：不自动降档，弹面板让用户手动选
@@ -1707,11 +1723,16 @@ struct PlayerView: View {
                 }
                 controller.openHLS(url, totalSeconds: info.durationSeconds, baseSeconds: at)
                 controller.setRate(rate)
-                // 12 秒还没出画面：判这条转码流没起来（NAS 在忙 / 片源读不出来），让用户换档
-                DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [self] in
+                // 看门狗：首次起播 12 秒、跳转/换档重开给 25 秒（云端片源精确 seek 慢）。
+                // 到点还没出画面、时间也没走动，才判这条流没起来，绝不自动降档
+                let limit: Double = at > 1 ? 25 : 12
+                DispatchQueue.main.asyncAfter(deadline: .now() + limit) { [self] in
                     guard controller.openToken == token, controller.hlsMode else { return }
-                    if controller.stateText == "正在打开" || controller.stateText == "准备中" {
-                        hlsFail(reason: "转码流 12 秒没出画面", at: at)
+                    let stuck = controller.stateText == "正在打开"
+                        || controller.stateText == "准备中"
+                        || controller.stateText.hasPrefix("跳转中")
+                    if stuck, controller.timeSeconds() <= at + 1 {
+                        hlsFail(reason: "转码流 \(Int(limit)) 秒没出画面", at: at)
                     }
                 }
             }
@@ -1744,6 +1765,8 @@ struct PlayerView: View {
     /// 转码档切音轨 = 服务端按 a= 重新封装一条流，所以会从当前位置重开 1~2 秒
     private func chooseHLSAudio(_ a: FnHLSAudio) {
         let sec = currentAbsSec()
+        // 记住手选的那一轨：重开流时 startHLS 必须按它来，否则又会被「国语优先」改回去
+        hlsAudioChoice = a.index
         hlsAudioIdx = a.index
         panel = .none
         model.toast("已切换音轨：\(a.label)")
