@@ -68,6 +68,9 @@ struct PlayerView: View {
     @State private var hlsAudioChoice: Int? = nil
     /// 自动重连一次用的标记：同一个目标秒只重连一次，第二次还不出画面才提示换档
     @State private var hlsRetryFor: Double = -1
+    /// 退出视频时要清的 NAS 转码缓存（片子 + NAS 主机）
+    @State private var hlsClearHost: String = ""
+    @State private var hlsClearID: Int = 0
     @State private var sound = "标准音效"
     @State private var aspect = "原始比例"
     @State private var videoScale: Double = 1.0
@@ -422,9 +425,14 @@ struct PlayerView: View {
             warmTask = nil
             controller.stop()
             FnLocalProxy.shared.stop()
-            // 退出这个视频：本机缓存（原画档字节缓存 + 转码档分片）一起清掉
+            // 退出这个视频：本机缓存（原画档字节缓存）和 NAS 上的转码缓存一起清掉
             FnSMBByteCache.shared.reset()
             FnHlsCache.shared.reset()
+            if hlsClearID > 0, !hlsClearHost.isEmpty {
+                FnMediaHLS.clearCache(host: hlsClearHost, id: hlsClearID)
+            }
+            hlsClearID = 0
+            hlsClearHost = ""
             // 不管从哪条路离开（点返回 / 下滑关掉 / 被系统回收），都把方向交还系统
             FnOrientation.followDevice()
         }
@@ -1733,8 +1741,8 @@ struct PlayerView: View {
                 // 有手选音轨就用它；只有从没选过才按国语优先自动挑
                 let audio = hlsAudioChoice ?? Self.bestAudioIndex(info.audios)
                 hlsAudioIdx = audio
-                guard let nas = FnMediaHLS.streamURL(host: host, id: info.id,
-                                                     quality: q, start: at, audio: audio) else {
+                guard FnMediaHLS.streamURL(host: host, id: info.id,
+                                           quality: q, start: at, audio: audio) != nil else {
                     hlsFail(reason: "这条共享没有 NAS 主机地址，转码服务连不上", at: at)
                     return
                 }
@@ -1748,22 +1756,24 @@ struct PlayerView: View {
                 controller.fallbackHandler = { [self] err in
                     hlsFail(reason: err, at: at)
                 }
-                // 浅灰＝本机已经存下的分片，按「片子+档位+音轨」认（重开会话也不丢）
+                // 浅灰＝NAS 1T 盘上已经转好的时间段（只增不减，重开会话不丢）
                 let total = info.durationSeconds
-                let cacheKey = "\(rel)|\(q)|\(audio)"
-                let localProvider = { FnHlsCache.shared.ranges(key: cacheKey) }
-                controller.cacheRangesProvider = localProvider
-                // 播放列表和分片全部走本机服务：NAS 首次生成要好几秒，必须在后台线程等
+                FnHlsCache.shared.track(host: host, id: info.id, quality: q, audio: audio)
+                hlsClearHost = host
+                hlsClearID = info.id
+                controller.cacheRangesProvider = { FnHlsCache.shared.snapshot }
+                // 转码分片落在 NAS 的 1T 盘上，播放器直接读 NAS 的缓存播放列表：
+                // 起点落在已缓存区间时立刻出画面，没缓存的位置由 NAS 起新转码并继续往片尾存
                 Task.detached(priority: .userInitiated) {
-                    let local = await FnHlsCache.shared.open(key: cacheKey, nas: nas,
-                                                             ss: at, total: total)
+                    let url = FnMediaHLS.cacheURL(host: host, id: info.id, quality: q,
+                                                  start: at, audio: audio)
                     await MainActor.run { [self] in
                         guard controller.openToken == token else { return }
-                        guard let local else {
-                            hlsFail(reason: "转码服务没给出播放列表", at: at)
+                        guard let url else {
+                            hlsFail(reason: "转码缓存服务地址拼不出来", at: at)
                             return
                         }
-                        controller.openHLS(local, totalSeconds: total, baseSeconds: at)
+                        controller.openHLS(url, totalSeconds: total, baseSeconds: at)
                         controller.setRate(rate)
                         // 看门狗：首次 40 秒、跳转 60 秒（大电影精确定位本来就慢）；
                         // 到点没出画面先自动重连一次，还不行才提示换档，绝不自动降档
@@ -1941,43 +1951,14 @@ struct PlayerView: View {
     private func openViaSMB(item: FileItem, resume: Double, reason: String?, token: Int? = nil,
                             useCache: Bool = true) {
         let pwd = model.password(for: server)
-        // 原画档「缓存到手机」：本地起一个服务把片源按区间喂给 VLC，
-        // 已缓存的部分从磁盘直接出，浅灰就是已经落在手机上的区间
         if useCache {
+            // 原画档「缓存到手机」：后台按字节把整片顺序读到手机，浅灰＝已经落在手机的区间。
+            // 播放本身还是走 smb:// 直连——VLC 直接读原始容器才认得全音轨和内嵌字幕，
+            // 经过本机 HTTP 中转反而会把音轨/字幕列表读丢。
             let key = FnSMBByteCache.shared.register(server: server, password: pwd,
                                                      path: item.path, size: item.size)
-            if let local = FnCacheHttpServer.shared.url(for: key) {
-                FnLocalProxy.shared.note(reason == nil ? "本机缓存直连（浅灰＝已缓存）" : "本机缓存：\(reason ?? "")")
-                fnFallbackTag = "共享 · VLC 软解"
-                fallbackWhy = reason ?? ""
-                controller.cacheRangesProvider = { FnSMBByteCache.shared.ranges(key: key) }
-                controller.fallbackHandler = nil
-                controller.backend = .vlc
-                let curTok = token ?? controller.openToken
-                controller.onVLCGiveUp = { [self] in
-                    guard controller.openToken == curTok else { return }
-                    openViaRawSMB(item: item, resume: resume, token: curTok)
-                }
-                controller.open(urls: [local], size: item.size, options: [])
-                probeDecodeInfo(item: item)
-                if resume > 0 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [self] in
-                        guard controller.openToken == curTok else { return }
-                        controller.seek(resume)
-                    }
-                }
-                if let r = reason { model.toast("\(r)，已退回共享直连") }
-                // 本机服务 8 秒没出画面就退回真正的 smb:// 直连：缓存不能变成打不开的原因
-                DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [self] in
-                    guard controller.openToken == curTok else { return }
-                    if controller.backend == .vlc,
-                       controller.stateText == "正在打开" || controller.stateText == "准备中" {
-                        openViaSMB(item: item, resume: resume,
-                                   reason: "本机缓存服务 8 秒没出画面", token: curTok, useCache: false)
-                    }
-                }
-                return
-            }
+            controller.cacheRangesProvider = { FnSMBByteCache.shared.ranges(key: key) }
+            FnLocalProxy.shared.note("SMB 直连（后台读进手机缓存，浅灰＝已缓存）")
         }
         FnLocalProxy.shared.note(reason == nil ? "SMB 直连中（不走缓存）" : "回退 SMB：\(reason ?? "")")
         let urls = FnUtils.smbURLCandidates(server: server, path: item.path, password: pwd,
@@ -1986,7 +1967,7 @@ struct PlayerView: View {
         fnFallbackTag = "共享 · VLC 软解"
         fallbackWhy = reason ?? ""
         controller.cacheFraction = nil
-        controller.cacheRangesProvider = nil
+        if !useCache { controller.cacheRangesProvider = nil }
         controller.fallbackHandler = nil
         controller.backend = .vlc
         let curTok = token ?? controller.openToken

@@ -167,6 +167,44 @@ final class FnMediaHLS {
         }
     }
 
+    /// 转码缓存档：NAS 1T 盘上持续转好并存着，ss 落在已缓存区间时直接就出，不用再等 ffmpeg
+    static func cacheURL(host: String, id: Int, quality: Int, start: Double, audio: Int) -> URL? {
+        guard let base = base(host) else { return nil }
+        let q = quality == 0 ? "1080" : (quality == 1 ? "720" : "480")
+        let ss = Int(max(0, start).rounded(.down))
+        var s = base + "/api/tc/master.m3u8?id=\(id)&q=\(q)&ss=\(ss)&a=\(max(0, audio))&tk=\(token)"
+        s = s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s
+        return URL(string: s)
+    }
+
+    /// 已转好（落在 1T 盘上）的时间段，毫秒 → 秒区间；浅灰就用它
+    static func cacheRanges(host: String, id: Int, quality: Int, audio: Int) async -> [ClosedRange<Double>]? {
+        guard let base = base(host) else { return nil }
+        let q = quality == 0 ? "1080" : (quality == 1 ? "720" : "480")
+        let s = base + "/api/tc/ranges?id=\(id)&q=\(q)&a=\(max(0, audio))&tk=\(token)"
+        guard let u = URL(string: s) else { return nil }
+        var req = URLRequest(url: u)
+        req.timeoutInterval = 6
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = j["ranges"] as? [[Double]] else { return nil }
+        return raw.compactMap { pair in
+            guard pair.count >= 2, pair[1] > pair[0] else { return nil }
+            return (pair[0] / 1000.0)...(pair[1] / 1000.0)
+        }
+    }
+
+    /// 退出视频：把 NAS 上这条片的转码缓存删掉
+    static func clearCache(host: String, id: Int) {
+        guard let base = base(host) else { return }
+        let s = base + "/api/tc/clear?id=\(id)&tk=\(token)"
+        guard let u = URL(string: s) else { return }
+        var req = URLRequest(url: u)
+        req.timeoutInterval = 6
+        URLSession.shared.dataTask(with: req).resume()
+    }
+
     /// 实时转码流：q = 1080/720/480，start 秒起转（精确 seek），a = 第几条音轨
     static func streamURL(host: String, id: Int, quality: Int, start: Double, audio: Int) -> URL? {
         guard let base = base(host) else { return nil }
