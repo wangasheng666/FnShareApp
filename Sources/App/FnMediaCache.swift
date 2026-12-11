@@ -133,7 +133,11 @@ final class FnSMBByteCache {
     }
 
     func cachedBytes(key: String) -> Int64 {
-        q.sync { entries[key]?.segments.reduce(0) { $0 + $1.count } ?? 0 }
+        let v: Int64 = q.sync {
+            guard let e = entries[key] else { return Int64(0) }
+            return e.segments.reduce(Int64(0)) { $0 + $1.count }
+        }
+        return v
     }
 
     private func coveredOnQ(_ e: Entry, _ at: Int64) -> Range<Int64>? {
