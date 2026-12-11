@@ -177,6 +177,19 @@ final class FnMediaHLS {
         return URL(string: s)
     }
 
+    /// 看一眼 ss 这一秒的播放列表到底有没有分片：NAS 还没转到这里时服务端会回 503
+    /// 返回 true=有分片，false=还没转出来，nil=连不上
+    static func playlistReady(host: String, id: Int, quality: Int, start: Double, audio: Int) async -> Bool? {
+        guard let url = cacheURL(host: host, id: id, quality: quality, start: start, audio: audio) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 25
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse else { return nil }
+        if http.statusCode != 200 { return false }
+        let body = String(data: data, encoding: .utf8) ?? ""
+        return body.contains("#EXTINF:")
+    }
+
     /// 已转好（落在 1T 盘上）的时间段，毫秒 → 秒区间；浅灰就用它
     static func cacheRanges(host: String, id: Int, quality: Int, audio: Int) async -> [ClosedRange<Double>]? {
         guard let base = base(host) else { return nil }

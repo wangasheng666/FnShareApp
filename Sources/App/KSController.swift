@@ -128,7 +128,7 @@ final class KSController: NSObject, ObservableObject {
             let buffered = self.bufferedValue()
             FnPlayLog.shared.add(String(format: "tick %.2f/%.2f buf %.2f state=%@ play=%@ backend=%@ hls=%@",
                                         cur, total, buffered, self.stateText,
-                                        self.isPlaying ? "Y" : "N",
+                                        (self.backend == .vlc ? self.player.isPlaying : self.isPlaying) ? "Y" : "N",
                                         self.backend == .av ? "av" : "vlc",
                                         self.hlsMode ? "Y" : "N"))
         }
@@ -138,6 +138,12 @@ final class KSController: NSObject, ObservableObject {
 
     private func bufferedValue() -> Double {
         if hlsMode { return hlsTotalSeconds > 0 ? Double(player.position) / 1000.0 : 0 }
+        // 原画走 VLC 直连：avItem 是上一次转码留下的空壳，读它只会永远得 0；
+        // 真正的「已缓存」看 SMB 字节缓存现在覆盖到第几秒
+        if backend == .vlc {
+            if let hi = cachedRanges.map({ $0.upperBound }).max(), hi > 0 { return hi }
+            return Double(player.position) / 1000.0
+        }
         if let item = avItem, let v = item.loadedTimeRanges.first?.timeRangeValue {
             return v.start.seconds + v.duration.seconds
         }

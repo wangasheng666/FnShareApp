@@ -211,8 +211,15 @@ final class VLCController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             let raw = Double((player.value(forKey: "bufferingLevel") as? NSNumber)?.floatValue ?? 0)
             buf = raw > 1.0 ? raw / 100.0 : raw
         }
+        // 位置真的在往前走：说明是边播边缓冲，别让状态栏一直卡在「缓冲中」骗人
+        if player.state == .buffering, !isUserSeeking, pos > Double(position) + 0.05 {
+            DispatchQueue.main.async {
+                self.stateText = "播放中"
+                self.isPlaying = true
+                self.lastBufferingSince = 0
+            }
+        }
         DispatchQueue.main.async {
-            if !self.isUserSeeking, abs(pos - self.position) > 0.0005 { self.position = pos }
             if self.currentText != cur { self.currentText = cur }
             if self.totalText != len { self.totalText = len }
             // 灰条至少要盖住播放头

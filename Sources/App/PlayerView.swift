@@ -1801,12 +1801,39 @@ struct PlayerView: View {
                 // 转码分片落在 NAS 的 1T 盘上，播放器直接读 NAS 的缓存播放列表：
                 // 起点落在已缓存区间时立刻出画面，没缓存的位置由 NAS 起新转码并继续往片尾存
                 Task.detached(priority: .userInitiated) {
-                    let url = FnMediaHLS.cacheURL(host: host, id: info.id, quality: q,
-                                                  start: at, audio: audio)
+                    // NAS 从 at 秒起还没转出第一片时，服务端回 503「还没转出来」：
+                    // 这不算失败，原地等它出分片；等太久才判死
+                    var waited = 0.0
+                    var ready = false
+                    var down = false
+                    while waited < 90 {
+                        if Task.isCancelled { return }
+                        let st = await FnMediaHLS.playlistReady(host: host, id: info.id,
+                                                               quality: q, start: at, audio: audio)
+                        if st == true { ready = true; break }
+                        if st == nil { down = true; break }
+                        if waited == 0 {
+                            await MainActor.run { [self] in
+                                guard controller.openToken == token else { return }
+                                controller.stateText = "转码较慢…（等 NAS 转出这一段）"
+                                FnPlayLog.shared.add("等 NAS 转出 \(Int(at))s 处的分片…")
+                            }
+                        }
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        waited += 1.5
+                        if Int(waited) % 6 == 0 {
+                            FnPlayLog.shared.add("等分片 \(Int(waited))s…")
+                        }
+                    }
                     await MainActor.run { [self] in
                         guard controller.openToken == token else { return }
-                        guard let url else {
-                            hlsFail(reason: "转码缓存服务地址拼不出来", at: at)
+                        if down {
+                            hlsFail(reason: "连不上 NAS 的转码服务", at: at)
+                            return
+                        }
+                        guard ready, let url = FnMediaHLS.cacheURL(host: host, id: info.id,
+                                                                   quality: q, start: at, audio: audio) else {
+                            hlsFail(reason: "NAS 从 \(Int(at)) 秒起 90 秒还没转出分片", at: at)
                             return
                         }
                         controller.openHLS(url, totalSeconds: total, baseSeconds: at)
