@@ -56,6 +56,13 @@ struct PlayerView: View {
     @State private var subFontSize: Double = 18
     @State private var audioIndex = -1
     @State private var quality = "无损 原片"
+    /// 转码档：-1 = 原画（SMB 直连），0 = 1080P，1 = 720P，2 = 480P（NAS 核显转完手机只解 H.264）
+    @State private var hlsQ = -1
+    /// 服务端解析到的原片时长（HLS 的进度条以它为准，不能信 m3u8 自己报的时长）
+    @State private var hlsDuration: Double = 0
+    /// 服务端给的音轨清单（转码档切国语/粤语全靠它）
+    @State private var hlsAudios: [FnHLSAudio] = []
+    @State private var hlsAudioIdx = 0
     @State private var sound = "标准音效"
     @State private var aspect = "原始比例"
     @State private var videoScale: Double = 1.0
@@ -797,7 +804,7 @@ struct PlayerView: View {
                 textItem(rate == 1 ? "1X" : "\(fmtRate(rate))X") { togglePanel(.speed) }
                 textItem("音频") { togglePanel(.audio) }
                 textItem("字幕") { togglePanel(.subtitle) }
-                textItem("原画") { togglePanel(.quality) }
+                textItem(hlsQualityName) { togglePanel(.quality) }
             }
             .padding(.horizontal, 14)
         }
@@ -988,31 +995,49 @@ struct PlayerView: View {
 
     private var audioPanel: some View {
         VStack(spacing: 0) {
-            let list = controller.audioTrackList()
-            if list.isEmpty {
-                panelRow(text: "这个文件没有可解码的音轨", active: false) { panel = .none }
-                Text("常见原因是音频用了 DTS-HD MA / TrueHD / Atmos 这类 iPhone 解不了的编码，画面能播但没声音。换一条带 AAC/AC3 音轨的片源才行。")
+            if hlsQ >= 0, !hlsAudios.isEmpty {
+                // 转码档：音轨清单来自服务端 ffprobe（DTS/TrueHD/14 条多音轨都能列出来），
+                // 手机不用自己解，选哪条就让服务端按 a= 重新封装哪条
+                ForEach(hlsAudios) { a in
+                    panelRow(text: a.label, active: hlsAudioIdx == a.index) {
+                        chooseHLSAudio(a)
+                    }
+                }
+                Text("硬解档的音轨由 NAS 打包下发，切换会从当前位置重开约 1–2 秒")
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.45))
                     .padding(.horizontal, 14)
-                    .padding(.top, 4)
+                    .padding(.top, 6)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
-                ForEach(Array(list.enumerated()), id: \.offset) { i, tr in
-                    let label = audioLabel(i, tr)
-                    panelRow(text: label,
-                             active: audioIndex == tr.id) {
-                        controller.setAudioTrackID(tr.id)
-                        audioIndex = tr.id
-                        panel = .none
-                        model.toast("已切换音轨：\(label)")
+                let list = controller.audioTrackList()
+                if list.isEmpty {
+                    panelRow(text: "这个文件没有可解码的音轨", active: false) { panel = .none }
+                    Text("常见原因是音频用了 DTS-HD MA / TrueHD / Atmos 这类 iPhone 解不了的编码，画面能播但没声音。换一条带 AAC/AC3 音轨的片源才行。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.45))
+                        .padding(.horizontal, 14)
+                        .padding(.top, 4)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ForEach(Array(list.enumerated()), id: \.offset) { i, tr in
+                        let label = audioLabel(i, tr)
+                        panelRow(text: label,
+                                 active: audioIndex == tr.id) {
+                            controller.setAudioTrackID(tr.id)
+                            audioIndex = tr.id
+                            panel = .none
+                            model.toast("已切换音轨：\(label)")
+                        }
                     }
                 }
+                Text("音轨语言来自视频文件的语言标签；若显示「音轨 1/2」，说明该文件没写语言信息，请按顺序试听切换")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .padding(.horizontal, 14)
+                    .padding(.top, 6)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Text("音轨语言来自视频文件的语言标签；若显示「音轨 1/2」，说明该文件没写语言信息，请按顺序试听切换")
-                .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.45))
-                .padding(.horizontal, 14)
-                .padding(.top, 6)
         }
         .padding(.bottom, 8)
     }
@@ -1136,29 +1161,25 @@ struct PlayerView: View {
 
     private var qualityPanel: some View {
         VStack(spacing: 0) {
-            panelRow(text: "原画（文件原始画质）", active: true) { panel = .none }
-            // 不假装能转码：服务端没开转码，这几档只会换地址播不动，所以做成不可点
-            ForEach(["超清 1080P", "高清 720P", "流畅 480P"], id: \.self) { q in
-                HStack(spacing: 8) {
-                    Text(q)
-                        .font(.system(size: 14))
-                        .foregroundStyle(.white.opacity(0.35))
-                    Spacer()
-                    Text("需 NAS 开转码")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.3))
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 3)
-            }
-            Text("当前固定按原文件直链播放，画面就是片源本身的清晰度")
+            panelRow(text: "原画（文件原始画质）", active: hlsQ < 0) { chooseQuality(-1) }
+            panelRow(text: "超清 1080P", active: hlsQ == 0) { chooseQuality(0) }
+            panelRow(text: "高清 720P", active: hlsQ == 1) { chooseQuality(1) }
+            panelRow(text: "流畅 480P", active: hlsQ == 2) { chooseQuality(2) }
+            Text(hlsQ < 0
+                 ? "当前按原文件直连播放，画面就是片源本身的清晰度"
+                 : "当前由 NAS 实时转成 \(hlsQualityName) 推过来，手机只做 H.264 硬解；切档会从当前位置接着播")
                 .font(.system(size: 11))
                 .foregroundStyle(.white.opacity(0.45))
                 .padding(.horizontal, 14)
                 .padding(.top, 6)
+                .fixedSize(horizontal: false, vertical: true)
+            if hlsQ < 0 {
+                Text("转码需要 NAS 上的 FnMedia 服务在运行（端口 8899）")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.35))
+                    .padding(.horizontal, 14)
+                    .padding(.top, 4)
+            }
         }
         .padding(.bottom, 10)
     }
@@ -1555,6 +1576,11 @@ struct PlayerView: View {
         firstFrame = false
         fnAudios = []
         fnSubs = []
+        // 换集要把上一集的转码解析结果清掉；hlsQ 保留，用户选的画质档要延续到下一集
+        hlsDuration = 0
+        hlsAudios = []
+        hlsAudioIdx = 0
+        controller.exitHLS()
         let item = episodes[i]
         // 「当前正在放的是哪一集」先挂起：等这一集真的出了第一帧才落盘（见 onChange(firstFrame)）。
         // 打不开的集不写，退出播放器后列表就不会定位到一个没看成的视频上
@@ -1578,7 +1604,10 @@ struct PlayerView: View {
         controller.fallbackHandler = nil
         controller.onVLCGiveUp = nil
         vlcGiveUpUsed = false
-        if useFnPlay {
+        if hlsQ >= 0 {
+            // 转码档：先问服务端要时长和音轨，再从 resume 那一秒起边转边播
+            startHLS(item: item, resume: resume, token: tok)
+        } else if useFnPlay {
             // MP4/MOV 这类苹果原生容器：直接拿 SMB 区间喂给系统播放器 → 真硬解
             let ext = (item.name as NSString).pathExtension.lowercased()
             if ["mp4", "m4v", "mov"].contains(ext) {
@@ -1609,6 +1638,116 @@ struct PlayerView: View {
             if Task.isCancelled { return }
             await SMBStore.shared.warmHead(server: srv, password: pwd, path: nextPath)
         }
+    }
+
+    // MARK: 转码档（NAS 实时 HLS）
+
+    /// 当前播放位置（秒）：HLS 用服务端给的原片时长换算，原画档用播放器自己的时长
+    private func currentAbsSec() -> Double {
+        let t = controller.durationSeconds() > 0 ? controller.durationSeconds() : hlsDuration
+        guard t > 0 else { return 0 }
+        return max(0, min(t - 0.2, controller.position * t))
+    }
+
+    private var hlsQualityName: String {
+        switch hlsQ {
+        case 0: return "1080P"
+        case 1: return "720P"
+        case 2: return "480P"
+        default: return "原画"
+        }
+    }
+
+    /// 有国语/普通话的音轨优先，其次是标了中文的，最后才用第一条（避免默认落到粤语 DTS）
+    private static func bestAudioIndex(_ audios: [FnHLSAudio]) -> Int {
+        guard let first = audios.first else { return 0 }
+        var best = first
+        for a in audios where a.mandarinScore > best.mandarinScore { best = a }
+        return best.index
+    }
+
+    /// 转码档起播：先解析（时长 + 音轨），再从 resume 那一秒起边转边播
+    private func startHLS(item: FileItem, resume: Double, token: Int) {
+        fnFallbackTag = "转码 \(hlsQualityName) · 硬解"
+        fallbackWhy = ""
+        controller.backend = .av
+        controller.cacheFraction = nil
+        controller.stateText = "准备中"
+        let host = server.host
+        let rel = item.path
+        let size = item.size
+        let q = hlsQ
+        let at = max(0, resume)
+        let idx = index
+        Task {
+            let info = await FnMediaHLS.resolve(host: host, rel: rel, size: size)
+            await MainActor.run {
+                guard controller.openToken == token else { return }
+                guard let info else {
+                    // 网络连不上 / 库里没这条，两种都要说清楚，别再笼统报「打不开」
+                    hlsFail(reason: FnMediaHLS.lastError, at: at)
+                    return
+                }
+                hlsDuration = info.durationSeconds
+                hlsAudios = info.audios
+                hlsAudioIdx = Self.bestAudioIndex(info.audios)
+                let audio = hlsAudios.isEmpty ? 0 : hlsAudioIdx
+                guard let url = FnMediaHLS.streamURL(host: host, id: info.id,
+                                                     quality: q, start: at, audio: audio) else {
+                    hlsFail(reason: "这条共享没有 NAS 主机地址，转码服务连不上", at: at)
+                    return
+                }
+                // 跳到还没转出来的位置：重开会话（服务端从目标秒精确起转）
+                controller.hlsSeekHandler = { [self] sec in
+                    play(at: idx, resume: sec)
+                }
+                // 转码流自己挂了：不自动降档，弹面板让用户手动选
+                controller.fallbackHandler = { [self] err in
+                    hlsFail(reason: err, at: at)
+                }
+                controller.openHLS(url, totalSeconds: info.durationSeconds, baseSeconds: at)
+                controller.setRate(rate)
+                // 12 秒还没出画面：判这条转码流没起来（NAS 在忙 / 片源读不出来），让用户换档
+                DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [self] in
+                    guard controller.openToken == token, controller.hlsMode else { return }
+                    if controller.stateText == "正在打开" || controller.stateText == "准备中" {
+                        hlsFail(reason: "转码流 12 秒没出画面", at: at)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 转码流失败：停在这里 + 主动弹画质面板，绝不偷偷降档
+    private func hlsFail(reason: String?, at sec: Double) {
+        let msg = (reason?.isEmpty == false) ? reason! : "这条转码流没起来"
+        controller.stateText = "转码失败 · 请换档"
+        controller.isPlaying = false
+        model.toast("转码 \(hlsQualityName) 失败：\(msg)")
+        panel = .quality
+    }
+
+    /// 选画质：从当前位置换档（原画 = 退回 SMB 直连）
+    private func chooseQuality(_ q: Int) {
+        let sec = currentAbsSec()
+        hlsQ = q
+        panel = .none
+        controller.errorText = nil
+        if q < 0 {
+            model.toast("已切回原画（SMB 直连）")
+        } else {
+            model.toast("已切到 \(hlsQualityName)（NAS 实时转码）")
+        }
+        play(at: index, resume: sec)
+    }
+
+    /// 转码档切音轨 = 服务端按 a= 重新封装一条流，所以会从当前位置重开 1~2 秒
+    private func chooseHLSAudio(_ a: FnHLSAudio) {
+        let sec = currentAbsSec()
+        hlsAudioIdx = a.index
+        panel = .none
+        model.toast("已切换音轨：\(a.label)")
+        play(at: index, resume: sec)
     }
 
     /// 飞牛影视 HTTP 直出 + 系统播放器（AVPlayer）硬解，和飞牛「网盘直连播放」同一条路

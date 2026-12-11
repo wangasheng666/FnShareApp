@@ -70,6 +70,16 @@ final class KSController: NSObject, ObservableObject {
     var hwDecode = true
     var subtitleEncoding = "自动"
 
+    // MARK: 转码档（服务端实时 HLS）
+    /// 当前播的是服务端转码流：时长由服务端给（m3u8 是 event 列表，会一直变长，不能信 AVPlayer 报的 duration）
+    var hlsMode = false
+    /// 本次会话是从原片第几秒开始转的（ss）：AVPlayer 的时间轴从 0 起，界面要加上这个偏移
+    var hlsBaseSeconds: Double = 0
+    /// 原片总时长（服务端 resolve 给的）
+    var hlsTotalSeconds: Double = 0
+    /// 转码流跳到还没生成的位置时，直接 seek 会一直等不到分片：交给外层重开会话
+    var hlsSeekHandler: ((Double) -> Void)?
+
     private var expectedBytes: Int64 = 0
     private var duration: Double = 0
     private var lastUIPush: CFTimeInterval = 0
@@ -366,6 +376,8 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func seek(_ p: Double) {
+        // 转码流：任何跳转都只能靠服务端重新从目标秒起转，直接 seek 会卡在没生成的分片
+        if hlsMode { hlsJump(toRatio: p); return }
         if backend == .av {
             let ratio = max(0, min(1, p))
             if let item = avItem, item.duration.isNumeric, item.duration.seconds > 0 {
@@ -381,6 +393,8 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func scrubTo(_ p: Double) {
+        // 拖动预览在转码档不发请求：每动一下都重开一次 ffmpeg 会把 NAS 拖死
+        if hlsMode { return }
         if backend == .av {
             let ratio = max(0, min(1, p))
             if let item = avItem, item.duration.isNumeric, item.duration.seconds > 0 {
@@ -395,6 +409,7 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func seekFinal(_ p: Double) {
+        if hlsMode { hlsJump(toRatio: p); return }
         if backend == .av {
             seek(p)
             return
@@ -423,6 +438,14 @@ final class KSController: NSObject, ObservableObject {
     /// 按绝对秒数定位（左右滑快进用）：一律直接下毫秒，不再经过 0~1 比例换算，
     /// 避免比例在 SMB 流上被算成 0，表现成「一跳就回到片头」
     func seek(seconds: Double) {
+        if hlsMode {
+            guard hlsTotalSeconds > 0 else { return }
+            let s = min(max(0, hlsTotalSeconds - 0.3), max(0, seconds))
+            seekTargetPos = s / hlsTotalSeconds
+            seekGuardUntil = CACurrentMediaTime() + 3.0
+            hlsJump(toAbsolute: s)
+            return
+        }
         let total = durationSeconds()
         guard total > 0 else { return }
         let s = min(max(0, total - 0.2), max(0, seconds))
@@ -452,6 +475,8 @@ final class KSController: NSObject, ObservableObject {
 
     /// 拖动过程中的跟手预览：同样按绝对秒数下跳，松手再用 seek(seconds:) 精确定
     func previewSeek(seconds: Double) {
+        // 转码档拖动只改界面，松手才重开会话
+        if hlsMode { return }
         let total = durationSeconds()
         guard total > 0 else { return }
         let s = min(max(0, total - 0.2), max(0, seconds))
@@ -470,7 +495,8 @@ final class KSController: NSObject, ObservableObject {
     /// 当前位置（秒），给跳转校验用
     func timeSeconds() -> Double {
         if backend == .av {
-            return avPlayer?.currentTime().seconds ?? 0
+            let raw = avPlayer?.currentTime().seconds ?? 0
+            return hlsMode ? hlsBaseSeconds + max(0, raw) : raw
         }
         return Double(player.time.intValue) / 1000.0
     }
@@ -496,6 +522,7 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func durationSeconds() -> Double {
+        if hlsMode, hlsTotalSeconds > 0 { return hlsTotalSeconds }
         if backend == .av {
             if let item = avItem, item.duration.isNumeric, item.duration.seconds > 0 { return item.duration.seconds }
             return max(0, duration)
@@ -685,6 +712,46 @@ final class KSController: NSObject, ObservableObject {
         startAV(asset: pair.0, size: size, autoplay: autoplay)
     }
 
+    /// 服务端实时转码流（HLS）：分片地址里已经带了 tk，不需要拦截器补鉴权头，
+    /// 所以这里故意用「裸 AVURLAsset」，一进 fnstream:// 自定义 scheme 相对分片就解析不出来。
+    func openHLS(_ url: URL, totalSeconds: Double, baseSeconds: Double, autoplay: Bool = true) {
+        backend = .av
+        hlsMode = true
+        hlsTotalSeconds = max(0, totalSeconds)
+        hlsBaseSeconds = max(0, baseSeconds)
+        teardownAV()
+        avLoader = nil
+        let asset = AVURLAsset(url: url)
+        startAV(asset: asset, size: 0, autoplay: autoplay)
+        // startAV 会把时长清零，这里立刻用服务端的原片时长顶上，进度条一开始就是对的
+        if hlsTotalSeconds > 0 {
+            duration = hlsTotalSeconds
+            totalText = fmt(hlsTotalSeconds)
+        }
+    }
+
+    /// 从转码档切回原画 / 换片源：把 HLS 的状态彻底清掉，别让旧的偏移和跳转回调残留
+    func exitHLS() {
+        hlsMode = false
+        hlsBaseSeconds = 0
+        hlsTotalSeconds = 0
+        hlsSeekHandler = nil
+    }
+
+    /// HLS 里跳转 = 重开会话（新地址带 ss=目标秒）。先按比例把进度条挪到目标，避免界面回跳
+    private func hlsJump(toRatio p: Double) {
+        guard hlsTotalSeconds > 0 else { return }
+        let s = min(max(0, hlsTotalSeconds - 0.3), max(0, p * hlsTotalSeconds))
+        hlsJump(toAbsolute: s)
+    }
+
+    private func hlsJump(toAbsolute s: Double) {
+        guard hlsTotalSeconds > 0 else { return }
+        position = min(1, max(0, s / hlsTotalSeconds))
+        isUserSeeking = false
+        hlsSeekHandler?(s)
+    }
+
     /// SMB 直连 + 系统播放器硬解：不用 HTTP 直链，拦截器直接用 AMSMB2 按区间读
     func openSMBAV(server: ServerConfig, password: String, path: String,
                    size: Int64, autoplay: Bool = true) {
@@ -737,7 +804,12 @@ final class KSController: NSObject, ObservableObject {
                 guard let self else { return }
                 switch it.status {
                 case .readyToPlay:
-                    if it.duration.isNumeric, it.duration.seconds > 0 { self.duration = it.duration.seconds }
+                    // 转码档的 m3u8 是 event 列表，AVPlayer 报的时长会一直变长，一律用服务端给的原片时长
+                    if self.hlsMode {
+                        if self.hlsTotalSeconds > 0 { self.duration = self.hlsTotalSeconds }
+                    } else if it.duration.isNumeric, it.duration.seconds > 0 {
+                        self.duration = it.duration.seconds
+                    }
                     self.ensureAVAudio(it)
                     self.stateText = self.isPlaying ? "播放中" : "已就绪"
                     self.trackToken += 1
@@ -752,9 +824,19 @@ final class KSController: NSObject, ObservableObject {
         avTimeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.2, preferredTimescale: 1000),
                                                    queue: .main) { [weak self] t in
             guard let self else { return }
-            let secs = t.seconds
-            guard secs.isFinite else { return }
-            let total = (self.avItem?.duration.isNumeric == true) ? (self.avItem?.duration.seconds ?? 0) : self.duration
+            let raw = t.seconds
+            guard raw.isFinite else { return }
+            // 转码档的会话是从 ss 那一秒起转的：AVPlayer 从 0 走，界面要加上这段偏移
+            let offset = self.hlsMode ? self.hlsBaseSeconds : 0
+            let secs = offset + max(0, raw)
+            let total: Double
+            if self.hlsMode {
+                total = self.hlsTotalSeconds
+            } else if let d = self.avItem?.duration, d.isNumeric, d.seconds > 0 {
+                total = d.seconds
+            } else {
+                total = self.duration
+            }
             if total > 0 { self.duration = total }
             self.isPlaying = p.rate > 0
             if !self.isUserSeeking, total > 0, !self.shouldSkipPosition(secs / total) {
@@ -764,10 +846,11 @@ final class KSController: NSObject, ObservableObject {
             if self.currentText != c { self.currentText = c }
             let tt = self.fmt(total)
             if self.totalText != tt { self.totalText = tt }
-            var end = secs
+            var endRaw = max(0, raw)
             if let r = self.avItem?.loadedTimeRanges.last?.timeRangeValue {
-                end = max(end, r.start.seconds + r.duration.seconds)
+                endRaw = max(endRaw, r.start.seconds + r.duration.seconds)
             }
+            let end = offset + endRaw
             let b = total > 0 ? min(1, max(0, end / total)) : 0
             if abs(b - self.buffered) > 0.002 { self.buffered = b }
 
@@ -820,6 +903,9 @@ final class KSController: NSObject, ObservableObject {
     }
 
     private func decideAVAudio(_ it: AVPlayerItem) {
+        // 转码流的音轨是服务端按 a= 参数单路封装的，这里没有可选轨，
+        // 更不能因为「读不到音轨」就退回 SMB（那就等于退回软解了）
+        if hlsMode { return }
         let audioTracks = it.asset.tracks(withMediaType: .audio)
         if let g = it.asset.mediaSelectionGroup(forMediaCharacteristic: .audible), !g.options.isEmpty {
             if let cur = it.currentMediaSelection.selectedMediaOption(in: g), cur.isPlayable { return }
