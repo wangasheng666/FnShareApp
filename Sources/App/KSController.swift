@@ -756,9 +756,10 @@ final class KSController: NSObject, ObservableObject {
         guard hlsTotalSeconds > 0 else { return }
         position = min(1, max(0, s / hlsTotalSeconds))
         isUserSeeking = false
-        // 重开会话要 1~3 秒：这段时间把目标进度锁住，别让旧流的回调把进度条拽回原位
+        // 重开会话要 1~3 秒（云端片源还要加 resolve + ffmpeg 定位）：这段时间把目标进度锁住，
+        // 别让旧流的回调把进度条拽回原位。给 10 秒，足够覆盖最慢的那次起播
         seekTargetPos = min(1, max(0, s / hlsTotalSeconds))
-        seekGuardUntil = CACurrentMediaTime() + 3.5
+        seekGuardUntil = CACurrentMediaTime() + 10
         // 跳转回调还没装上（刚换集、还在 resolve）时，至少把状态文字换掉，别让用户以为没反应
         if hlsSeekHandler == nil { stateText = "跳转中…" }
         hlsSeekHandler?(s)
@@ -782,8 +783,15 @@ final class KSController: NSObject, ObservableObject {
         // 旧层/旧 loader 已由调用方 openWithAV / openSMBAV 在造新 asset 之前拆干净。
         avFallbackFired = false
         expectedBytes = size
-        position = 0
-        buffered = 0
+        // 转码档是从 ss 那一秒起的新会话：进度条一开始就要落在目标位置上，
+        // 不能先清 0 再等观察者拉回来，否则用户看到「拖到一半又跳回片头」
+        if hlsMode, hlsTotalSeconds > 0 {
+            position = min(1, max(0, hlsBaseSeconds / hlsTotalSeconds))
+            buffered = position
+        } else {
+            position = 0
+            buffered = 0
+        }
         duration = 0
         finished = false
         errorText = nil
@@ -864,7 +872,13 @@ final class KSController: NSObject, ObservableObject {
             }
             let end = offset + endRaw
             let b = total > 0 ? min(1, max(0, end / total)) : 0
-            if abs(b - self.buffered) > 0.002 { self.buffered = b }
+            // 转码档：浅灰只增不减（新会话刚起时 loadedTimeRanges 还是空的，否则会先掉成 0 再长回来，
+            // 看着就像「拖一下浅灰就没了」）。原画档照旧按系统缓冲实时变化，往回跳时能真缩回去。
+            if self.hlsMode {
+                self.buffered = max(self.buffered, max(b, self.position))
+            } else if abs(b - self.buffered) > 0.002 {
+                self.buffered = b
+            }
 
             // 读速与缓冲秒数：用来判断卡顿是「网速不够」还是「解码跟不上」
             let now = CACurrentMediaTime()

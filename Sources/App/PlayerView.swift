@@ -88,6 +88,9 @@ struct PlayerView: View {
     @State private var lastScrubSeek: CFTimeInterval = 0
     /// 底栏滑条是否正在拖动
     @State private var sliderEditing = false
+    /// 滑条拖动期间屏蔽画面手势：同一个 DragGesture 会同时落到子视图的滑条和父视图的「单击/上下滑」，
+    /// 不挡住就会出现「拖进度条 → 控制层又弹出来又消失」、以及拖完莫名跳回片头
+    @State private var barDragging = false
     /// 内嵌字幕编码（自动 / UTF-8 / GB18030 / Big5），改了会重开片源
     @State private var subEncoding = "自动"
     /// 硬件解码开关（个别片源硬解会画面定格，关掉改软解）
@@ -468,6 +471,8 @@ struct PlayerView: View {
     private var playGesture: some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { v in
+                // 正在拖底栏进度条：这次手势归滑条，别当成单击/横滑快进
+                if barDragging { return }
                 let w = v.translation.width
                 let h = v.translation.height
                 // 手指基本没动：开始计时，按住 0.4 秒进入长按倍速
@@ -526,6 +531,8 @@ struct PlayerView: View {
                 }
             }
             .onEnded { v in
+                // 滑条自己会把这次手势处理完（含 seekFinal），这里绝不能再当成单击去翻控制层
+                if barDragging { return }
                 cancelLongPressTimer()
                 if boosting {
                     controller.setRate(boostRate ?? rate)
@@ -838,6 +845,7 @@ struct PlayerView: View {
                 DragGesture(minimumDistance: 0)
                     .onChanged { v in
                         let p = max(0, min(1, v.location.x / w))
+                        barDragging = true
                         sliderEditing = true
                         controller.isUserSeeking = true
                         seekValue = p
@@ -853,6 +861,10 @@ struct PlayerView: View {
                         seekValue = p
                         controller.seekFinal(p)
                         sliderEditing = false
+                        // 父视图的 onEnded 可能比这里晚到几十毫秒，标记要多留一会儿，否则又会被当成单击
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            barDragging = false
+                        }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                             controller.isUserSeeking = false
                         }
