@@ -133,7 +133,7 @@ final class FnSMBByteCache {
     }
 
     func cachedBytes(key: String) -> Int64 {
-        let v: Int64 = q.sync {
+        let v: Int64 = q.sync { () -> Int64 in
             guard let e = entries[key] else { return Int64(0) }
             return e.segments.reduce(Int64(0)) { $0 + $1.count }
         }
