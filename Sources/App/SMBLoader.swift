@@ -20,6 +20,8 @@ final class FnSMBLoader: NSObject, AVAssetResourceLoaderDelegate, FnCancelableLo
     private let password: String
     private let path: String
     private let fileSize: Int64
+    /// 这块片源在本机缓存里的键：读之前先看磁盘，读回来顺手写进磁盘
+    private let cacheKey: String
     /// 串行队列：AVPlayer 会同时发多条 request，串行保证 SMB 侧不会被打爆
     private let work = DispatchQueue(label: "fn.smb.serve")
     /// 被切集/退出叫停后就彻底不再读
@@ -42,6 +44,7 @@ final class FnSMBLoader: NSObject, AVAssetResourceLoaderDelegate, FnCancelableLo
         self.password = password
         self.path = path
         self.fileSize = max(0, size)
+        self.cacheKey = FnSMBByteCache.key(server: server, path: path, size: size)
         super.init()
     }
 
@@ -111,6 +114,10 @@ final class FnSMBLoader: NSObject, AVAssetResourceLoaderDelegate, FnCancelableLo
 
     private func read(offset: Int64, length: Int) -> Data? {
         if cancelled { return nil }
+        // 本机缓存命中：直接从磁盘出，不碰 NAS（浅灰区域拖动就是这条捷径）
+        if let hit = FnSMBByteCache.shared.readCached(key: cacheKey, at: offset, want: Int64(length)) {
+            return hit
+        }
         let sem = DispatchSemaphore(value: 0)
         var out: Data?
         let s = server, p = password, f = path
@@ -125,6 +132,7 @@ final class FnSMBLoader: NSObject, AVAssetResourceLoaderDelegate, FnCancelableLo
         _ = sem.wait(timeout: .now() + 4)
         if let o = out, !o.isEmpty {
             FnSMBLoader.diag = "SMB \(o.count)B @\(offset)"
+            FnSMBByteCache.shared.store(key: cacheKey, at: offset, data: o)
         } else {
             FnSMBLoader.diag = "SMB 无数据 @\(offset)+\(length)"
         }

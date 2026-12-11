@@ -66,6 +66,8 @@ struct PlayerView: View {
     /// 用户手选的音轨序号：为空 = 还没选过，按国语优先自动挑；
     /// 一旦用户点过某一轨就记住，跳转/换档重开流时也必须用它，不能被自动打分改回去
     @State private var hlsAudioChoice: Int? = nil
+    /// 自动重连一次用的标记：同一个目标秒只重连一次，第二次还不出画面才提示换档
+    @State private var hlsRetryFor: Double = -1
     @State private var sound = "标准音效"
     @State private var aspect = "原始比例"
     @State private var videoScale: Double = 1.0
@@ -420,6 +422,9 @@ struct PlayerView: View {
             warmTask = nil
             controller.stop()
             FnLocalProxy.shared.stop()
+            // 退出这个视频：本机缓存（原画档字节缓存 + 转码档分片）一起清掉
+            FnSMBByteCache.shared.reset()
+            FnHlsCache.shared.reset()
             // 不管从哪条路离开（点返回 / 下滑关掉 / 被系统回收），都把方向交还系统
             FnOrientation.followDevice()
         }
@@ -830,8 +835,18 @@ struct PlayerView: View {
             let x = max(0, min(w, w * seekValue))
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.white.opacity(0.22)).frame(height: 3)
-                Capsule().fill(Color.white.opacity(0.5))
-                    .frame(width: max(0, w * controller.buffered), height: 3)
+                // 浅灰＝已经缓存到手机上的区间（可能不止一段：跳着看过的都算），只增不减
+                if controller.cachedRanges.isEmpty {
+                    Capsule().fill(Color.white.opacity(0.5))
+                        .frame(width: max(0, w * controller.buffered), height: 3)
+                } else {
+                    ForEach(Array(controller.cachedRanges.enumerated()), id: \.offset) { item in
+                        Rectangle().fill(Color.white.opacity(0.5))
+                            .frame(width: max(1, w * (item.element.upperBound - item.element.lowerBound)),
+                                   height: 3)
+                            .offset(x: w * item.element.lowerBound)
+                    }
+                }
                 Capsule().fill(FnColor.blue)
                     .frame(width: x, height: 3)
                 Circle()
@@ -1718,7 +1733,7 @@ struct PlayerView: View {
                 // 有手选音轨就用它；只有从没选过才按国语优先自动挑
                 let audio = hlsAudioChoice ?? Self.bestAudioIndex(info.audios)
                 hlsAudioIdx = audio
-                guard let url = FnMediaHLS.streamURL(host: host, id: info.id,
+                guard let nas = FnMediaHLS.streamURL(host: host, id: info.id,
                                                      quality: q, start: at, audio: audio) else {
                     hlsFail(reason: "这条共享没有 NAS 主机地址，转码服务连不上", at: at)
                     return
@@ -1733,18 +1748,41 @@ struct PlayerView: View {
                 controller.fallbackHandler = { [self] err in
                     hlsFail(reason: err, at: at)
                 }
-                controller.openHLS(url, totalSeconds: info.durationSeconds, baseSeconds: at)
-                controller.setRate(rate)
-                // 看门狗：首次起播 12 秒、跳转/换档重开给 25 秒（云端片源精确 seek 慢）。
-                // 到点还没出画面、时间也没走动，才判这条流没起来，绝不自动降档
-                let limit: Double = at > 1 ? 25 : 12
-                DispatchQueue.main.asyncAfter(deadline: .now() + limit) { [self] in
-                    guard controller.openToken == token, controller.hlsMode else { return }
-                    let stuck = controller.stateText == "正在打开"
-                        || controller.stateText == "准备中"
-                        || controller.stateText.hasPrefix("跳转中")
-                    if stuck, controller.timeSeconds() <= at + 1 {
-                        hlsFail(reason: "转码流 \(Int(limit)) 秒没出画面", at: at)
+                // 浅灰＝本机已经存下的分片，按「片子+档位+音轨」认（重开会话也不丢）
+                let total = info.durationSeconds
+                let cacheKey = "\(rel)|\(q)|\(audio)"
+                let localProvider = { FnHlsCache.shared.ranges(key: cacheKey) }
+                controller.cacheRangesProvider = localProvider
+                // 播放列表和分片全部走本机服务：NAS 首次生成要好几秒，必须在后台线程等
+                Task.detached(priority: .userInitiated) {
+                    let local = await FnHlsCache.shared.open(key: cacheKey, nas: nas,
+                                                             ss: at, total: total)
+                    await MainActor.run { [self] in
+                        guard controller.openToken == token else { return }
+                        guard let local else {
+                            hlsFail(reason: "转码服务没给出播放列表", at: at)
+                            return
+                        }
+                        controller.openHLS(local, totalSeconds: total, baseSeconds: at)
+                        controller.setRate(rate)
+                        // 看门狗：首次 40 秒、跳转 60 秒（大电影精确定位本来就慢）；
+                        // 到点没出画面先自动重连一次，还不行才提示换档，绝不自动降档
+                        let limit: Double = at > 1 ? 60 : 40
+                        DispatchQueue.main.asyncAfter(deadline: .now() + limit) { [self] in
+                            guard controller.openToken == token, controller.hlsMode else { return }
+                            let stuck = controller.stateText == "正在打开"
+                                || controller.stateText == "准备中"
+                                || controller.stateText.hasPrefix("跳转中")
+                                || controller.stateText.hasPrefix("转码较慢")
+                            guard stuck, controller.timeSeconds() <= at + 1 else { return }
+                            if hlsRetryFor != at {
+                                hlsRetryFor = at
+                                controller.stateText = "转码较慢，重新连接…"
+                                play(at: idx, resume: at)
+                            } else {
+                                hlsFail(reason: "转码流 \(Int(limit)) 秒没出画面", at: at)
+                            }
+                        }
                     }
                 }
             }
@@ -1764,6 +1802,7 @@ struct PlayerView: View {
     private func chooseQuality(_ q: Int) {
         let sec = currentAbsSec()
         hlsQ = q
+        hlsRetryFor = -1
         panel = .none
         controller.errorText = nil
         if q < 0 {
@@ -1780,6 +1819,7 @@ struct PlayerView: View {
         // 记住手选的那一轨：重开流时 startHLS 必须按它来，否则又会被「国语优先」改回去
         hlsAudioChoice = a.index
         hlsAudioIdx = a.index
+        hlsRetryFor = -1
         panel = .none
         model.toast("已切换音轨：\(a.label)")
         play(at: index, resume: sec)
@@ -1849,6 +1889,11 @@ struct PlayerView: View {
         fallbackWhy = ""
         controller.cacheFraction = nil
         controller.backend = .av
+        // 硬解走 SMB 区间读，读到的每一块都顺手存到手机上：浅灰只增不减
+        let cacheKey = FnSMBByteCache.shared.register(server: server,
+                                                      password: model.password(for: server),
+                                                      path: item.path, size: item.size)
+        controller.cacheRangesProvider = { FnSMBByteCache.shared.ranges(key: cacheKey) }
         controller.fallbackHandler = { [self] err in
             // 已经被新的切集取代就不管了，否则会把上一个视频又拉回来
             guard controller.openToken == tok else { return }
@@ -1893,15 +1938,55 @@ struct PlayerView: View {
     /// SMB 直连（VLC 软解）
     /// 网址里只有「主机/共享/路径」，不带 user:pass@；凭据改成播放参数单独传给 VLC，
     /// 和 VLC app 内部做法一致。旧版「密码拼进网址」的写法已删除。
-    private func openViaSMB(item: FileItem, resume: Double, reason: String?, token: Int? = nil) {
-        FnLocalProxy.shared.note(reason == nil ? "SMB 直连中（不走缓存）" : "回退 SMB：\(reason ?? "")")
+    private func openViaSMB(item: FileItem, resume: Double, reason: String?, token: Int? = nil,
+                            useCache: Bool = true) {
         let pwd = model.password(for: server)
+        // 原画档「缓存到手机」：本地起一个服务把片源按区间喂给 VLC，
+        // 已缓存的部分从磁盘直接出，浅灰就是已经落在手机上的区间
+        if useCache {
+            let key = FnSMBByteCache.shared.register(server: server, password: pwd,
+                                                     path: item.path, size: item.size)
+            if let local = FnCacheHttpServer.shared.url(for: key) {
+                FnLocalProxy.shared.note(reason == nil ? "本机缓存直连（浅灰＝已缓存）" : "本机缓存：\(reason ?? "")")
+                fnFallbackTag = "共享 · VLC 软解"
+                fallbackWhy = reason ?? ""
+                controller.cacheRangesProvider = { FnSMBByteCache.shared.ranges(key: key) }
+                controller.fallbackHandler = nil
+                controller.backend = .vlc
+                let curTok = token ?? controller.openToken
+                controller.onVLCGiveUp = { [self] in
+                    guard controller.openToken == curTok else { return }
+                    openViaRawSMB(item: item, resume: resume, token: curTok)
+                }
+                controller.open(urls: [local], size: item.size, options: [])
+                probeDecodeInfo(item: item)
+                if resume > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [self] in
+                        guard controller.openToken == curTok else { return }
+                        controller.seek(resume)
+                    }
+                }
+                if let r = reason { model.toast("\(r)，已退回共享直连") }
+                // 本机服务 8 秒没出画面就退回真正的 smb:// 直连：缓存不能变成打不开的原因
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [self] in
+                    guard controller.openToken == curTok else { return }
+                    if controller.backend == .vlc,
+                       controller.stateText == "正在打开" || controller.stateText == "准备中" {
+                        openViaSMB(item: item, resume: resume,
+                                   reason: "本机缓存服务 8 秒没出画面", token: curTok, useCache: false)
+                    }
+                }
+                return
+            }
+        }
+        FnLocalProxy.shared.note(reason == nil ? "SMB 直连中（不走缓存）" : "回退 SMB：\(reason ?? "")")
         let urls = FnUtils.smbURLCandidates(server: server, path: item.path, password: pwd,
                                             includeCredentials: false)
         guard !urls.isEmpty else { return }
         fnFallbackTag = "共享 · VLC 软解"
         fallbackWhy = reason ?? ""
         controller.cacheFraction = nil
+        controller.cacheRangesProvider = nil
         controller.fallbackHandler = nil
         controller.backend = .vlc
         let curTok = token ?? controller.openToken

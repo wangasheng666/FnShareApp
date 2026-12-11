@@ -48,6 +48,11 @@ final class KSController: NSObject, ObservableObject {
     @Published var errorText: String?
     @Published var subtitleText = ""
     @Published var trackToken = 0
+    /// 已经缓存到手机的时间区间（给进度条画浅灰）：只增不减，跳转/拖动都不动它
+    @Published var cachedRanges: [ClosedRange<Double>] = []
+    /// 由当前片源提供「本机已缓存区间」；原画档读字节缓存，转码档读分片缓存
+    var cacheRangesProvider: (() -> [ClosedRange<Double>])?
+    private var cacheTicker: DispatchSourceTimer?
 
     var isUserSeeking = false
 
@@ -93,6 +98,26 @@ final class KSController: NSObject, ObservableObject {
     // MARK: AVPlayer 内核（系统硬解，和飞牛「网盘直连播放」同一条路）
     enum Backend { case vlc, av }
     var backend: Backend = .vlc
+
+    /// 每 0.7 秒问一次当前片源的缓存区间，变了才推给界面（浅灰一直长，但不能每次都重绘）
+    private func startCacheTicker() {
+        cacheTicker?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + 0.7, repeating: 0.7)
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            guard let p = self.cacheRangesProvider else { return }
+            let r = p()
+            if r != self.cachedRanges { self.cachedRanges = r }
+        }
+        t.resume()
+        cacheTicker = t
+    }
+
+    func stopCacheTicker() {
+        cacheTicker?.cancel()
+        cacheTicker = nil
+    }
 
     private var avPlayer: AVPlayer?
     private var avItem: AVPlayerItem?
@@ -289,6 +314,7 @@ final class KSController: NSObject, ObservableObject {
         avLastBufSec = 0
         lastBufferingSince = 0
         player.media = media
+        startCacheTicker()
         // 上一集切走时为了「立刻没声」把音量压到 0 了，新集必须先把音量还原，否则会一直静音
         player.audio?.volume = KSController.volumeGain
         attachIfPossible()
@@ -317,6 +343,9 @@ final class KSController: NSObject, ObservableObject {
     func stop() {
         onVLCGiveUp = nil
         pendingStart = nil
+        stopCacheTicker()
+        cacheRangesProvider = nil
+        cachedRanges = []
         teardownAV()
         if player.isPlaying || player.media != nil { player.stop() }
         player.media = nil
@@ -814,6 +843,7 @@ final class KSController: NSObject, ObservableObject {
         avItem = item
         attachIfPossible()
         observeAV(item: item, player: p)
+        startCacheTicker()
         if autoplay { p.play(); isPlaying = true }
         if avRateMemory != 1 { p.defaultRate = avRateMemory }
     }
