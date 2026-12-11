@@ -80,6 +80,10 @@ final class KSController: NSObject, ObservableObject {
     /// 转码流跳到还没生成的位置时，直接 seek 会一直等不到分片：交给外层重开会话
     var hlsSeekHandler: ((Double) -> Void)?
 
+    /// AVPlayer 向前缓冲多少秒：原画档 20 秒（进度条浅灰＝已缓存，拖进去就能秒跳），
+    /// 转码档 30 秒（让服务端尽量往前转，浅灰才拉得长）
+    var forwardBufferSeconds: Double = 20
+
     private var expectedBytes: Int64 = 0
     private var duration: Double = 0
     private var lastUIPush: CFTimeInterval = 0
@@ -719,6 +723,8 @@ final class KSController: NSObject, ObservableObject {
         hlsMode = true
         hlsTotalSeconds = max(0, totalSeconds)
         hlsBaseSeconds = max(0, baseSeconds)
+        // 转码档往前多缓一点：浅灰才拉得长，拖进去也真能秒跳
+        forwardBufferSeconds = 30
         teardownAV()
         avLoader = nil
         let asset = AVURLAsset(url: url)
@@ -736,6 +742,7 @@ final class KSController: NSObject, ObservableObject {
         hlsBaseSeconds = 0
         hlsTotalSeconds = 0
         hlsSeekHandler = nil
+        forwardBufferSeconds = 20
     }
 
     /// HLS 里跳转 = 重开会话（新地址带 ss=目标秒）。先按比例把进度条挪到目标，避免界面回跳
@@ -789,7 +796,7 @@ final class KSController: NSObject, ObservableObject {
         avLastBufSec = 0
 
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 5
+        item.preferredForwardBufferDuration = forwardBufferSeconds
         item.audioTimePitchAlgorithm = .timeDomain
         let p = AVPlayer(playerItem: item)
         p.automaticallyWaitsToMinimizeStalling = true

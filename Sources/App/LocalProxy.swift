@@ -16,7 +16,7 @@ final class FnLocalProxy {
 
     static let block: Int64 = 2 * 1024 * 1024
     static let chunk: Int64 = 4 * 1024 * 1024
-    static let ahead: Int64 = 128 * 1024 * 1024
+    static let ahead: Int64 = 256 * 1024 * 1024
     static let workers = 1
 
     let queue = DispatchQueue(label: "fn.localproxy")
