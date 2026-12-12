@@ -1,5 +1,8 @@
 import Foundation
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// 播放日志：把整场播放的关键瞬间（打开、跳转、缓冲、报错、轨道切换、转码请求）
 /// 按时间顺序记下来，出问题时可以直接复制出来排查。
@@ -68,12 +71,20 @@ struct PlayLogSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(copied ? "已复制" : "复制") {
-                        _ = FnPlayLog.shared.copyToPasteboard()
+                        UIPasteboard.general.string = Self.fullText()
                         copied = true
                     }
                 }
             }
-            .onAppear { body_ = FnPlayLog.shared.text() }
+            .onAppear { body_ = Self.fullText() }
         }
+    }
+
+    /// 内存日志 + mpv 落盘追踪（闪退后内存日志没了，落盘那份还在）
+    static func fullText() -> String {
+        let meml = FnPlayLog.shared.text()
+        let disk = FnTrace.text()
+        if disk.isEmpty { return meml }
+        return meml + "\n\n===== mpv 追踪（落盘，闪退前的最后一步）=====\n" + disk
     }
 }

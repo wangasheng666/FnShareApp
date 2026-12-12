@@ -3,10 +3,72 @@ import Libmpv
 import QuartzCore
 import UIKit
 import AVFoundation
+import Metal
+
+/// 崩溃追踪：每行立刻落盘（Documents/fn_mpv_trace.txt）。
+/// 闪退时上一行就是最后执行到的位置，重开 App 后能直接定位。
+enum FnTrace {
+    private static let q = DispatchQueue(label: "fn.trace")
+    private static var fh: FileHandle?
+    private static var url: URL = {
+        let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return d.appendingPathComponent("fn_mpv_trace.txt")
+    }()
+    private static let fmt: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"; return f
+    }()
+
+    static func write(_ s: String) {
+        file(s)
+        FnPlayLog.shared.add("[mpv] " + s)
+    }
+
+    /// 只落盘、不进内存日志（mpv 的 info 日志很吵，界面里不需要）
+    static func file(_ s: String) {
+        let line = "\(fmt.string(from: Date())) \(s)\n"
+        q.async {
+            if fh == nil {
+                if !FileManager.default.fileExists(atPath: url.path) {
+                    FileManager.default.createFile(atPath: url.path, contents: nil)
+                }
+                fh = try? FileHandle(forWritingTo: url)
+                fh?.seekToEndOfFile()
+            }
+            if let d = line.data(using: .utf8) { fh?.write(d) }
+            try? fh?.synchronize()
+        }
+    }
+
+    static func path() -> String { url.path }
+
+    static func clear() {
+        q.sync {
+            try? fh?.close()
+            fh = nil
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    static func text() -> String {
+        (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+    }
+}
+
+/// MoltenVK 会把 drawableSize 强写成 1×1 来收尾，之后可能一直卡在 1×1 → 画面闪/黑。
+/// 官方 demo 用这个子类把 1×1 直接拦掉。
+final class MPVMetalLayer: CAMetalLayer {
+    override var drawableSize: CGSize {
+        get { return super.drawableSize }
+        set {
+            if Int(newValue.width) > 1 && Int(newValue.height) > 1 {
+                super.drawableSize = newValue
+            }
+        }
+    }
+}
 
 /// libmpv 的一层薄封装：只做「建实例 → 出画面 → 属性/事件回传 → 命令下发」。
-/// 渲染直接用 mpv 自己的 gpu-next + MoltenVK 画进 CAMetalLayer（官方 Demo 同款路线），
-/// 所以客户端不再需要第二个播放器、也不需要自己搭渲染循环。
+/// 渲染走官方 Demo-iOS 同款路线：wid 给 CAMetalLayer，vo=gpu-next + Vulkan(MoltenVK)。
 final class MPVEngine {
 
     private(set) var handle: OpaquePointer?
@@ -15,7 +77,6 @@ final class MPVEngine {
     private var started = false
     private var dead = false
 
-    // 播放状态（主线程可同步读，避免每帧去问 C 层）
     private(set) var time: Double = 0
     private(set) var duration: Double = 0
     private(set) var cacheSeconds: Double = 0
@@ -26,7 +87,6 @@ final class MPVEngine {
     private var pendingStart: Double?
     private var pendingURL: (String, Double)?
 
-    // 主线程回调
     var onTick: (() -> Void)?
     var onTracksChanged: (() -> Void)?
     var onEOF: (() -> Void)?
@@ -43,31 +103,57 @@ final class MPVEngine {
 
     func attach(layer: CAMetalLayer) {
         self.layer = layer
+        FnTrace.write("attach layer \(Unmanaged.passUnretained(layer).toOpaque()) bounds=\(layer.bounds)")
         if started { pushWid() }
     }
 
-    /// 建 mpv 实例并挂到 layer 上。重复调用是安全的（已经在跑就直接返回）
+    /// 视图大小变了（横竖屏切换 / 分屏）时同步给 mpv
+    func resize(to bounds: CGRect) {
+        guard let l = layer else { return }
+        if l.frame.size != bounds.size {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            l.frame = CGRect(origin: .zero, size: bounds.size)
+            CATransaction.commit()
+            FnTrace.write("resize \(bounds.size)")
+        }
+    }
+
     func start() {
         guard !started else { return }
-        guard let l = layer else { return }
+        guard let l = layer else {
+            FnTrace.write("start 跳过：还没有 layer")
+            return
+        }
         started = true
         dead = false
+
+        FnTrace.write("start 开始，layer=\(Unmanaged.passUnretained(l).toOpaque()) size=\(l.bounds.size)")
 
         activateAudioSession()
 
         guard let h = mpv_create() else {
+            FnTrace.write("mpv_create 失败")
             onFailed?("libmpv 创建失败")
             return
         }
         handle = h
+        FnTrace.write("mpv_create 成功")
 
-        // 输出：走 gpu-next + Vulkan(MoltenVK)，画面直接进 CAMetalLayer
+        // —— 以下选项严格按官方 Demo-iOS(Metal) 的最小集合，多余的一个都不加 ——
+        var wid = Int64(bitPattern: UInt64(UInt(bitPattern: Unmanaged.passUnretained(l).toOpaque())))
+        let st = mpv_set_option(h, "wid", MPV_FORMAT_INT64, &wid)
+        FnTrace.write("set wid=\(wid) -> \(st)")
+
+        setOpt("subs-match-os-language", "yes")
+        setOpt("subs-fallback", "yes")
         setOpt("vo", "gpu-next")
         setOpt("gpu-api", "vulkan")
         setOpt("gpu-context", "moltenvk")
         setOpt("hwdec", hardware ? "videotoolbox" : "no")
-        setOpt("hwdec-extra-frames", "6")
-        // 音画同步交给 mpv 自己的时钟：视频对音频，音频不追帧，快进/慢放都不会错位
+        setOpt("video-rotate", "no")
+
+        // 播放体验相关（都是运行期也能改的软选项）
         setOpt("video-sync", "audio")
         setOpt("audio-pitch-correction", "yes")
         setOpt("cache", "yes")
@@ -76,28 +162,27 @@ final class MPVEngine {
         setOpt("demuxer-readahead-secs", "30")
         setOpt("alang", "chi,zh,zh-hans,zh-cn,chs,eng,en")
         setOpt("slang", "chi,zh,zh-hans,zh-cn,chs,eng,en")
-        setOpt("subs-match-os-language", "yes")
-        setOpt("subs-fallback", "yes")
         setOpt("sub-auto", "fuzzy")
         setOpt("audio-display", "no")
-        setOpt("keep-open", "no")
-        setOpt("input-default-bindings", "no")
-        setOpt("input-vo-keyboard", "no")
-        setOpt("osc", "no")
-        setOpt("osd-level", "0")
-        setOpt("terminal", "no")
-        setOpt("msg-level", "all=no")
-        setOpt("idle", "yes")
-        setOpt("force-window", "yes")
-        setOpt("stop-screensaver", "no")
-        // 局域网/自建服务：不要因为 TLS 或 UA 卡住
-        setOpt("user-agent", "FnShare/1.0")
 
-        // wid 必须是 Int64 的 layer 指针
-        var wid = Int64(bitPattern: UInt64(UInt(bitPattern: Unmanaged.passUnretained(l).toOpaque())))
-        check(mpv_set_option(h, "wid", MPV_FORMAT_INT64, &wid))
+        FnTrace.write("options 全部设完，准备 initialize")
 
-        check(mpv_initialize(h))
+        let ir = mpv_initialize(h)
+        FnTrace.write("mpv_initialize -> \(ir) \(String(cString: mpv_error_string(ir)))")
+
+        guard ir >= 0 else {
+            // 初始化失败就别再往下碰这个句柄，避免二次崩溃
+            dead = true
+            handle = nil
+            started = false
+            mpv_terminate_destroy(h)
+            FnTrace.write("initialize 失败，已销毁实例")
+            onFailed?("libmpv 初始化失败：\(String(cString: mpv_error_string(ir)))")
+            return
+        }
+
+        mpv_request_log_messages(h, "info")
+        FnTrace.write("request_log_messages 完成")
 
         mpv_set_wakeup_callback(h, { ctx in
             guard let ctx else { return }
@@ -106,25 +191,32 @@ final class MPVEngine {
         }, UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque()))
 
         observeAll()
+        FnTrace.write("wakeup + observe 挂好")
 
         if let p = pendingURL {
             pendingURL = nil
+            FnTrace.write("补播 pendingURL")
             load(url: p.0, startSeconds: p.1)
         }
     }
 
     func terminate() {
         guard let h = handle else { return }
+        FnTrace.write("terminate 开始")
         dead = true
         handle = nil
         started = false
         mpv_set_wakeup_callback(h, nil, nil)
+        // 等事件线程真正退出 mpv_wait_event 再销毁，否则是典型的 use-after-free
+        queue.sync { }
         mpv_terminate_destroy(h)
         time = 0
         duration = 0
         cacheSeconds = 0
         isPlaying = false
         isBuffering = false
+        hwdecActive = ""
+        FnTrace.write("terminate 完成")
     }
 
     private func pushWid() {
@@ -137,14 +229,15 @@ final class MPVEngine {
         let s = AVAudioSession.sharedInstance()
         try? s.setCategory(.playback, mode: .moviePlayback, options: [])
         try? s.setActive(true)
+        FnTrace.write("audio session 就绪")
     }
 
     // MARK: 打开 / 控制
 
     func load(url: String, startSeconds: Double) {
         guard handle != nil else {
-            // 视图还没挂上来：先记下要播什么，等 start() 建好实例再补
             pendingURL = (url, startSeconds)
+            FnTrace.write("load 延后（实例还没建好）")
             return
         }
         pendingStart = startSeconds > 1 ? startSeconds : nil
@@ -152,6 +245,7 @@ final class MPVEngine {
         time = max(0, startSeconds)
         duration = 0
         cacheSeconds = 0
+        FnTrace.write("loadfile \(url.prefix(120)) start=\(startSeconds)")
         command(["loadfile", url, "replace"])
         setPaused(false)
     }
@@ -184,10 +278,11 @@ final class MPVEngine {
         setString("speed", String(format: "%.3f", v))
     }
 
-    /// 运行时切硬解/软解：不重开文件，mpv 自己重配解码器（画面会抖一下，但位置和音轨都保留）
+    /// 运行时切硬解/软解：不重开文件，mpv 自己重配解码器（画面会抖一下，位置和音轨都保留）
     func setHardware(_ hard: Bool) {
         hardware = hard
         setString("hwdec", hard ? "videotoolbox" : "no")
+        FnTrace.write("运行时切解码 -> \(hard ? "videotoolbox" : "no")")
     }
 
     func setAspect(_ aspect: String?) {
@@ -248,14 +343,16 @@ final class MPVEngine {
 
     // MARK: C 层读写
 
-    private func setOpt(_ name: String, _ value: String) {
-        guard let h = handle else { return }
-        check(mpv_set_option_string(h, name, value))
+    private func setOpt(_ name: String, _ value: String?) {
+        guard let h = handle, let value else { return }
+        let r = mpv_set_option_string(h, name, value)
+        FnTrace.write("opt \(name)=\(value) -> \(r)")
     }
 
     private func check(_ status: CInt) {
         if status < 0 {
             let msg = String(cString: mpv_error_string(status))
+            FnTrace.write("命令失败: \(msg)")
             onFailed?(msg)
         }
     }
@@ -315,28 +412,37 @@ final class MPVEngine {
 
     private func observeAll() {
         guard let h = handle else { return }
-        guard mpv_observe_property(h, 0, "time-pos", MPV_FORMAT_DOUBLE) >= 0,
-              mpv_observe_property(h, 0, "duration", MPV_FORMAT_DOUBLE) >= 0,
-              mpv_observe_property(h, 0, "pause", MPV_FORMAT_FLAG) >= 0,
-              mpv_observe_property(h, 0, "paused-for-cache", MPV_FORMAT_FLAG) >= 0,
-              mpv_observe_property(h, 0, "demuxer-cache-time", MPV_FORMAT_DOUBLE) >= 0,
-              mpv_observe_property(h, 0, "eof-reached", MPV_FORMAT_FLAG) >= 0,
-              mpv_observe_property(h, 0, "hwdec-current", MPV_FORMAT_STRING) >= 0,
-              mpv_observe_property(h, 0, "track-list/count", MPV_FORMAT_INT64) >= 0 else {
-            return
-        }
+        _ = mpv_observe_property(h, 0, "time-pos", MPV_FORMAT_DOUBLE)
+        _ = mpv_observe_property(h, 0, "duration", MPV_FORMAT_DOUBLE)
+        _ = mpv_observe_property(h, 0, "pause", MPV_FORMAT_FLAG)
+        _ = mpv_observe_property(h, 0, "paused-for-cache", MPV_FORMAT_FLAG)
+        _ = mpv_observe_property(h, 0, "demuxer-cache-time", MPV_FORMAT_DOUBLE)
+        _ = mpv_observe_property(h, 0, "eof-reached", MPV_FORMAT_FLAG)
+        _ = mpv_observe_property(h, 0, "hwdec-current", MPV_FORMAT_STRING)
+        _ = mpv_observe_property(h, 0, "track-list/count", MPV_FORMAT_INT64)
     }
 
     private func drainEvents() {
         queue.async { [weak self] in
-            guard let self, let h = self.handle else { return }
+            guard let self else { return }
             while !self.dead {
-                guard let ev = mpv_wait_event(h, 0) else { break }
+                guard let h = self.handle else { return }
+                guard let ev = mpv_wait_event(h, 0) else { return }
                 let id = ev.pointee.event_id
                 if id == MPV_EVENT_NONE { break }
 
                 switch id {
+                case MPV_EVENT_LOG_MESSAGE:
+                    guard let data = ev.pointee.data else { break }
+                    let m = data.assumingMemoryBound(to: mpv_event_log_message.self).pointee
+                    var body = ""
+                    if let t = m.text { body += String(cString: t) }
+                    var lvl = ""
+                    if let l = m.level { lvl = String(cString: l) }
+                    FnTrace.file("mpv[\(lvl)] \(body.trimmingCharacters(in: .whitespacesAndNewlines))")
+
                 case MPV_EVENT_FILE_LOADED:
+                    FnTrace.write("FILE_LOADED")
                     DispatchQueue.main.async { [weak self] in
                         guard let self else { return }
                         self.duration = self.doubleProp("duration")
@@ -352,7 +458,8 @@ final class MPVEngine {
                 case MPV_EVENT_PROPERTY_CHANGE:
                     guard let data = ev.pointee.data else { break }
                     let prop = data.assumingMemoryBound(to: mpv_event_property.self).pointee
-                    let name = String(cString: prop.name)
+                    guard let nm = prop.name else { break }
+                    let name = String(cString: nm)
                     switch name {
                     case "time-pos":
                         let v = prop.data.map { $0.assumingMemoryBound(to: Double.self).pointee } ?? 0
@@ -383,7 +490,10 @@ final class MPVEngine {
                             let cstr = p.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee
                             if let c = cstr { s = String(cString: c) }
                         }
-                        self.hwdecActive = s
+                        if self.hwdecActive != s {
+                            self.hwdecActive = s
+                            FnTrace.write("hwdec-current=\(s)")
+                        }
                     case "track-list/count":
                         DispatchQueue.main.async { self.onTracksChanged?() }
                     default:
@@ -398,6 +508,7 @@ final class MPVEngine {
                     }
 
                 case MPV_EVENT_SHUTDOWN:
+                    FnTrace.write("EVENT_SHUTDOWN")
                     self.dead = true
                     return
 

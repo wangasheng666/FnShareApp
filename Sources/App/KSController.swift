@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 import MobileVLCKit
 import QuartzCore
+import Metal
 import AVFoundation
 
 // MARK: - 画面宿主
@@ -455,7 +456,8 @@ final class KSController: NSObject, ObservableObject {
         if backend == .mpv {
             // mpv 只认 CAMetalLayer：自己建一层铺满，绝不和 VLC 的 drawable 混在一起
             if mpvLayer == nil || mpvLayer?.superlayer == nil {
-                let l = CAMetalLayer()
+                let l = MPVMetalLayer()
+                l.device = MTLCreateSystemDefaultDevice()
                 l.frame = view.bounds
                 l.contentsScale = UIScreen.main.nativeScale
                 l.framebufferOnly = true
@@ -564,6 +566,8 @@ final class KSController: NSObject, ObservableObject {
     /// mpv 的进度回调：节流到 5Hz，只更新界面状态，不重开任何东西
     private func mpvTick() {
         guard let m = mpv, backend == .mpv else { return }
+        // 画面层尺寸跟着宿主视图走（横竖屏 / 分屏切换后 mpv 需要新的 drawableSize）
+        if let host { m.resize(to: host.bounds) }
         let now = CACurrentMediaTime()
         if now - mpvLastPush < 0.2 { return }
         mpvLastPush = now
