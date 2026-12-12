@@ -2097,7 +2097,7 @@ struct PlayerView: View {
                            size: item.size,
                            hardware: hardDecode)
         FnPlayLog.shared.add("打开 mpv \(hardDecode ? "硬解" : "软解") @ \(String(format: "%.1f", resume))s：\(url.absoluteString)")
-        FnTrace.write("PLAY 请求 \(hardDecode ? "硬解" : "软解") @\(String(format: "%.0f", resume))s \(item.path.lastPathComponent)")
+        FnTrace.write("PLAY 请求 \(hardDecode ? "硬解" : "软解") @\(String(format: "%.0f", resume))s \((item.path as NSString).lastPathComponent)")
         probeDecodeInfo(item: item)
         // 兜底：8 秒还没出画面就当这条路走不通，退回原来的 VLC 直连，别让用户对着黑屏等
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [self] in
