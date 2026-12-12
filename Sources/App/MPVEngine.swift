@@ -94,7 +94,7 @@ final class MPVEngine {
         setOpt("user-agent", "FnShare/1.0")
 
         // wid 必须是 Int64 的 layer 指针
-        var wid = Int64(bitPattern: UInt(bitPattern: Unmanaged.passUnretained(l).toOpaque()))
+        var wid = Int64(bitPattern: UInt64(UInt(bitPattern: Unmanaged.passUnretained(l).toOpaque())))
         check(mpv_set_option(h, "wid", MPV_FORMAT_INT64, &wid))
 
         check(mpv_initialize(h))
@@ -129,7 +129,7 @@ final class MPVEngine {
 
     private func pushWid() {
         guard let h = handle, let l = layer else { return }
-        var wid = Int64(bitPattern: UInt(bitPattern: Unmanaged.passUnretained(l).toOpaque()))
+        var wid = Int64(bitPattern: UInt64(UInt(bitPattern: Unmanaged.passUnretained(l).toOpaque())))
         check(mpv_set_option(h, "wid", MPV_FORMAT_INT64, &wid))
     }
 

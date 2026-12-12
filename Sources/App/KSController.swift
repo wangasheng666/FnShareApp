@@ -532,7 +532,7 @@ final class KSController: NSObject, ObservableObject {
         }
         e.onLoaded = { [weak self] in
             guard let self else { return }
-            self.stateText = self.paused ? "已暂停" : "播放中"
+            self.stateText = "播放中"
         }
         e.onFailed = { [weak self] msg in
             guard let self else { return }
