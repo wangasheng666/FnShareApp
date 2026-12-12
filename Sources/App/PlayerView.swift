@@ -1743,6 +1743,12 @@ struct PlayerView: View {
         if hlsQ >= 0 {
             // 转码档：先问服务端要时长和音轨，再从 resume 那一秒起边转边播
             startHLS(item: item, resume: resume, token: tok)
+        } else if MPVPlan.current == .disabled {
+            // mpv 在这台机器上试过所有档位都起不来（诊断页可重置）：直接走原来的 VLC 直连，
+            // 保证 App 至少能正常看片，不会一点视频就没
+            model.toast("mpv 内核不可用，已切回 VLC")
+            FnTrace.write("mpv 已停用，走 VLC")
+            openViaSMB(item: item, resume: resume, reason: "mpv 不可用", token: tok)
         } else {
             // 原画：libmpv 单内核。硬解/软解只是同一个引擎里换解码器，
             // 全音轨、内嵌字幕、音画同步都在，不存在两个播放器抢画面

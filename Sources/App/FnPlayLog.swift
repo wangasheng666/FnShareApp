@@ -97,6 +97,7 @@ struct FnDiagView: View {
     @State private var scene = ""
     @State private var trace = ""
     @State private var crash = ""
+    @State private var planName = ""
     @State private var copied = false
 
     private static func newestFirst(_ s: String, max: Int = 200) -> String {
@@ -109,6 +110,7 @@ struct FnDiagView: View {
         scene = FnTrace.lastPlayScene()
         trace = Self.newestFirst(FnTrace.text())
         crash = Self.newestFirst(FnLog.shared.tail(FnLog.shared.crashFile, lines: 80).joined(separator: "\n"))
+        planName = MPVPlan.current.name
     }
 
     private func allText() -> String {
@@ -122,6 +124,21 @@ struct FnDiagView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 10) {
+                        Text("当前 mpv 方案：\(planName)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(FnColor.ink)
+                        Spacer()
+                        Button("重置为 Metal 档") {
+                            MPVPlan.reset()
+                            reload()
+                        }
+                        .font(.system(size: 11))
+                        .foregroundStyle(FnColor.blue)
+                    }
+                    .padding(10)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
                     block("上次播放现场（闪退时最关键的一行）",
                           scene.isEmpty ? "（本轮还没播过视频）" : scene,
                           color: FnColor.orange)

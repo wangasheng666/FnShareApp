@@ -84,6 +84,15 @@ enum FnTrace {
                 write("上次播放现场: " + last.replacingOccurrences(of: "\n", with: " | "))
             }
         }
+        // 上次是在 mpv_initialize 之前就没了的 → 这个 VO 方案在这台机器上跑不起来，降一档
+        let stg = lastStage()
+        write("上次卡在阶段: " + (stg.isEmpty ? "（无）" : stg))
+        write("当前 mpv 方案: " + MPVPlan.current.name)
+        if stg.hasPrefix("before_init") {
+            MPVPlan.advance()
+        }
+        // 同一轮只降一次：把阶段标记清成 boot，避免反复强杀 App 时一路降到停用
+        try? "boot".write(to: stageURL, atomically: true, encoding: .utf8)
         // 本次会话锁
         try? ("启动于 " + stamp.string(from: Date())).write(to: lockURL, atomically: true, encoding: .utf8)
         // 上一轮的播放现场留着给诊断页展示（本轮开始播放后会被覆盖）
@@ -109,6 +118,57 @@ enum FnTrace {
     /// 上次播放现场（诊断页展示用）
     static func lastPlayScene() -> String {
         (try? String(contentsOf: playURL, encoding: .utf8)) ?? ""
+    }
+
+    /// 阶段标记：每次写 mpv 初始化前后各打一次，崩在哪一步一眼就能看出
+    static var stageURL: URL { doc.appendingPathComponent("fn_mpv_stage.txt") }
+
+    static func stage(_ s: String) {
+        file("STAGE " + s)
+        try? s.write(to: stageURL, atomically: true, encoding: .utf8)
+    }
+
+    static func lastStage() -> String {
+        (try? String(contentsOf: stageURL, encoding: .utf8)) ?? ""
+    }
+}
+
+/// mpv 输出方案的试验阶梯（0 → 3，越往后越保守）
+enum MPVPlan: Int, CaseIterable {
+    case metalHW = 0    // 目标形态：gpu-next + Vulkan(MoltenVK) + VideoToolbox
+    case metalSW        // 同上，纯软解
+    case nullVo         // 不输出画面，验证解码/SMB/音轨字幕主干
+    case disabled       // mpv 整体停用，退回原来的 VLC 路径
+
+    private static let key = "fn_mpv_plan"
+
+    static var current: MPVPlan {
+        get { MPVPlan(rawValue: UserDefaults.standard.integer(forKey: key)) ?? .metalHW }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
+    }
+
+    var name: String {
+        switch self {
+        case .metalHW: return "0 Metal硬解"
+        case .metalSW:  return "1 Metal软解"
+        case .nullVo:   return "2 无画面(vo=null)"
+        case .disabled: return "3 停用mpv"
+        }
+    }
+
+    /// 上一次初始化直接把进程带走了 → 自动降一档
+    static func advance() {
+        let cur = current
+        guard let next = MPVPlan(rawValue: min(cur.rawValue + 1, MPVPlan.disabled.rawValue)) else { return }
+        if next != cur {
+            current = next
+            FnTrace.write("⚠️ 上次挂在 mpv initialize，自动降档 -> \(next.name)")
+        }
+    }
+
+    static func reset() {
+        current = .metalHW
+        FnTrace.write("手动重置 mpv 档位 -> \(MPVPlan.metalHW.name)")
     }
 }
 
@@ -203,12 +263,26 @@ final class MPVEngine {
         let st = mpv_set_option(h, "wid", MPV_FORMAT_INT64, &wid)
         FnTrace.write("set wid=\(wid) -> \(st)")
 
+        // —— 输出方案按「试验档」走：Metal/Vulkan 这条路 MPVKit 自己都标注是非官方支持，
+        //    所以做成阶梯，崩一次自动降一档，直到能跑或整体退回 VLC ——
+        let plan = MPVPlan.current
+        FnTrace.write("VO 方案 = \(plan.name)")
         setOpt("subs-match-os-language", "yes")
         setOpt("subs-fallback", "yes")
-        setOpt("vo", "gpu-next")
-        setOpt("gpu-api", "vulkan")
-        setOpt("gpu-context", "moltenvk")
-        setOpt("hwdec", hardware ? "videotoolbox" : "no")
+        switch plan {
+        case .metalHW, .metalSW:
+            setOpt("vo", "gpu-next")
+            setOpt("gpu-api", "vulkan")
+            setOpt("gpu-context", "moltenvk")
+            setOpt("hwdec", (plan == .metalHW && hardware) ? "videotoolbox" : "no")
+        case .nullVo:
+            // 只验证「解码 + 读 SMB + 音轨/字幕」这条主干，不碰任何图形输出
+            setOpt("vo", "null")
+            setOpt("hwdec", hardware ? "videotoolbox" : "no")
+        case .disabled:
+            setOpt("vo", "null")
+            setOpt("hwdec", "no")
+        }
         setOpt("video-rotate", "no")
 
         // 播放体验相关（都是运行期也能改的软选项）
@@ -224,8 +298,10 @@ final class MPVEngine {
         setOpt("audio-display", "no")
 
         FnTrace.write("options 全部设完，准备 initialize")
+        FnTrace.stage("before_init plan=\(plan.rawValue)")
 
         let ir = mpv_initialize(h)
+        FnTrace.stage("after_init \(ir)")
         FnTrace.write("mpv_initialize -> \(ir) \(String(cString: mpv_error_string(ir)))")
 
         guard ir >= 0 else {
