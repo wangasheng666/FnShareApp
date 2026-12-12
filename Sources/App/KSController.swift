@@ -62,6 +62,16 @@ final class KSController: NSObject, ObservableObject {
     private var seekGuardUntil: CFTimeInterval = 0
     private var seekTargetPos: Double = 0
 
+    /// 切档 / 续播用的「绝对秒」定位：片源还没就绪时先记下来，每 0.6 秒重试，直到真的落位
+    private var pendingSeekSeconds: Double = 0
+    private var pendingSeekTries: Int = 0
+    /// 上一次「位置真的往前走」的时刻：VLC 在 SMB 上会反复报 buffering，用它压住状态文字
+    private var lastAdvanceAt: CFTimeInterval = 0
+    /// 转码档时间轴的显示偏移（正常等于从哪一秒起转；发现 AVPlayer 自带绝对时间戳时清 0，避免加两次）
+    private var hlsTimeOffset: Double = 0
+    private var hlsOpenAt: CFTimeInterval = 0
+    private var hlsOffsetChecked = false
+
     /// 跳转保护期内、且新进度明显落后于目标时，不采纳这个进度（防止进度条被打回 0）
     private func shouldSkipPosition(_ p: Double) -> Bool {
         guard CACurrentMediaTime() < seekGuardUntil else { return false }
@@ -136,18 +146,18 @@ final class KSController: NSObject, ObservableObject {
         logTicker = t
     }
 
+    /// 已缓存位置，统一返回 0~1 的比例（和 buffered / 时间条同一套单位，
+    /// 以前这里一会儿是秒、一会儿是比例，日志读起来完全对不上）
     private func bufferedValue() -> Double {
-        if hlsMode { return hlsTotalSeconds > 0 ? Double(player.position) / 1000.0 : 0 }
-        // 原画走 VLC 直连：avItem 是上一次转码留下的空壳，读它只会永远得 0；
-        // 真正的「已缓存」看 SMB 字节缓存现在覆盖到第几秒
-        if backend == .vlc {
-            if let hi = cachedRanges.map({ $0.upperBound }).max(), hi > 0 { return hi }
-            return Double(player.position) / 1000.0
+        if hlsMode { return min(1, max(0, buffered)) }
+        if let hi = cachedRanges.map({ $0.upperBound }).max(), hi > 0 { return min(1, max(0, hi)) }
+        if backend == .av, let item = avItem, let v = item.loadedTimeRanges.first?.timeRangeValue {
+            let total = durationSeconds()
+            guard total > 0 else { return 0 }
+            // 自建 loader 会报成整片，最多认 2 分钟
+            return min(1, max(0, min(v.start.seconds + v.duration.seconds, 120) / total))
         }
-        if let item = avItem, let v = item.loadedTimeRanges.first?.timeRangeValue {
-            return v.start.seconds + v.duration.seconds
-        }
-        return Double(player.position) / 1000.0
+        return min(1, max(0, position))
     }
 
     func stopCacheTicker() {
@@ -316,6 +326,11 @@ final class KSController: NSObject, ObservableObject {
         // 再排队 0.15 秒只会多黑一段，所以那边把 bypassMergeOnce 置 true 直接开
         let now = CACurrentMediaTime()
         let gap = now - lastStartAt
+        // 新片源：作废上一条没落地的续播定位，状态栏的「前进时钟」也重新起算
+        pendingSeekSeconds = 0
+        pendingSeekTries = 0
+        lastAdvanceAt = now
+        lastBufferingSince = 0
         if !bypassMergeOnce && gap < 0.15 {
             pendingStart = (media, size, autoplay)
             if !pendingStartScheduled {
@@ -544,6 +559,50 @@ final class KSController: NSObject, ObservableObject {
         }
     }
 
+    /// 切档 / 续播专用：按绝对秒数定位，VLC 和 AVPlayer 都适用。
+    /// 和上面那个 seek(_:) 的「0~1 比例」接口区分开——秒值直接塞给比例接口会被夹成 1（跳片尾）。
+    /// 片源刚建好时通常还不能定位（时长是 NaN、VLC 还没 demux），先记下来每 0.6 秒重试，直到真落位
+    func seekToSeconds(_ seconds: Double) {
+        guard seconds > 0.5 else { return }
+        if hlsMode { seek(seconds: seconds); return }
+        pendingSeekSeconds = seconds
+        pendingSeekTries = 0
+        seekGuardUntil = CACurrentMediaTime() + 4.0
+        let total = durationSeconds()
+        if total > 0 { seekTargetPos = min(1, seconds / total) }
+        applyPendingSeek()
+    }
+
+    private func applyPendingSeek() {
+        let s = pendingSeekSeconds
+        guard s > 0 else { return }
+        if backend == .av {
+            guard let p = avPlayer else { retryPendingSeek(); return }
+            p.seek(to: CMTime(seconds: s, preferredTimescale: 1000),
+                   toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                self?.avPlayer?.play()
+            }
+        } else {
+            guard player.media != nil else { retryPendingSeek(); return }
+            player.time = VLCTime(int: Int32(s * 1000))
+            if !player.isPlaying { player.play() }
+        }
+        retryPendingSeek()
+    }
+
+    private func retryPendingSeek() {
+        guard pendingSeekTries < 8 else { pendingSeekSeconds = 0; return }
+        pendingSeekTries += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, self.pendingSeekSeconds > 0 else { return }
+            if abs(self.timeSeconds() - self.pendingSeekSeconds) <= 3 {
+                self.pendingSeekSeconds = 0
+                return
+            }
+            self.applyPendingSeek()
+        }
+    }
+
     /// 拖动过程中的跟手预览：同样按绝对秒数下跳，松手再用 seek(seconds:) 精确定
     func previewSeek(seconds: Double) {
         // 转码档拖动只改界面，松手才重开会话
@@ -567,7 +626,8 @@ final class KSController: NSObject, ObservableObject {
     func timeSeconds() -> Double {
         if backend == .av {
             let raw = avPlayer?.currentTime().seconds ?? 0
-            return hlsMode ? hlsBaseSeconds + max(0, raw) : raw
+            if !hlsMode { return max(0, raw) }
+            return max(0, hlsTimeOffset + max(0, raw))
         }
         return Double(player.time.intValue) / 1000.0
     }
@@ -764,6 +824,9 @@ final class KSController: NSObject, ObservableObject {
         teardownAV()
         avFallbackFired = false
         expectedBytes = size
+        // 换了片源，上一条没落地的续播定位一律作废，否则会把新片跳到旧位置
+        pendingSeekSeconds = 0
+        pendingSeekTries = 0
         position = 0
         buffered = 0
         duration = 0
@@ -790,6 +853,9 @@ final class KSController: NSObject, ObservableObject {
         hlsMode = true
         hlsTotalSeconds = max(0, totalSeconds)
         hlsBaseSeconds = max(0, baseSeconds)
+        hlsTimeOffset = hlsBaseSeconds
+        hlsOpenAt = CACurrentMediaTime()
+        hlsOffsetChecked = false
         // 转码档往前多缓一点：浅灰才拉得长，拖进去也真能秒跳
         forwardBufferSeconds = 30
         teardownAV()
@@ -808,6 +874,8 @@ final class KSController: NSObject, ObservableObject {
         hlsMode = false
         hlsBaseSeconds = 0
         hlsTotalSeconds = 0
+        hlsTimeOffset = 0
+        hlsOffsetChecked = false
         hlsSeekHandler = nil
         forwardBufferSeconds = 20
     }
@@ -850,6 +918,11 @@ final class KSController: NSObject, ObservableObject {
         // 旧层/旧 loader 已由调用方 openWithAV / openSMBAV 在造新 asset 之前拆干净。
         avFallbackFired = false
         expectedBytes = size
+        // 换了片源，上一条没落地的续播定位一律作废
+        pendingSeekSeconds = 0
+        pendingSeekTries = 0
+        lastAdvanceAt = CACurrentMediaTime()
+        lastBufferingSince = 0
         // 转码档是从 ss 那一秒起的新会话：进度条一开始就要落在目标位置上，
         // 不能先清 0 再等观察者拉回来，否则用户看到「拖到一半又跳回片头」
         if hlsMode, hlsTotalSeconds > 0 {
@@ -914,8 +987,18 @@ final class KSController: NSObject, ObservableObject {
             guard let self else { return }
             let raw = t.seconds
             guard raw.isFinite else { return }
-            // 转码档的会话是从 ss 那一秒起转的：AVPlayer 从 0 走，界面要加上这段偏移
-            let offset = self.hlsMode ? self.hlsBaseSeconds : 0
+            // 转码档的会话是从 ss 那一秒起转的：AVPlayer 从 0 走，界面要加上这段偏移。
+            // 但有的 HLS 时间轴本身就从 ss 开始（分片自带原始时间戳），那就不能再加一遍，
+            // 否则起播位置会凭空多出几秒（日志里 3.7s 起播显示成 10.3s 就是这个）。
+            // 判断办法：raw 走得比墙上时钟还快，说明它已经是绝对时间了，把显示偏移清 0。
+            if self.hlsMode, !self.hlsOffsetChecked, raw > 0.3, self.hlsBaseSeconds > 1 {
+                self.hlsOffsetChecked = true
+                let elapsed = CACurrentMediaTime() - self.hlsOpenAt
+                if raw > elapsed + 2 {
+                    self.hlsTimeOffset = 0
+                }
+            }
+            let offset = self.hlsMode ? self.hlsTimeOffset : 0
             let secs = offset + max(0, raw)
             let total: Double
             if self.hlsMode {
@@ -934,11 +1017,26 @@ final class KSController: NSObject, ObservableObject {
             if self.currentText != c { self.currentText = c }
             let tt = self.fmt(total)
             if self.totalText != tt { self.totalText = tt }
-            var endRaw = max(0, raw)
-            if let r = self.avItem?.loadedTimeRanges.last?.timeRangeValue {
-                endRaw = max(endRaw, r.start.seconds + r.duration.seconds)
+            // 「缓冲到第几秒」：三条路各信各的数据源，别再把整片算成已缓冲
+            let end: Double
+            if self.hlsMode {
+                var endRaw = max(0, raw)
+                if let r = self.avItem?.loadedTimeRanges.last?.timeRangeValue {
+                    endRaw = max(endRaw, r.start.seconds + r.duration.seconds)
+                }
+                end = offset + endRaw
+            } else if total > 0, let hi = self.cachedRanges.map({ $0.upperBound }).max(), hi > 0 {
+                // 原画硬解走的是自建 SMB loader：它会把「请求到片尾」报成整片已缓冲，
+                // loadedTimeRanges 不可信，改看手机字节缓存真正覆盖到哪（比例 → 秒）
+                end = hi * total
+            } else {
+                // 没有字节缓存可参考（内置读取兜底）时，最多认当前点往后 2 分钟
+                var endRaw = max(0, raw)
+                if let r = self.avItem?.loadedTimeRanges.last?.timeRangeValue {
+                    endRaw = max(endRaw, r.start.seconds + r.duration.seconds)
+                }
+                end = max(0, raw) + min(max(0, endRaw - max(0, raw)), 120)
             }
-            let end = offset + endRaw
             let b = total > 0 ? min(1, max(0, end / total)) : 0
             // 转码档：浅灰只增不减（新会话刚起时 loadedTimeRanges 还是空的，否则会先掉成 0 再长回来，
             // 看着就像「拖一下浅灰就没了」）。原画档照旧按系统缓冲实时变化，往回跳时能真缩回去。
@@ -1084,10 +1182,17 @@ extension KSController: VLCMediaPlayerDelegate {
             case .opening:
                 self.stateText = "正在打开"
             case .buffering:
-                self.stateText = "缓冲中"
-                if self.lastBufferingSince == 0 {
-                    self.lastBufferingSince = CACurrentMediaTime()
-                    self.scheduleKick()
+                // VLC 在 SMB 直读上会每隔一秒就报一次 buffering，但画面其实一直在走。
+                // 只要位置最近 2 秒还在前进，就当「播放中」，别让状态栏永远停在缓冲中
+                if CACurrentMediaTime() - self.lastAdvanceAt < 2.0 {
+                    self.stateText = "播放中"
+                    self.isPlaying = true
+                } else {
+                    self.stateText = "缓冲中"
+                    if self.lastBufferingSince == 0 {
+                        self.lastBufferingSince = CACurrentMediaTime()
+                        self.scheduleKick()
+                    }
                 }
             case .playing:
                 self.stateText = "播放中"
@@ -1179,7 +1284,11 @@ extension KSController: VLCMediaPlayerDelegate {
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if !self.isUserSeeking, !self.shouldSkipPosition(pos), abs(pos - self.position) > 0.0005 { self.position = pos }
+            if !self.isUserSeeking, !self.shouldSkipPosition(pos), abs(pos - self.position) > 0.0005 {
+                // 位置往前走就记一下时刻：状态栏靠它判断「是真在播」还是「真卡住」
+                if pos > self.position + 0.02 { self.lastAdvanceAt = now }
+                self.position = pos
+            }
             let c = self.fmt(cur)
             if self.currentText != c { self.currentText = c }
             let t = self.fmt(len)

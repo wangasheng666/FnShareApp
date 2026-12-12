@@ -12,6 +12,7 @@ final class FnHlsCache {
     private var quality: Int = 0
     private var audio: Int = 0
     private var snap: [ClosedRange<Double>] = []
+    private var totalSeconds: Double = 0
     private var timer: DispatchSourceTimer?
     private var busy = false
 
@@ -27,12 +28,14 @@ final class FnHlsCache {
     }
 
     /// 开始盯这条片的转码缓存（换档 / 换音轨都会重新绑）
-    func track(host: String, id: Int, quality: Int, audio: Int) {
+    /// total 是整片时长：NAS 返回的是绝对秒区间，必须换算成 0~1 比例才能画到时间条上
+    func track(host: String, id: Int, quality: Int, audio: Int, total: Double) {
         q.sync {
             self.host = host
             self.id = id
             self.quality = quality
             self.audio = audio
+            self.totalSeconds = max(0, total)
             self.snap = []
             self.bound = true
         }
@@ -63,7 +66,17 @@ final class FnHlsCache {
             self.q.async {
                 self.busy = false
                 guard self.host == h, self.id == i, self.quality == qua, self.audio == a else { return }
-                if let r, r != self.snap { self.snap = r }
+                // 服务端给的是绝对秒（如 [0,2960]…[5538,7503]），换算成 0~1 比例并夹好，
+                // 之前直接把秒数当比例画，浅灰会一条条甩到时间条外面去
+                if let r {
+                    let t = max(0, self.totalSeconds)
+                    let conv: [ClosedRange<Double>] = t > 0 ? r.compactMap { range -> ClosedRange<Double>? in
+                        let lo = min(1, max(0, range.lowerBound / t))
+                        let hi = min(1, max(lo, range.upperBound / t))
+                        return hi > lo ? lo...hi : nil
+                    } : []
+                    if conv != self.snap { self.snap = conv }
+                }
             }
         }
     }

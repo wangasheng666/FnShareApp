@@ -857,10 +857,13 @@ struct PlayerView: View {
                         .frame(width: max(0, w * controller.buffered), height: 3)
                 } else {
                     ForEach(Array(controller.cachedRanges.enumerated()), id: \.offset) { item in
+                        // 区间统一夹在 0~1 里再换算成宽度：脏数据也不会画到轨道外面
+                        let lo = min(1, max(0, item.element.lowerBound))
+                        let hi = min(1, max(lo, item.element.upperBound))
                         Rectangle().fill(Color.white.opacity(0.5))
-                            .frame(width: max(1, w * (item.element.upperBound - item.element.lowerBound)),
+                            .frame(width: max(1, w * (hi - lo)),
                                    height: 3)
-                            .offset(x: w * item.element.lowerBound)
+                            .offset(x: w * lo)
                     }
                 }
                 Capsule().fill(FnColor.blue)
@@ -871,6 +874,8 @@ struct PlayerView: View {
                     .offset(x: max(0, min(w - 14, x - 7)))
             }
             .frame(height: 16)
+            // 兜底：以后不管从哪来什么数据，超出轨道的一律裁掉
+            .clipped()
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -1840,7 +1845,7 @@ struct PlayerView: View {
         FnPlayLog.shared.add("转码档打开 q=\(q) a=\(hlsAudioIdx) @\(String(format: "%.1f", at))s")
         // 浅灰＝NAS 1T 盘上已经转好的时间段（只增不减，重开会话不丢）
                 let total = info.durationSeconds
-                FnHlsCache.shared.track(host: host, id: info.id, quality: q, audio: audio)
+                FnHlsCache.shared.track(host: host, id: info.id, quality: q, audio: audio, total: total)
                 hlsClearHost = host
                 hlsClearID = info.id
                 controller.cacheRangesProvider = { FnHlsCache.shared.snapshot }
@@ -1993,10 +1998,16 @@ struct PlayerView: View {
             FnLocalProxy.shared.note("系统播放器直连（硬解）")
             controller.openHTTP(play, token: ok.token, size: ok.size)
             if resume > 0 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { controller.seek(resume) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { controller.seekToSeconds(resume) }
             }
         }
     }
+
+    /// 系统播放器连「解复用」都做不到的容器：点硬解只会黑屏等看门狗，直接秒退软解
+    private static let avUnsupportedExts: Set<String> = [
+        "mkv", "avi", "rmvb", "rm", "flv", "wmv", "ts", "m2ts", "mts",
+        "vob", "mpg", "mpeg", "iso", "ogv", "webm"
+    ]
 
     /// SMB 直读 + 系统播放器（AVPlayer）硬解：不走 HTTP、不依赖飞牛影视
     private func openViaSMBHard(item: FileItem, resume: Double, token: Int? = nil) {
@@ -2005,6 +2016,12 @@ struct PlayerView: View {
         // 这集已经验证过“系统播放器读不出音轨”，直接软解，不要再来一次无声播放
         if controller.needsSoftDecode(path: item.path) {
             openViaSMB(item: item, resume: resume, reason: "该片音轨系统播放器读不到，固定软解", token: tok)
+            return
+        }
+        // MKV / AVI / TS 这些容器 AVPlayer 根本不认：以前要黑屏等 3 秒看门狗才回落，这里直接判掉
+        let ext = (item.path as NSString).pathExtension.lowercased()
+        if Self.avUnsupportedExts.contains(ext) {
+            openViaSMB(item: item, resume: resume, reason: "\(ext.uppercased()) 容器系统播放器打不开", token: tok)
             return
         }
         fnFallbackTag = "共享 · 硬解"
@@ -2029,7 +2046,7 @@ struct PlayerView: View {
         if resume > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                 guard controller.openToken == tok else { return }
-                controller.seek(resume)
+                controller.seekToSeconds(resume)
             }
         }
         // 和 VLC 一样按「真实编码」判断，不看后缀：读文件头拿到 codec/位深/色度，
@@ -2110,7 +2127,7 @@ struct PlayerView: View {
         if resume > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                 guard controller.openToken == tok else { return }
-                controller.seek(resume)
+                controller.seekToSeconds(resume)
             }
         }
         if let r = reason { model.toast("\(r)，已退回共享直连") }
@@ -2134,7 +2151,7 @@ struct PlayerView: View {
         if resume > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                 guard controller.openToken == token else { return }
-                controller.seek(resume)
+                controller.seekToSeconds(resume)
             }
         }
     }
