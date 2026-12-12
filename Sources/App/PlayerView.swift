@@ -104,9 +104,13 @@ struct PlayerView: View {
     @State private var subEncoding = "自动"
     /// 硬件解码开关（个别片源硬解会画面定格，关掉改软解）
     @State private var hwDecode = true
-    /// 原画档解码方式：true=系统硬解（AVPlayer，快、省电），false=VLC 软解（全音轨/内嵌字幕）
-    /// 存进 UserDefaults，下次进来还是上次选的那个；两个模式互斥，切哪个就关掉另一个
-    @AppStorage("fn_hard_decode") private var hardDecode = false
+    /// 原画档解码方式：true=VLC 硬解（VideoToolbox），false=VLC 软解
+    /// 两者是同一套 VLC 内核，只差 :avcodec-hw 参数（any / none），
+    /// 所以全音轨、内嵌字幕、音画同步在两种模式下都一样在
+    /// 存进 UserDefaults，下次进来还是上次选的那个
+    @AppStorage("fn_hard_decode") private var hardDecode = true
+    /// 由「硬解/软解」按钮同步设置面板开关时置位，避免 onChange 又触发一次重开
+    @State private var suppressHwOnChange = false
     /// 走飞牛影视 HTTP 直出（局域网可用时更稳，MKV/H.265/多音轨都交给同一套解析）
     @State private var useFnPlay = true
     /// 当前片子的飞牛影视音轨（用于把「音轨 1/2」换成真实语言）
@@ -416,6 +420,8 @@ struct PlayerView: View {
             }
         }
         .onChange(of: hwDecode) { _, v in
+            // 由「硬解/软解」按钮同步过来时，重开已经由那个按钮做了，这里只吞掉
+            if suppressHwOnChange { suppressHwOnChange = false; return }
             controller.hwDecode = v
             reopenCurrent()
             model.toast(v ? "已改用硬件解码" : "已改用软件解码")
@@ -1273,14 +1279,13 @@ struct PlayerView: View {
         controller.errorText = nil
         FnPlayLog.shared.add(String(format: "手动切换解码 -> %@ @%.1fs",
                                     hard ? "硬解" : "软解", sec))
-        model.toast(hard ? "已切换到硬解（系统播放器）"
+        model.toast(hard ? "已切换到硬解（VLC · VideoToolbox）"
                          : "已切换到软解（VLC · 全部音轨/内嵌字幕）")
-        // 单内核（mpv）下不用重开文件：直接换解码器，位置、音轨、字幕全保留
-        if controller.backend == .mpv {
-            controller.setMPVHardware(hard)
-            return
-        }
-        // 两路播放器互斥：play() 里 openSMBAV / open 都会先停掉原来那个
+        // 同一套 VLC 内核：只改 avcodec-hw 后从当前位置重开，音轨/字幕随片源重新认一遍
+        controller.hwDecode = hard
+        // 设置面板里那个「硬件解码」开关跟这里是一件事，同步过去但不要再触发一次重开
+        suppressHwOnChange = true
+        hwDecode = hard
         play(at: index, resume: sec)
     }
 
@@ -1743,16 +1748,11 @@ struct PlayerView: View {
         if hlsQ >= 0 {
             // 转码档：先问服务端要时长和音轨，再从 resume 那一秒起边转边播
             startHLS(item: item, resume: resume, token: tok)
-        } else if MPVPlan.current == .disabled {
-            // mpv 在这台机器上试过所有档位都起不来（诊断页可重置）：直接走原来的 VLC 直连，
-            // 保证 App 至少能正常看片，不会一点视频就没
-            model.toast("mpv 内核不可用，已切回 VLC")
-            FnTrace.write("mpv 已停用，走 VLC")
-            openViaSMB(item: item, resume: resume, reason: "mpv 不可用", token: tok)
         } else {
-            // 原画：libmpv 单内核。硬解/软解只是同一个引擎里换解码器，
-            // 全音轨、内嵌字幕、音画同步都在，不存在两个播放器抢画面
-            openViaMPV(item: item, resume: resume, token: tok)
+            // 原画：VLC 单内核。硬解 / 软解都是同一个 VLC 引擎，
+            // 只差 media 上的一个 :avcodec-hw 参数（any / none），
+            // 全部音轨和内嵌字幕本来就在这一套里，不存在两个播放器抢画面
+            openViaSMB(item: item, resume: resume, reason: nil, token: tok)
         }
         controller.setRate(rate)
         loadSubtitle(for: item)
@@ -2120,9 +2120,9 @@ struct PlayerView: View {
     /// 和 VLC app 内部做法一致。旧版「密码拼进网址」的写法已删除。
     private func openViaSMB(item: FileItem, resume: Double, reason: String?, token: Int? = nil,
                             useCache: Bool = true) {
-        // 只要走到这条路上，说明当前就是软解：把按钮状态同步成「软解」，
-        // 硬解失败自动落下来的时候用户看到的也是软解高亮，不会两边都亮
-        hardDecode = false
+        // 单内核：硬解/软解的区别只有 avcodec-hw 这一个参数，
+        // 先把控制器上的开关对齐按钮状态，applyCommon 建 media 时才会用对值
+        controller.hwDecode = hardDecode
         let pwd = model.password(for: server)
         if useCache {
             // 原画档「缓存到手机」：后台按字节把整片顺序读到手机，浅灰＝已经落在手机的区间。
@@ -2138,7 +2138,7 @@ struct PlayerView: View {
         let urls = FnUtils.smbURLCandidates(server: server, path: item.path, password: pwd,
                                             includeCredentials: false)
         guard !urls.isEmpty else { return }
-        fnFallbackTag = "共享 · VLC 软解"
+        fnFallbackTag = hardDecode ? "共享 · VLC 硬解" : "共享 · VLC 软解"
         fallbackWhy = reason ?? ""
         controller.cacheFraction = nil
         if !useCache { controller.cacheRangesProvider = nil }
