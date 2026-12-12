@@ -31,12 +31,14 @@ final class FnHlsCache {
     /// total 是整片时长：NAS 返回的是绝对秒区间，必须换算成 0~1 比例才能画到时间条上
     func track(host: String, id: Int, quality: Int, audio: Int, total: Double) {
         q.sync {
+            // 同一部片换音轨 / 换起点重开会话：浅灰先留着，等新数据回来再覆盖，
+            // 否则每切一次档灰条都会瞬间掉没，看着像「缓存被清了」
+            if self.id != id { self.snap = [] }
             self.host = host
             self.id = id
             self.quality = quality
             self.audio = audio
             self.totalSeconds = max(0, total)
-            self.snap = []
             self.bound = true
         }
         startTimer()

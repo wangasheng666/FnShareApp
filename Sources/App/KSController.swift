@@ -67,10 +67,18 @@ final class KSController: NSObject, ObservableObject {
     private var pendingSeekTries: Int = 0
     /// 上一次「位置真的往前走」的时刻：VLC 在 SMB 上会反复报 buffering，用它压住状态文字
     private var lastAdvanceAt: CFTimeInterval = 0
-    /// 转码档时间轴的显示偏移（正常等于从哪一秒起转；发现 AVPlayer 自带绝对时间戳时清 0，避免加两次）
-    private var hlsTimeOffset: Double = 0
-    private var hlsOpenAt: CFTimeInterval = 0
-    private var hlsOffsetChecked = false
+    /// 转码档位置：不信播放器时间轴的绝对值（分片自带的时间戳可能从任意位置起算），
+    /// 改用「第一次读到的播放器时间」当基准，只取它走了多少秒，再叠回请求的起播秒
+    private var hlsAnchorSeconds: Double = 0
+    private var hlsRawBase: Double?
+    /// 最近一次播放器原始时间（只做日志，出问题时能对得上）
+    private var lastRawSeconds: Double = 0
+    /// 转码档卡死探测：位置多久没动、是否已经触发过一次重连
+    private var hlsStallRaw: Double = 0
+    private var hlsStallSince: CFTimeInterval = 0
+    private var hlsStallHandled = false
+    /// 硬解首帧不做读速计算（第一次 tick 的缓冲增量一定是旧缓存，会算出几百 MB/s）
+    private var avBufInitDone = false
 
     /// 跳转保护期内、且新进度明显落后于目标时，不采纳这个进度（防止进度条被打回 0）
     private func shouldSkipPosition(_ p: Double) -> Bool {
@@ -136,8 +144,8 @@ final class KSController: NSObject, ObservableObject {
             let cur = self.timeSeconds()
             let total = self.durationSeconds()
             let buffered = self.bufferedValue()
-            FnPlayLog.shared.add(String(format: "tick %.2f/%.2f buf %.2f state=%@ play=%@ backend=%@ hls=%@",
-                                        cur, total, buffered, self.stateText,
+            FnPlayLog.shared.add(String(format: "tick %.2f/%.2f buf %.2f raw %.2f state=%@ play=%@ backend=%@ hls=%@",
+                                        cur, total, buffered, self.lastRawSeconds, self.stateText,
                                         (self.backend == .vlc ? self.player.isPlaying : self.isPlaying) ? "Y" : "N",
                                         self.backend == .av ? "av" : "vlc",
                                         self.hlsMode ? "Y" : "N"))
@@ -365,6 +373,7 @@ final class KSController: NSObject, ObservableObject {
         avSpeed = 0
         avLastTick = CACurrentMediaTime()
         avLastBufSec = 0
+        avBufInitDone = false
         lastBufferingSince = 0
         player.media = media
         startCacheTicker()
@@ -623,11 +632,25 @@ final class KSController: NSObject, ObservableObject {
     }
 
     /// 当前位置（秒），给跳转校验用
+    /// 转码档：播放器原始时间 → 原片绝对秒。第一次读到的值当基准，只算增量，
+    /// 这样分片时间戳无论从 0 还是从几百秒起算，界面都落在正确的起播位置
+    private func hlsSeconds(raw: Double) -> Double {
+        if hlsRawBase == nil, raw > 0.05 {
+            // 分片时间轴的起点不一定是 0：新起一条转码是从 0 算，但复用「从中间起转的缓存段」
+            // 时，第一片的时间戳可能已经是几百上千秒。所以不能拿起播位置去硬加原始秒，
+            // 用「请求的起播秒 − 第一帧原始秒」把两条时间轴对齐，之后只跟增量走
+            hlsRawBase = hlsAnchorSeconds - raw
+        }
+        let base = hlsRawBase ?? (hlsAnchorSeconds - raw)
+        let s = max(0, base + raw)
+        return hlsTotalSeconds > 0 ? min(hlsTotalSeconds, s) : s
+    }
+
     func timeSeconds() -> Double {
         if backend == .av {
             let raw = avPlayer?.currentTime().seconds ?? 0
             if !hlsMode { return max(0, raw) }
-            return max(0, hlsTimeOffset + max(0, raw))
+            return hlsSeconds(raw: max(0, raw))
         }
         return Double(player.time.intValue) / 1000.0
     }
@@ -853,9 +876,11 @@ final class KSController: NSObject, ObservableObject {
         hlsMode = true
         hlsTotalSeconds = max(0, totalSeconds)
         hlsBaseSeconds = max(0, baseSeconds)
-        hlsTimeOffset = hlsBaseSeconds
-        hlsOpenAt = CACurrentMediaTime()
-        hlsOffsetChecked = false
+        hlsAnchorSeconds = hlsBaseSeconds
+        hlsRawBase = nil
+        hlsStallRaw = 0
+        hlsStallSince = 0
+        hlsStallHandled = false
         // 转码档往前多缓一点：浅灰才拉得长，拖进去也真能秒跳
         forwardBufferSeconds = 30
         teardownAV()
@@ -874,8 +899,10 @@ final class KSController: NSObject, ObservableObject {
         hlsMode = false
         hlsBaseSeconds = 0
         hlsTotalSeconds = 0
-        hlsTimeOffset = 0
-        hlsOffsetChecked = false
+        hlsAnchorSeconds = 0
+        hlsRawBase = nil
+        hlsStallSince = 0
+        hlsStallHandled = false
         hlsSeekHandler = nil
         forwardBufferSeconds = 20
     }
@@ -942,6 +969,8 @@ final class KSController: NSObject, ObservableObject {
         avSpeed = 0
         avLastTick = CACurrentMediaTime()
         avLastBufSec = 0
+        avBufInitDone = false
+        lastRawSeconds = 0
 
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = forwardBufferSeconds
@@ -987,19 +1016,10 @@ final class KSController: NSObject, ObservableObject {
             guard let self else { return }
             let raw = t.seconds
             guard raw.isFinite else { return }
-            // 转码档的会话是从 ss 那一秒起转的：AVPlayer 从 0 走，界面要加上这段偏移。
-            // 但有的 HLS 时间轴本身就从 ss 开始（分片自带原始时间戳），那就不能再加一遍，
-            // 否则起播位置会凭空多出几秒（日志里 3.7s 起播显示成 10.3s 就是这个）。
-            // 判断办法：raw 走得比墙上时钟还快，说明它已经是绝对时间了，把显示偏移清 0。
-            if self.hlsMode, !self.hlsOffsetChecked, raw > 0.3, self.hlsBaseSeconds > 1 {
-                self.hlsOffsetChecked = true
-                let elapsed = CACurrentMediaTime() - self.hlsOpenAt
-                if raw > elapsed + 2 {
-                    self.hlsTimeOffset = 0
-                }
-            }
-            let offset = self.hlsMode ? self.hlsTimeOffset : 0
-            let secs = offset + max(0, raw)
+            // 转码档：分片自带的时间戳不一定从 0 起算（哪一秒开始转，第一片的 tfdt 就落在那附近），
+            // 直接当「第几秒」用会莫名其妙跳到几十分钟。这里只取「播放器走了多少秒」，叠回请求的起播秒。
+            self.lastRawSeconds = max(0, raw)
+            let secs = self.hlsMode ? self.hlsSeconds(raw: max(0, raw)) : max(0, raw)
             let total: Double
             if self.hlsMode {
                 total = self.hlsTotalSeconds
@@ -1010,6 +1030,25 @@ final class KSController: NSObject, ObservableObject {
             }
             if total > 0 { self.duration = total }
             self.isPlaying = p.rate > 0
+            // 卡死探测：转码档 rate 归零、位置连着 5 秒纹丝不动，基本就是 NAS 没接着出分片
+            // （或者被系统挂起）。自动从当前位置重开一次，别让用户对着冻住的画面等
+            if self.hlsMode, !self.finished, !self.isUserSeeking, !self.hlsStallHandled {
+                if p.rate == 0 {
+                    if self.hlsStallSince == 0 {
+                        self.hlsStallSince = CACurrentMediaTime()
+                        self.hlsStallRaw = raw
+                    } else if abs(raw - self.hlsStallRaw) < 0.05,
+                              CACurrentMediaTime() - self.hlsStallSince > 5 {
+                        self.hlsStallHandled = true
+                        self.stateText = "转码卡住，正在重连…"
+                        FnPlayLog.shared.add(String(format: "转码卡住 @%.1fs，自动重连", secs))
+                        self.hlsSeekHandler?(secs)
+                    }
+                } else {
+                    self.hlsStallSince = 0
+                    self.hlsStallRaw = raw
+                }
+            }
             if !self.isUserSeeking, total > 0, !self.shouldSkipPosition(secs / total) {
                 self.position = max(0, min(1, secs / total))
             }
@@ -1024,7 +1063,7 @@ final class KSController: NSObject, ObservableObject {
                 if let r = self.avItem?.loadedTimeRanges.last?.timeRangeValue {
                     endRaw = max(endRaw, r.start.seconds + r.duration.seconds)
                 }
-                end = offset + endRaw
+                end = self.hlsSeconds(raw: endRaw)
             } else if total > 0, let hi = self.cachedRanges.map({ $0.upperBound }).max(), hi > 0 {
                 // 原画硬解走的是自建 SMB loader：它会把「请求到片尾」报成整片已缓冲，
                 // loadedTimeRanges 不可信，改看手机字节缓存真正覆盖到哪（比例 → 秒）
@@ -1050,7 +1089,13 @@ final class KSController: NSObject, ObservableObject {
             let now = CACurrentMediaTime()
             let bufSec = end - secs
             let dt = now - self.avLastTick
-            if dt >= 0.5, total > 0, self.expectedBytes > 0 {
+            if !self.avBufInitDone {
+                // 第一帧只校准：此时「已缓冲」里可能含上一次会话缓存下来的几百上千秒，
+                // 拿它算读速会得出 1500MB/s 这种假数
+                self.avBufInitDone = true
+                self.avLastTick = now
+                self.avLastBufSec = bufSec
+            } else if dt >= 0.5, total > 0, self.expectedBytes > 0 {
                 let dBuf = bufSec - self.avLastBufSec
                 if dBuf > 0.5 {
                     let bytesPerSec = dBuf / dt * (Double(self.expectedBytes) / total)
@@ -1064,7 +1109,9 @@ final class KSController: NSObject, ObservableObject {
             if !self.isUserSeeking {
                 let mb = self.avSpeed / 1_048_576
                 let sp = self.avSpeed > 0 ? String(format: "%.1fMB/s", mb) : "—"
-                let st = String(format: "播放中 · 缓冲 %.1fs · %@", max(0, bufSec), sp)
+                let st = self.hlsMode && p.rate == 0
+                    ? String(format: "等分片… · 缓冲 %.1fs", max(0, bufSec))
+                    : String(format: "播放中 · 缓冲 %.1fs · %@", max(0, bufSec), sp)
                 if self.stateText != st { self.stateText = st }
             }
         }

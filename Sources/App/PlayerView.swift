@@ -1776,11 +1776,13 @@ struct PlayerView: View {
 
     // MARK: 转码档（NAS 实时 HLS）
 
-    /// 当前播放位置（秒）：HLS 用服务端给的原片时长换算，原画档用播放器自己的时长
+    /// 当前播放位置（秒）：统一走播放控制器的绝对秒，别再拿 position × 时长另一套算法，
+    /// 否则「屏幕显示的位置」和「切档时带过去的位置」会对不上
     private func currentAbsSec() -> Double {
         let t = controller.durationSeconds() > 0 ? controller.durationSeconds() : hlsDuration
-        guard t > 0 else { return 0 }
-        return max(0, min(t - 0.2, controller.position * t))
+        let s = controller.timeSeconds()
+        guard t > 0 else { return max(0, s) }
+        return max(0, min(t - 0.2, s))
     }
 
     private var hlsQualityName: String {
