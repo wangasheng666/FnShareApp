@@ -12,6 +12,7 @@ struct HomeView: View {
     @State private var showDeleteConfirm = false
     @State private var showAdd = false
     @State private var editTarget: ServerConfig?
+    @State private var showDiag = false
     @State private var path: [FolderRoute] = []
     @State private var shareDates: [UUID: Date] = [:]
     @State private var topTick = 0
@@ -151,6 +152,7 @@ struct HomeView: View {
                 AddServerView(editing: srv) { model, _ in }
                     .environmentObject(model)
             }
+            .sheet(isPresented: $showDiag) { FnDiagView() }
             .confirmationDialog("删除选中的共享？", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
                 Button("删除", role: .destructive) { deleteSelected() }
                 Button("取消", role: .cancel) {}
@@ -287,6 +289,7 @@ struct HomeView: View {
                 selected = Set(visibleServers.map { $0.id })
             }
         })
+        items.append(FnMenuItem(title: "诊断日志", style: .blue, disabled: false) { showDiag = true })
         items.append(FnMenuItem(title: "全部删除", style: .white, disabled: selected.isEmpty) { showDeleteConfirm = true })
         for t in ["去除", "添加[]", "复制", "粘贴", "移动", "移动确认", "备份图片", "上传文件", "手动提取封面", "新建文件夹"] {
             items.append(FnMenuItem(title: t, style: .white, disabled: true) {})

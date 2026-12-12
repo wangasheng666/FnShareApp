@@ -557,6 +557,7 @@ final class KSController: NSObject, ObservableObject {
     }
 
     private func teardownMPV() {
+        if mpv != nil { FnTrace.playEnded("mpv 实例关闭") }
         mpv?.terminate()
         mpv = nil
         mpvLayer?.removeFromSuperlayer()
@@ -596,6 +597,9 @@ final class KSController: NSObject, ObservableObject {
             st = "播放中 · \(hw)"
         }
         if stateText != st { stateText = st }
+        // 每秒一个现场快照：闪退后这就是「最后活着的时刻」
+        FnTrace.heartbeat(String(format: "mpv %@ %@ t=%.1f/%.0f 缓存=%.1fs",
+                                 st, m.hardware ? "硬解" : "软解", cur, total, m.cacheSeconds))
     }
 
     // MARK: 播放控制

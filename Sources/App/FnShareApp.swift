@@ -10,6 +10,8 @@ struct FnShareApp: App {
         UITableView.appearance().backgroundColor = .clear
         // 运行日志 + 崩溃日志（Documents/日志/ 下，App 里点「日志」也能看）
         FnLog.shared.install()
+        // 追踪日志：启动就记一笔，同时判断上次是不是闪退（Documents/fn_mpv_trace.txt）
+        FnTrace.boot()
         // 冷启动清理：把上次正常结束后残留的 漫画爬取/ComicCrawl、视频爬取/VideoCrawl 中间文件删掉
         // （写着 `_进行中` 标记的目录说明上次是闪退，保留不动，方便续传）
         FnCrawlTempClean.sweep()

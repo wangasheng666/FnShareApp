@@ -40,6 +40,7 @@ enum FnTrace {
     }
 
     static func path() -> String { url.path }
+    static func fileURL() -> URL { url }
 
     static func clear() {
         q.sync {
@@ -51,6 +52,63 @@ enum FnTrace {
 
     static func text() -> String {
         (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+    }
+
+    // MARK: 会话存活追踪
+    //
+    // 崩溃时内存日志全丢，信号捕获也不一定抓得到（mpv 内部 exit() 就抓不到）。
+    // 所以用两个小文件做「现场快照」：
+    //  - fn_session.lock：本次启动时写，正常退出才删。存在 = 上次是闪退/被系统杀掉。
+    //  - fn_last_play.txt：播放中每秒覆盖写一次（位置 + 状态 + 解码方式）。闪退后它就是最后活着的时刻。
+    private static let doc = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    static var lockURL: URL { doc.appendingPathComponent("fn_session.lock") }
+    static var playURL: URL { doc.appendingPathComponent("fn_last_play.txt") }
+
+    private static let stamp: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "MM-dd HH:mm:ss"; return f
+    }()
+
+    private static var lastBeat: TimeInterval = 0
+
+    /// App 启动时调用：判断上次是不是没正常收尾，并把上一次的播放现场写进追踪
+    static func boot() {
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let last = (try? String(contentsOf: playURL, encoding: .utf8)) ?? ""
+        let hadLock = FileManager.default.fileExists(atPath: lockURL.path)
+
+        write("========== 新会话 ==========")
+        write("设备 \(UIDevice.current.model) · iOS \(UIDevice.current.systemVersion) · v\(ver)")
+        if hadLock || !last.isEmpty {
+            write("⚠️ 上次没有正常收尾（闪退 / 被系统终止 / mpv 自己 exit）")
+            if !last.isEmpty {
+                write("上次播放现场: " + last.replacingOccurrences(of: "\n", with: " | "))
+            }
+        }
+        // 本次会话锁
+        try? ("启动于 " + stamp.string(from: Date())).write(to: lockURL, atomically: true, encoding: .utf8)
+        // 上一轮的播放现场留着给诊断页展示（本轮开始播放后会被覆盖）
+        lastBeat = 0
+    }
+
+    /// 播放中每秒覆盖一次现场快照（闪退后这一行就是答案）
+    static func heartbeat(_ s: String) {
+        let now = Date().timeIntervalSince1970
+        if now - lastBeat < 1.0 { return }
+        lastBeat = now
+        let body = "\(stamp.string(from: Date())) | \(s)"
+        try? body.write(to: playURL, atomically: true, encoding: .utf8)
+    }
+
+    /// 播放正常收尾（关掉播放页 / 换片源）时调用
+    static func playEnded(_ s: String) {
+        write("播放收尾: " + s)
+        try? FileManager.default.removeItem(at: playURL)
+        lastBeat = 0
+    }
+
+    /// 上次播放现场（诊断页展示用）
+    static func lastPlayScene() -> String {
+        (try? String(contentsOf: playURL, encoding: .utf8)) ?? ""
     }
 }
 
