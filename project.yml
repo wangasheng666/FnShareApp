@@ -11,6 +11,11 @@ packages:
   AMSMB2:
     url: https://github.com/amosavian/AMSMB2
     from: 4.0.0
+  # libmpv：单播放内核。选 GPL 版是因为它带 libsmbclient，smb:// 能直接读，
+  # 不必再借本机 HTTP 代理把音轨/字幕丢掉。渲染走它自带的 gpu-next + MoltenVK。
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit
+    branch: main
 
 settings:
   base:
@@ -36,6 +41,8 @@ targets:
     dependencies:
       - package: AMSMB2
         product: AMSMB2
+      - package: MPVKit
+        product: MPVKit-GPL
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.fnshare.app

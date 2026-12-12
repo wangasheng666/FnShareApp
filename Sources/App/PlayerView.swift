@@ -1275,6 +1275,11 @@ struct PlayerView: View {
                                     hard ? "硬解" : "软解", sec))
         model.toast(hard ? "已切换到硬解（系统播放器）"
                          : "已切换到软解（VLC · 全部音轨/内嵌字幕）")
+        // 单内核（mpv）下不用重开文件：直接换解码器，位置、音轨、字幕全保留
+        if controller.backend == .mpv {
+            controller.setMPVHardware(hard)
+            return
+        }
         // 两路播放器互斥：play() 里 openSMBAV / open 都会先停掉原来那个
         play(at: index, resume: sec)
     }
@@ -1738,13 +1743,10 @@ struct PlayerView: View {
         if hlsQ >= 0 {
             // 转码档：先问服务端要时长和音轨，再从 resume 那一秒起边转边播
             startHLS(item: item, resume: resume, token: tok)
-        } else if hardDecode {
-            // 原画 + 硬解：系统播放器（AVPlayer）走本机代理读 SMB，快、省电；
-            // 只能解 MP4/HEVC 8bit，读不到多音轨和内嵌字幕，失败会自动落回软解
-            openViaSMBHard(item: item, resume: resume, token: tok)
         } else {
-            // 原画 + 软解：smb:// 直连交给 VLC，全部音轨和内嵌字幕都在，音画同步最稳
-            openViaSMB(item: item, resume: resume, reason: nil, token: tok)
+            // 原画：libmpv 单内核。硬解/软解只是同一个引擎里换解码器，
+            // 全音轨、内嵌字幕、音画同步都在，不存在两个播放器抢画面
+            openViaMPV(item: item, resume: resume, token: tok)
         }
         controller.setRate(rate)
         loadSubtitle(for: item)
@@ -2072,6 +2074,36 @@ struct PlayerView: View {
             if controller.backend == .av,
                controller.stateText == "正在打开" || controller.stateText == "准备中" {
                 openViaSMB(item: file, resume: resume, reason: "SMB 直读 3 秒没出画面", token: tok)
+            }
+        }
+    }
+
+    /// 原画档统一走 libmpv（单内核）：smb:// 直连，GPL 版自带 libsmbclient，不用经过本机代理。
+    /// 硬解/软解由 hardDecode 决定，切换时只换解码器、不重开文件。
+    private func openViaMPV(item: FileItem, resume: Double, token: Int) {
+        let pwd = model.password(for: server)
+        guard let url = FnUtils.smbURL(server: server, path: item.path, password: pwd) else {
+            controller.errorText = "拼不出 smb 地址"
+            return
+        }
+        fnFallbackTag = hardDecode ? "共享 · mpv 硬解" : "共享 · mpv 软解"
+        fallbackWhy = ""
+        controller.cacheFraction = nil
+        controller.cacheRangesProvider = nil
+        controller.fallbackHandler = nil
+        controller.onVLCGiveUp = nil
+        controller.openMPV(url: url.absoluteString,
+                           startSeconds: resume,
+                           size: item.size,
+                           hardware: hardDecode)
+        FnPlayLog.shared.add("打开 mpv \(hardDecode ? "硬解" : "软解") @ \(String(format: "%.1f", resume))s：\(url.absoluteString)")
+        probeDecodeInfo(item: item)
+        // 兜底：8 秒还没出画面就当这条路走不通，退回原来的 VLC 直连，别让用户对着黑屏等
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [self] in
+            guard controller.openToken == token else { return }
+            if controller.stateText == "正在打开" {
+                FnPlayLog.shared.add("mpv 8 秒没出画面，退回 VLC")
+                openViaSMB(item: item, resume: resume, reason: "mpv 打不开", token: token)
             }
         }
     }

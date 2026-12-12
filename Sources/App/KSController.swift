@@ -114,9 +114,16 @@ final class KSController: NSObject, ObservableObject {
     private var lastBufferingSince: CFTimeInterval = 0
     private weak var host: KSPlayerHostView?
 
-    // MARK: AVPlayer 内核（系统硬解，和飞牛「网盘直连播放」同一条路）
-    enum Backend { case vlc, av }
+    // MARK: 播放内核
+    // av   = 系统播放器（硬解，苹果原生管线）
+    // vlc  = VLCKit（软解，全音轨/内嵌字幕，双引擎时代的老路）
+    // mpv  = libmpv 单内核：硬解开关只是换一个解码器，全音轨和内嵌字幕一直都在
+    enum Backend { case vlc, av, mpv }
     var backend: Backend = .vlc
+
+    private var mpv: MPVEngine?
+    private var mpvLayer: CAMetalLayer?
+    private var mpvLastPush: CFTimeInterval = 0
 
     /// 每 0.7 秒问一次当前片源的缓存区间，变了才推给界面（浅灰一直长，但不能每次都重绘）
     private func startCacheTicker() {
@@ -147,7 +154,7 @@ final class KSController: NSObject, ObservableObject {
             FnPlayLog.shared.add(String(format: "tick %.2f/%.2f buf %.2f raw %.2f state=%@ play=%@ backend=%@ hls=%@",
                                         cur, total, buffered, self.lastRawSeconds, self.stateText,
                                         (self.backend == .vlc ? self.player.isPlaying : self.isPlaying) ? "Y" : "N",
-                                        self.backend == .av ? "av" : "vlc",
+                                        self.backend == .av ? "av" : (self.backend == .mpv ? "mpv" : "vlc"),
                                         self.hlsMode ? "Y" : "N"))
         }
         t.resume()
@@ -158,6 +165,9 @@ final class KSController: NSObject, ObservableObject {
     /// 以前这里一会儿是秒、一会儿是比例，日志读起来完全对不上）
     private func bufferedValue() -> Double {
         if hlsMode { return min(1, max(0, buffered)) }
+        if backend == .mpv, let m = mpv, m.duration > 0 {
+            return min(1, max(0, (m.time + max(0, m.cacheSeconds)) / m.duration))
+        }
         if let hi = cachedRanges.map({ $0.upperBound }).max(), hi > 0 { return min(1, max(0, hi)) }
         if backend == .av, let item = avItem, let v = item.loadedTimeRanges.first?.timeRangeValue {
             let total = durationSeconds()
@@ -296,6 +306,7 @@ final class KSController: NSObject, ObservableObject {
     }
 
     private func startVLCOpen(_ url: URL, size: Int64, autoplay: Bool, options: [String] = []) {
+        teardownMPV()
         backend = .vlc
         teardownAV()
         usingHTTP = false
@@ -409,6 +420,7 @@ final class KSController: NSObject, ObservableObject {
         cacheRangesProvider = nil
         cachedRanges = []
         teardownAV()
+        teardownMPV()
         if player.isPlaying || player.media != nil { player.stop() }
         player.media = nil
     }
@@ -424,6 +436,8 @@ final class KSController: NSObject, ObservableObject {
         if player.isPlaying { player.pause() }
         // 2) AV 路径：摘层 + 取消加载器
         teardownAV()
+        // 2.5) mpv 路径：直接销毁实例，画面层一起摘掉（单内核，不留后台解码）
+        teardownMPV()
         // 3) VLC 路径：真正 stop
         if player.isPlaying || player.media != nil { player.stop() }
         player.media = nil
@@ -438,6 +452,29 @@ final class KSController: NSObject, ObservableObject {
     func attach(to view: KSPlayerHostView) {
         host = view
         view.backgroundColor = .black
+        if backend == .mpv {
+            // mpv 只认 CAMetalLayer：自己建一层铺满，绝不和 VLC 的 drawable 混在一起
+            if mpvLayer == nil || mpvLayer?.superlayer == nil {
+                let l = CAMetalLayer()
+                l.frame = view.bounds
+                l.contentsScale = UIScreen.main.nativeScale
+                l.framebufferOnly = true
+                l.backgroundColor = UIColor.black.cgColor
+                l.isOpaque = true
+                view.layer.addSublayer(l)
+                mpvLayer = l
+            }
+            mpvLayer?.frame = view.bounds
+            if let l = mpvLayer {
+                mpv?.attach(layer: l)
+                // 视图比引擎晚挂上来时在这里补一次启动（已启动就直接返回）
+                mpv?.start()
+            }
+            return
+        }
+        // 切到别的内核：把 mpv 的层摘掉，免得盖住画面
+        mpvLayer?.removeFromSuperlayer()
+        mpvLayer = nil
         if backend == .av {
             if avLayer == nil || avLayer?.superlayer == nil {
                 view.layer.sublayers?.forEach { if $0 is AVPlayerLayer { $0.removeFromSuperlayer() } }
@@ -459,9 +496,112 @@ final class KSController: NSObject, ObservableObject {
         attach(to: host)
     }
 
+    // MARK: libmpv 单内核
+
+    /// 打开一个片源交给 libmpv：HTTP/HLS/smb:// 都能直接吃（GPL 版带 libsmbclient）
+    func openMPV(url: String, startSeconds: Double, size: Int64 = 0, hardware: Bool = true) {
+        teardownAV()
+        if player.isPlaying || player.media != nil { player.stop() }
+        player.media = nil
+        teardownMPV()
+
+        backend = .mpv
+        hlsMode = false
+        expectedBytes = size
+        position = 0
+        buffered = 0
+        duration = 0
+        finished = false
+        errorText = nil
+        isPlaying = false
+        stateText = "正在打开"
+        currentText = "00:00"
+        totalText = "00:00"
+
+        let e = MPVEngine(hardware: hardware)
+        e.onTick = { [weak self] in self?.mpvTick() }
+        e.onTracksChanged = { [weak self] in
+            guard let self else { return }
+            self.trackToken += 1
+        }
+        e.onEOF = { [weak self] in
+            guard let self, self.backend == .mpv else { return }
+            self.finished = true
+            self.isPlaying = false
+            self.stateText = "播放结束"
+        }
+        e.onLoaded = { [weak self] in
+            guard let self else { return }
+            self.stateText = self.paused ? "已暂停" : "播放中"
+        }
+        e.onFailed = { [weak self] msg in
+            guard let self else { return }
+            self.errorText = msg
+            FnPlayLog.shared.add("mpv 错误: \(msg)")
+        }
+        mpv = e
+        // 先建层再起引擎：mpv 初始化时就要拿到 wid，晚给会黑屏
+        if let h = host { attach(to: h) }
+        e.start()
+        if let l = mpvLayer { e.attach(layer: l) }
+        e.load(url: url, startSeconds: startSeconds)
+        startCacheTicker()
+    }
+
+    /// 运行时切硬解/软解（仅 mpv）：换解码器，不重开片源
+    func setMPVHardware(_ hard: Bool) {
+        mpv?.setHardware(hard)
+        FnPlayLog.shared.add("mpv 切换解码 -> \(hard ? "videotoolbox" : "纯软解")")
+    }
+
+    private func teardownMPV() {
+        mpv?.terminate()
+        mpv = nil
+        mpvLayer?.removeFromSuperlayer()
+        mpvLayer = nil
+    }
+
+    /// mpv 的进度回调：节流到 5Hz，只更新界面状态，不重开任何东西
+    private func mpvTick() {
+        guard let m = mpv, backend == .mpv else { return }
+        let now = CACurrentMediaTime()
+        if now - mpvLastPush < 0.2 { return }
+        mpvLastPush = now
+
+        let total = m.duration
+        if total > 0 { duration = total }
+        let cur = m.time
+        if !isUserSeeking, total > 0, !shouldSkipPosition(cur / total) {
+            position = max(0, min(1, cur / total))
+        }
+        let c = fmt(cur)
+        if currentText != c { currentText = c }
+        let t = fmt(total)
+        if totalText != t { totalText = t }
+        isPlaying = m.isPlaying
+        let nb = bufferedValue()
+        if abs(nb - buffered) > 0.02 { buffered = nb }
+        guard !isUserSeeking else { return }
+        let st: String
+        if m.isBuffering {
+            st = String(format: "缓冲中 · 已缓存 %.1fs", max(0, m.cacheSeconds))
+        } else if !m.isPlaying {
+            st = "已暂停"
+        } else {
+            let hw = m.hardware ? (m.hwdecActive.isEmpty ? "硬解" : "硬解 · \(m.hwdecActive)") : "软解"
+            st = "播放中 · \(hw)"
+        }
+        if stateText != st { stateText = st }
+    }
+
     // MARK: 播放控制
 
     func toggle() {
+        if backend == .mpv {
+            guard let m = mpv else { return }
+            if m.paused { m.play(); isPlaying = true } else { m.pause(); isPlaying = false }
+            return
+        }
         if backend == .av {
             guard let p = avPlayer else { return }
             if p.rate > 0 { p.pause(); isPlaying = false } else { p.play(); isPlaying = true }
@@ -473,6 +613,11 @@ final class KSController: NSObject, ObservableObject {
     func seek(_ p: Double) {
         // 转码流：任何跳转都只能靠服务端重新从目标秒起转，直接 seek 会卡在没生成的分片
         if hlsMode { hlsJump(toRatio: p); return }
+        if backend == .mpv {
+            mpv?.seekByRatio(max(0, min(1, p)))
+            position = max(0, min(1, p))
+            return
+        }
         if backend == .av {
             let ratio = max(0, min(1, p))
             if let item = avItem, item.duration.isNumeric, item.duration.seconds > 0 {
@@ -490,6 +635,11 @@ final class KSController: NSObject, ObservableObject {
     func scrubTo(_ p: Double) {
         // 拖动预览在转码档不发请求：每动一下都重开一次 ffmpeg 会把 NAS 拖死
         if hlsMode { return }
+        if backend == .mpv {
+            // 拖动时只挪进度条，不动播放器，松手才真跳（mpv 每次 seek 都是重开 demux 窗口）
+            position = max(0, min(1, p))
+            return
+        }
         if backend == .av {
             let ratio = max(0, min(1, p))
             if let item = avItem, item.duration.isNumeric, item.duration.seconds > 0 {
@@ -505,6 +655,16 @@ final class KSController: NSObject, ObservableObject {
 
     func seekFinal(_ p: Double) {
         if hlsMode { hlsJump(toRatio: p); return }
+        if backend == .mpv {
+            let ratio = max(0, min(1, p))
+            seekTargetPos = ratio
+            seekGuardUntil = CACurrentMediaTime() + 2.5
+            let total = durationSeconds()
+            if total > 0 { mpv?.seek(toSeconds: ratio * total) }
+            position = ratio
+            if let m = mpv, m.paused { m.play() }
+            return
+        }
         if backend == .av {
             seek(p)
             return
@@ -547,6 +707,12 @@ final class KSController: NSObject, ObservableObject {
         let ratio = s / total
         seekTargetPos = ratio
         seekGuardUntil = CACurrentMediaTime() + 3.0
+        if backend == .mpv {
+            mpv?.seek(toSeconds: s)
+            position = ratio
+            if let m = mpv, m.paused { m.play() }
+            return
+        }
         if backend == .av {
             avPlayer?.seek(to: CMTime(seconds: s, preferredTimescale: 1000),
                             toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
@@ -647,6 +813,7 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func timeSeconds() -> Double {
+        if backend == .mpv { return max(0, mpv?.time ?? 0) }
         if backend == .av {
             let raw = avPlayer?.currentTime().seconds ?? 0
             if !hlsMode { return max(0, raw) }
@@ -656,6 +823,10 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func setRate(_ r: Float) {
+        if backend == .mpv {
+            mpv?.setSpeed(r > 0 ? r : 1)
+            return
+        }
         if backend == .av {
             avRateMemory = r > 0 ? r : 1
             avPlayer?.defaultRate = avRateMemory
@@ -667,6 +838,12 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func setAspect(_ ratio: String?) {
+        if backend == .mpv {
+            // mpv 的画面比例由它自己排版；这里只处理「铺满 / 保持比例」两种
+            mpv?.setAspect(ratio == "-1" ? "16:9" : nil)
+            mpvLayer?.contentsGravity = (ratio == "-1") ? .resizeAspectFill : .resizeAspect
+            return
+        }
         if backend == .av {
             avLayer?.videoGravity = (ratio == "-1") ? .resizeAspectFill : .resizeAspect
             return
@@ -677,6 +854,10 @@ final class KSController: NSObject, ObservableObject {
 
     func durationSeconds() -> Double {
         if hlsMode, hlsTotalSeconds > 0 { return hlsTotalSeconds }
+        if backend == .mpv {
+            let d = mpv?.duration ?? 0
+            return max(0, d > 0 ? d : duration)
+        }
         if backend == .av {
             if let item = avItem, item.duration.isNumeric, item.duration.seconds > 0 { return item.duration.seconds }
             return max(0, duration)
@@ -698,6 +879,9 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func audioTrackList() -> [(id: Int, name: String)] {
+        if backend == .mpv, let m = mpv {
+            return m.tracks(type: "audio").map { ($0.id, $0.display) }
+        }
         if backend == .av {
             guard let g = avAudibleGroup else { return [] }
             return g.options.enumerated().map { (i, o) in
@@ -715,6 +899,7 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func currentAudio() -> Int {
+        if backend == .mpv { return mpv?.currentAudioID() ?? -1 }
         if backend == .av {
             guard let g = avAudibleGroup, let sel = avItem?.currentMediaSelection.selectedMediaOption(in: g),
                   let idx = g.options.firstIndex(of: sel) else { return -1 }
@@ -735,6 +920,11 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func setAudioTrackID(_ id: Int) {
+        if backend == .mpv {
+            mpv?.setAudio(id: id)
+            trackToken += 1
+            return
+        }
         if backend == .av {
             if let g = avAudibleGroup, g.options.indices.contains(id), let item = avItem {
                 item.select(g.options[id], in: g)
@@ -780,6 +970,9 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func subtitleTrackList() -> [(id: Int, name: String)] {
+        if backend == .mpv, let m = mpv {
+            return m.tracks(type: "sub").map { ($0.id, $0.display) }
+        }
         if backend == .av {
             guard let g = avLegibleGroup else { return [] }
             return g.options.enumerated().map { (i, o) in
@@ -797,6 +990,7 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func currentSubtitle() -> Int {
+        if backend == .mpv { return mpv?.currentSubID() ?? -1 }
         if backend == .av {
             guard let g = avLegibleGroup, let sel = avItem?.currentMediaSelection.selectedMediaOption(in: g),
                   let idx = g.options.firstIndex(of: sel) else { return -1 }
@@ -807,6 +1001,13 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func setSubtitleTrackID(_ id: Int) {
+        if backend == .mpv {
+            mpv?.setSubtitle(id: id)
+            // mpv 自己把字幕烧在画面上（ASS 样式也是它渲染），界面这层文本就不再叠字
+            subtitleText = ""
+            trackToken += 1
+            return
+        }
         if backend == .av {
             guard let g = avLegibleGroup, let item = avItem else { return }
             if id < 0 {
@@ -833,6 +1034,11 @@ final class KSController: NSObject, ObservableObject {
     }
 
     func addExternalSubtitle(_ url: URL) {
+        if backend == .mpv {
+            mpv?.addSubtitle(url.path)
+            trackToken += 1
+            return
+        }
         let sel = NSSelectorFromString("addPlaybackSlave:type:isSubtitle:")
         guard player.responds(to: sel), let imp = player.method(for: sel) else { return }
         typealias Fn = @convention(c) (AnyObject, Selector, NSURL, Int32, Bool) -> Void
@@ -844,6 +1050,7 @@ final class KSController: NSObject, ObservableObject {
     // MARK: - AVPlayer 内核实现（系统硬解，直连 HTTP）
 
     private func openWithAV(_ url: URL, token: String, size: Int64, autoplay: Bool) {
+        teardownMPV()
         teardownAV()
         avFallbackFired = false
         expectedBytes = size
@@ -872,6 +1079,8 @@ final class KSController: NSObject, ObservableObject {
     /// 服务端实时转码流（HLS）：分片地址里已经带了 tk，不需要拦截器补鉴权头，
     /// 所以这里故意用「裸 AVURLAsset」，一进 fnstream:// 自定义 scheme 相对分片就解析不出来。
     func openHLS(_ url: URL, totalSeconds: Double, baseSeconds: Double, autoplay: Bool = true) {
+        // 单内核原则：切进转码档之前先把 mpv 实例销毁，绝不两个引擎并行
+        teardownMPV()
         backend = .av
         hlsMode = true
         hlsTotalSeconds = max(0, totalSeconds)
@@ -930,6 +1139,7 @@ final class KSController: NSObject, ObservableObject {
     /// SMB 直连 + 系统播放器硬解：不用 HTTP 直链，拦截器直接用 AMSMB2 按区间读
     func openSMBAV(server: ServerConfig, password: String, path: String,
                    size: Int64, autoplay: Bool = true) {
+        teardownMPV()
         backend = .av
         lastOpenPath = path
         // 先拆旧层/旧 loader，再造新 asset（顺序反了会把新 loader 一起 cancel 掉）
